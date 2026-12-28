@@ -11,12 +11,12 @@ description: "Define event-driven APIs over Kafka with Mendix business event ser
 | lines | section |
 |---|---|
 | 24-31 | When to Use This Skill |
-| 32-146 | Commands |
-| 147-162 | Message Definition Syntax |
-| 163-170 | Service Properties |
-| 171-177 | Operations |
-| 178-224 | Publishing Events from Microflows |
-| 225-237 | Checklist |
+| 32-197 | Commands |
+| 198-229 | Message Definition Syntax |
+| 230-237 | Service Properties |
+| 238-245 | Operations |
+| 246-329 | Publishing Events from Microflows |
+| 330-367 | Checklist |
 
 <!-- /skill-index -->
 # Business Events
@@ -71,9 +71,7 @@ create or modify business event service Module.OrdersEventClient
   ContractFile: 'contracts/OrdersEventService.yaml'   -- or Contract: $$<yaml>$$
 )
 {
-  consume OrderPlaceEvent
-    entity Module.CBE_OrderPlaceEvent
-    microflow Module.HandleBE_OrderPlaceEvent;
+  consume OrderPlaceEvent (Entity: Module.CBE_OrderPlaceEvent, Microflow: Module.HandleBE_OrderPlaceEvent);
 };
 ```
 
@@ -92,6 +90,27 @@ create or modify business event service Module.OrdersEventClient
 A published-shaped statement over a stored contract is still refused rather than allowed
 to destroy it (ako/mxcli#2381).
 
+### Two Apps: Export the Contract, Then Consume It
+
+The producing app mints the channel id and it reaches the consumer **inside the exported
+contract** — not by both apps spelling the same string. `export contract` writes the
+document Studio Pro's *Export AsyncAPI Document* button produces:
+
+```bash
+mxcli export contract CdcPublish.OrdersEventService -p appA.mpr -o contract.yaml
+```
+
+Then name that file in app B's script (`ContractFile: 'contract.yaml'`). Both apps then
+show the same Channel in `list business events`, which is what the broker derives the
+topic from.
+
+Only business event services export so far. A published OData or REST service's contract
+is served by the running app, so exporting one means fetching rather than rendering it.
+
+Payload types: only `Long` is measured against a Studio Pro export, so the renderer
+refuses the others rather than guess (#2384 §9.1) — export from Studio Pro and use
+`ContractFile:` for a service that uses them.
+
 ### Create a Business Event Service
 
 ```sql
@@ -102,27 +121,58 @@ create business event service Module.CustomerEventsApi
   EventNamePrefix: 'com.example'
 )
 {
-  message CustomerChangedEvent (CustomerId: long) publish
-    entity Module.PBE_CustomerChangedEvent;
-  message AddressChangedEvent (AddressId: long) publish
-    entity Module.PBE_AddressChangedEvent;
+  message CustomerChangedEvent (CustomerId: long) {
+    publish (Entity: Module.PBE_CustomerChangedEvent);
+  };
+  message AddressChangedEvent (AddressId: long) {
+    publish (Entity: Module.PBE_AddressChangedEvent);
+  };
 };
 ```
 
 ### Create or Modify (Idempotent Update — Preferred)
 
 Preserves the existing UUID so other documents that reference this service remain valid.
-`OR REPLACE` is accepted as a synonym. Each message keeps its stored channel — the
-channel name is what the broker derives the Kafka topic from
-(`businessevents.<channel id>.<space>`) — matched by message name, so a re-run of an
-unchanged script reports `Unchanged`; only a new message gets a new (random) channel
-name. Renaming a message is a new channel.
+`OR REPLACE` is accepted as a synonym. A message that states no channel keeps its stored
+one — the channel name is what the broker derives the Kafka topic from
+(`[<ByokTopicPrefix>.]businessevents.<channel id>.<space>`) — matched by message name, so a
+re-run of an unchanged script reports `Unchanged`; only a new message gets a new (random)
+channel name.
 
-There is no MDL property to state a channel name, and that is correct: the producing app
-mints the id, and it reaches a consumer **inside the exported AsyncAPI contract**, not by
-both apps spelling the same string. Read it with `list business events` (Channel column)
-or `show contract channels from Module.Service`, which works on a publisher as well as a
-consumer.
+### State the Channel to Keep the Topic
+
+A published message can state its channel in its property list, next to its attributes:
+
+```text
+message OrderPlaced (Channel: 'f2477dc90f714d69bb12df0df1ee9cce', OrderId: long) {
+  publish (Entity: Shop.PBE_OrderPlaced);
+};
+```
+
+`describe` prints it for every message of a published service, so describe → exec
+reproduces the topic. **State it whenever the topic must survive** something that is not an
+in-place re-run, because each of these otherwise mints a new channel — a new topic, and every
+subscriber in other apps silently stops receiving:
+
+- describe → exec into **another project** (a fresh copy, a rebuilt app, a template);
+- `drop` + `create` of the service;
+- **renaming** a message (the carry matches by name; a stated channel keeps the stored
+  channel, `$ID` included).
+
+Rules (`check` and `exec` both refuse; mx check accepts all of these, measured on 11.17.0):
+
+- **MDL-BE09** — the id must make a Kafka topic name: letters, digits, `.`, `_`, `-`, and
+  not empty. Studio Pro mints 32 lowercase hex characters; a dashed UUID or `orders.placed`
+  is fine too.
+- **MDL-BE10** — no two messages on one channel: two in one service fail the deployment
+  ("An item with the same key has already been added. Key: <channel>"); two services on one
+  channel deploy, and the runtime then derives one topic for both, mixing their events
+  (`check -p … --references` and `exec` look across the project).
+- A **consumed** service takes no `Channel:` — its channel is the producer's, read from the
+  contract (`channels:` keys). Copy it across by exporting the contract, not by typing it.
+
+Read the channels with `list business events` (Channel column) or `show contract channels
+from Module.Service`, which works on a publisher as well as a consumer.
 
 ```sql
 mdl 1;
@@ -132,8 +182,9 @@ create or modify business event service Module.CustomerEventsApi
   EventNamePrefix: ''
 )
 {
-  message CustomerChangedEvent (CustomerId: long) publish
-    entity Module.PBE_CustomerChangedEvent;
+  message CustomerChangedEvent (CustomerId: long) {
+    publish (Entity: Module.PBE_CustomerChangedEvent);
+  };
 };
 ```
 
@@ -146,14 +197,30 @@ drop business event service Module.CustomerEventsApi;
 
 ## Message Definition Syntax
 
+A message's operations are its children, each with its properties in `( )`:
+
 ```
-message <MessageName> (<AttrName>: <type>, ...) publish|subscribe
-  [entity <Module.EntityName>]
-  [microflow <Module.MicroflowName>];
+message <MessageName> ([Channel: '<id>',] <AttrName>: <type>, ...) {
+  publish (Entity: <Module.PBE_Entity>);
+  subscribe (Entity: <Module.CBE_Entity>, Microflow: <Module.Handler>);
+};
 ```
 
+Give a message the operations it has: `publish` only, `subscribe` only, or both, for
+a message the app publishes and consumes itself (an in-app bus, a request/reply loop).
+
+Declare a message **once**. The same name declared twice (once per operation) stores
+two messages of one name, which `mx check` accepts and the deployment rejects ("An item
+with the same key has already been added"); `check` refuses it.
+
+The keyword clauses `message X (…) publish entity M.E microflow M.H;` and
+`consume X entity M.E microflow M.H;` are the old spelling (MDL-DEPR075, MDL-DEPR076):
+they still run, warn, and `mxcli fmt --upgrade` rewrites them.
+
 ### Supported Attribute Types
-- `string` - Text
+- `string`, `string(n)`, `string(unlimited)` - Text. The length must match the
+  linked entity attribute's; a bare `string` stores no length, which the build
+  reads as 200
 - `integer` - 32-bit integer
 - `long` - 64-bit integer
 - `decimal` - Precise decimal number
@@ -174,6 +241,7 @@ message <MessageName> (<AttrName>: <type>, ...) publish|subscribe
 |-----------|-------------|
 | `publish` | This service publishes the event (other apps subscribe) |
 | `subscribe` | This service subscribes to the event (other apps publish) |
+| both | One message the app publishes and consumes: a `publish` and a `subscribe` child |
 
 ## Publishing Events from Microflows
 
@@ -210,8 +278,45 @@ any action before you call it.
 | `BusinessEvents.PublishBusinessEvent` | Publish an event (legacy) |
 | `BusinessEvents.ConsumeBusinessEvent` | Consume/acknowledge an event |
 | `BusinessEvents.PublishEvents` | Publish multiple events |
-| `BusinessEvents.StartupBusinessEvents` | Initialize the event broker connection |
+| `BusinessEvents.StartupBusinessEvents` | Initialize the event broker connection — **MxBuild calls this for you** from 11.16.1; see below |
 | `BusinessEvents.ShutdownBusinessEvents` | Shut down the event broker connection |
+
+### Do Not Start the Module Yourself (Mendix 11.16.1+)
+
+**MEASURED on Mendix 11.16.1 with module 3.12.1: do not call
+`BusinessEvents.StartupBusinessEvents` from your after-startup microflow.** MxBuild starts
+the module itself. It writes a microflow `BusinessEvents.ASu_BusinessEvents` into the
+compiled model (`deployment/model/model.mdp`) that is in neither the project nor the module
+package, and injects a call to it into the app's after-startup microflow. An OpenTelemetry
+trace of one boot (`mxcli run --trace`) shows the chain on one thread:
+
+```
+Microflow Fulfilment.ASU_Startup
+  Microflow BusinessEvents.ASu_BusinessEvents
+    Java action BusinessEvents.ConsumeBusinessEvent    (registers the consumers)
+    Java action BusinessEvents.StartupBusinessEvents   <- first start
+  Java action BusinessEvents.StartupBusinessEvents     <- an explicit call: second start
+```
+
+An explicit call is therefore a **second** start, and it is not harmless:
+`StartupService.init` initialises `EventRateMetricsService`, `LogCollectorService` and
+`HeartbeatService`, and `HeartbeatService.init` assigns a fresh `ScheduledExecutorService`
+to its static `pulseThread` and schedules a new task **without shutting down the pool
+already there**. Two starts leak a pool and leave two heartbeat schedules running, of which
+`ShutdownBusinessEvents` stops only the last. The visible symptom is the start-up pair
+logged twice a few milliseconds apart:
+
+```
+INFO - BusinessEvents: Business events started successfully
+INFO - BusinessEvents: Business events module is using the Space constant with value:"…" to resolve topics.
+```
+
+**Event flow is not a test for the call.** Consumers are registered by
+`ConsumeBusinessEvent`, not by `StartupService`, so events keep flowing with the call
+removed while metrics, the summary log and the heartbeat stop silently.
+
+Which Mendix versions before 11.16.1 wire this in is **not measured**. On a version that
+does not, the call is required — which is why `MDL-BE06` says nothing below 11.16.1.
 
 ### Typical Pattern
 
@@ -228,6 +333,7 @@ any action before you call it.
 - [ ] **Entities must extend `BusinessEvents.PublishedBusinessEvent`** (for published events)
 - [ ] **Entity attributes must exactly match the message attributes** (no extra/missing attributes)
 - [ ] **No message attribute may reuse a name the entity inherits** from `BusinessEvents.PublishedBusinessEvent` (e.g. `EventId`) — an inherited attribute does not count, so mxbuild reports it "not present on the entity". `check -p … --references` reports it
+- [ ] **No message attribute may use a platform-reserved name** (`id`, `Type`, `GUID`, …): the entity cannot declare it, so mxbuild reports it "not present on the entity". `check` reports it as MDL-BE08 — rename it, e.g. `idValue`
 - [ ] Entity names use qualified format: `Module.EntityName`
 - [ ] Entities for published events are conventionally prefixed with `PBE_`
 - [ ] Attribute types must be valid (String, Integer, Long, Decimal, Boolean, DateTime)
@@ -235,3 +341,27 @@ any action before you call it.
 - [ ] The DESCRIBE output is parseable and can be used as a CREATE statement
 - [ ] To publish events from microflows, use `call java action BusinessEvents.PublishBusinessEvent_V2`
 - [ ] The `BusinessEvents` module must be included in the project (marketplace module)
+
+### What `check -p … --references` Reports for a CONSUMER (MDL-BE01..BE07)
+
+mxbuild validates **none** of this: measured on 11.16.1, a consumer whose `consume` names a
+message the contract does not contain builds with 0 errors, and the build never looks at the
+consumed entity, the handler, the module or the broker constants. The failure is the running
+app's — it consumes nothing, silently, or does not boot.
+
+- [ ] **BE01** the contract parses as AsyncAPI 2.x and declares at least one channel (an empty
+      one makes mxbuild throw "business events service should have definitions")
+- [ ] **BE02** every `consume` names a message in `components.messages` — **case-sensitively**
+- [ ] **BE03** the consumed entity is persistent (not a view) and extends
+      `BusinessEvents.ConsumedBusinessEvent`; a payload property with no attribute, or an
+      attribute whose type no encoding of that property holds, **warns** (the set per encoding
+      is in `businessevents.MendixAttributeTypesFor` — a `string` property accepts a `String`,
+      an `Enumeration` or a `HashedString`)
+- [ ] **BE04** the handler takes exactly one parameter, of the consumed entity or an ancestor
+- [ ] **BE05** the `BusinessEvents` module is in the project
+- [ ] **BE06** the app does **not** call `BusinessEvents.StartupBusinessEvents` — **warns**
+      when it does, on Mendix 11.16.1 and later. See "Do not start the module yourself" below
+- [ ] **BE07** `BusinessEvents.ServerUrl` has a default, and one of `BusinessEvents.ChannelName`
+      / `BusinessEvents.EventBrokerSpace` — **warns**, since both are per-environment values
+      (`mxcli constant set BusinessEvents.ServerUrl '<broker>:9092'` for a dev run). Measured:
+      with either missing the app **fails to boot**

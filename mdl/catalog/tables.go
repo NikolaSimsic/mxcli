@@ -7,6 +7,99 @@ package catalog
 //
 // History:
 //
+//	68 (ako/mxcli#3230): new authentications table (Authentication$
+//	    Authentication, Mendix 11.18) and AUTHENTICATION in objects. The
+//	    objects view is CREATE VIEW IF NOT EXISTS, so a cached catalog would
+//	    keep the old union without the bump.
+//	67 (ako/mxcli#3279): workflows_data and workflow_activities_data gain
+//	    Annotation: the workflow's header note and each activity's own note,
+//	    a standalone note's text included, so a lint rule can read a
+//	    workflow's notes as it reads a microflow's.
+//	66 (ako/mxcli#3280): new widget_actions table, one row per microflow or
+//	    nanoflow a widget calls, with the event or property that calls it
+//	    (OnChange, OnLeave, DataSource, a pluggable widget's "onClick").
+//	65 (ako/mxcli#3256): graph_dead_assets includes JAVA_ACTION. A view is
+//	    CREATE VIEW IF NOT EXISTS, so without the bump a cached catalog keeps
+//	    the old definition and graph-report never lists a dead Java action.
+//	64 (ako/mxcli#3225): testflows (Microflows$Testflow, Mendix 11.18) land
+//	    in microflows_data with MicroflowType "TESTFLOW", behind a new
+//	    testflows view and as TESTFLOW in objects; microflows_data gains
+//	    AssertCount. Without the bump a cached catalog lacks the column and
+//	    the view, and keeps reporting a microflow called only from a
+//	    testflow as having no callers.
+//	63 (ako/mxcli#1432): new flow_expressions table, every expression,
+//	    XPath constraint and variable reference of a flow's objects with
+//	    the variables each reads.
+//	62 (ako/mxcli#2725, #2633): widgets_data gains Properties (a pluggable
+//	    widget's settings as JSON keyed by Mendix property key), ObjectId and
+//	    Slot (the object-list item and the property a widget sits in, e.g. a
+//	    Data grid 2 column's "filter"); new widget_objects table, one row per
+//	    object-list item (a Data grid 2 column, a chart series).
+//	61 (ako/mxcli#2666, #1432): activities_data gains OutputVariable,
+//	    UsesReturnValue, InputVariable, BackgroundColor and ReturnValue, and
+//	    microflows_data ReturnVariableName: the variables a flow defines and
+//	    acts on, for an unused-variable rule. A CREATE TABLE IF NOT EXISTS
+//	    does not add a column to a cached catalog, so without the bump
+//	    activities_for() fails with "no such column".
+//	60 (ako/mxcli#1295): published_web_services and
+//	    published_web_service_operations, the published SOAP services and the
+//	    microflow each operation runs; refs gains `publish` edges from each
+//	    operation to its microflow and from the service to a version's header
+//	    microflow. Without the bump a cached catalog lacks the tables and
+//	    keeps reading a microflow only a SOAP operation runs as dead.
+//	59 (ako/mxcli#3021): activities_data gains idx_activities_microflow_name
+//	    (MicroflowQualifiedName, Sequence). No data changes, but a cached
+//	    catalog at the current version is opened without createTables, so
+//	    without the bump the large catalogs the index is for would never get
+//	    it, and CONV022–CONV024 would keep scanning the table once per flow.
+//	58 (ako/mxcli#2971): consumed_rest_services gains BaseUrlDynamic, set
+//	    when Studio Pro's Base URL dialog has Dynamic on (the service's
+//	    BaseUrlParameter): each Send REST request activity sets the base URL
+//	    and BaseUrl is only its design-time value. Without the bump a cached
+//	    catalog lacks the column and `report configuration` fails.
+//	57 (ako/mxcli#2782): activities_data.EntityRef names a Change and a Commit
+//	    object activity's entity (its variable's), as it already did a
+//	    delete's. No column changes, but a cached activities table keeps
+//	    answering "" for every one, and CONV022 would report nothing.
+//	56 (ako/mxcli#2808): widgets_data gains AlternativeText and ImageSource,
+//	    an image's alternative text and how it is shown, for A11Y001. A CREATE
+//	    TABLE IF NOT EXISTS does not add a column to a cached catalog, so
+//	    without the bump widgets() fails with "no such column".
+//	55 (ako/mxcli#2799): refs gains `read` edges to the constants a document
+//	    reads, call edges from a mapping to its find-by microflow and value
+//	    converter, mapping_call edges from a published REST operation, and
+//	    the page edges of widgets inside a template grid.
+//	54 (ako/mxcli#2799): refs gains menu_item edges from a menu document
+//	    (source MENU) and to a nanoflow a navigation item calls, and a call
+//	    edge to a microflow's disallow-concurrency error microflow.
+//	53 (ako/mxcli#2779): attributes gains CalculatedMicroflow, the
+//	    microflow a calculated attribute runs, so CONV017 can tell a
+//	    calculation that queries the database from one that derives a value.
+//	52 (change data capture): change_data_capture_services and
+//	    change_data_capture_sources, the latter carrying the Kafka topic each
+//	    tracked entity publishes to; refs gains `expose` edges from a CDC
+//	    service to the entity, attributes and associations it publishes
+//	    (ako/mxcli#2384 A2). Without the bump a cached catalog keeps reading a
+//	    CDC-only entity as unreferenced, which is what QUAL004 advises
+//	    removing.
+//	51 (entry points, user role tokens): microflows_data gains MarkAsUsed
+//	    and URL, pages_data MarkAsUsed, and graph_dead_assets leaves out a
+//	    document marked as used or reachable by URL (ako/mxcli#2241). Also
+//	    covers refs gaining the `xpath` edges to USER_ROLE from
+//	    '[%UserRole_X%]' tokens (ako/mxcli#2529, which shipped without a
+//	    bump): a cached catalog kept answering "no references" for a role.
+//	50 (task queue direction): refs gains `enqueue` edges, from the
+//	    microflow that places a call in a task queue to the queue, and module
+//	    cycles no longer count `queue` and `by_name` edges, which made a
+//	    queue's module "depend" on every flow it runs (ako/mxcli#2503).
+//	    Without the bump a cached catalog keeps the false module cycles.
+//	49 (constant base URL, published REST authentication):
+//	    consumed_rest_services gains BaseUrlConstant, the constant a REST
+//	    client reads its base URL from; BaseUrl held only a literal, so a
+//	    client configured per environment read as having no base URL at all.
+//	    published_rest_services gains AuthenticationTypes, as
+//	    published_odata_services has (ako/mxcli#2426). Without the bump a
+//	    cached catalog lacks the columns and `report configuration` fails.
 //	48 (workflow activities): new workflow_activities table, one row per
 //	    activity of a workflow — boundary-event paths and event sub-processes
 //	    included — with its kind and the microflow, page or workflow each of
@@ -262,7 +355,7 @@ package catalog
 //	    SnapshotSource / SourceId / SourceBranch / SourceRevision columns
 //	    from every row (issue #576).
 //	1 — initial flat schema with denormalized snapshot columns on every row.
-const CatalogSchemaVersion = "48"
+const CatalogSchemaVersion = "68"
 
 // MetaSchemaVersion is the catalog_meta key that records the schema version
 // the cache was built against.
@@ -463,6 +556,10 @@ func (c *Catalog) createTables() error {
 			IsRequired INTEGER DEFAULT 0,
 			DefaultValue TEXT,
 			IsCalculated INTEGER DEFAULT 0,
+			-- The microflow a calculated attribute runs, qualified; "" for a
+			-- stored attribute. Per attribute: the refs table's 'calculate'
+			-- edge starts at the entity (ako/mxcli#2779).
+			CalculatedMicroflow TEXT,
 			Description TEXT,
 			ProjectId TEXT,
 			SnapshotId TEXT
@@ -487,6 +584,16 @@ func (c *Catalog) createTables() error {
 			-- The flow's "Apply entity access" setting; always 0 for a nanoflow,
 			-- which has no such setting (ako/mxcli#1453).
 			ApplyEntityAccess BOOLEAN DEFAULT 0,
+			-- Studio Pro's "Mark as used", and a microflow's URL (deep link):
+			-- both make a document an entry point with no inbound edge
+			-- (ako/mxcli#2241).
+			MarkAsUsed BOOLEAN DEFAULT 0,
+			URL TEXT,
+			-- The "as $Var" name of the flow's return value (ako/mxcli#1432).
+			ReturnVariableName TEXT DEFAULT '',
+			-- The Assert activities of a testflow, loop bodies included; 0
+			-- for any other flow (ako/mxcli#3225).
+			AssertCount INTEGER DEFAULT 0,
 			ProjectId TEXT,
 			SnapshotId TEXT
 		)`,
@@ -502,6 +609,12 @@ func (c *Catalog) createTables() error {
 		// MicroflowType = 'MICROFLOW' wherever it is presented as microflows.
 		`CREATE VIEW IF NOT EXISTS rules AS
 			SELECT * FROM microflows WHERE MicroflowType = 'RULE'`,
+
+		// testflows view (Mendix 11.18, ako/mxcli#3225). Like a rule, a
+		// testflow shares the storage because it shares the body; nothing calls
+		// one — the test runner starts it.
+		`CREATE VIEW IF NOT EXISTS testflows AS
+			SELECT * FROM microflows WHERE MicroflowType = 'TESTFLOW'`,
 
 		// microflow_parameters: one row per parameter, for microflows and
 		// nanoflows alike. microflows_data carries only ParameterCount, so a
@@ -537,6 +650,8 @@ func (c *Catalog) createTables() error {
 			ParameterCount INTEGER DEFAULT 0,
 			WidgetCount INTEGER DEFAULT 0,
 			Excluded BOOLEAN DEFAULT 0,
+			-- Studio Pro's "Mark as used" (ako/mxcli#2241).
+			MarkAsUsed BOOLEAN DEFAULT 0,
 			-- The page's own Forms$Appearance (full build only, like WidgetCount).
 			Class TEXT,
 			Style TEXT,
@@ -777,6 +892,26 @@ func (c *Catalog) createTables() error {
 		)`,
 		viewWithFullSnapshot("regular_expressions"),
 
+		// authentications — outbound credentials documents (Mendix 11.18,
+		// Authentication$Authentication). AuthenticationType is Basic,
+		// OAuthClientCredentials, or the stored detail type mxcli does not
+		// model; Scopes is space-separated, as OAuth writes them.
+		`CREATE TABLE IF NOT EXISTS authentications_data (
+			Id TEXT PRIMARY KEY,
+			Name TEXT,
+			QualifiedName TEXT,
+			ModuleName TEXT,
+			Folder TEXT,
+			Description TEXT,
+			AuthenticationType TEXT,
+			Scopes TEXT,
+			ExportLevel TEXT,
+			Excluded INTEGER,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("authentications"),
+
 		// queues — task queues (Queues$Queue). Parallelism is an expression
 		// string, not a number.
 		`CREATE TABLE IF NOT EXISTS queues_data (
@@ -941,6 +1076,18 @@ func (c *Catalog) createTables() error {
 			WithEvents INTEGER DEFAULT 0,
 			RetrieveSource TEXT DEFAULT '',
 			QueueRef TEXT DEFAULT '',
+			-- The variable the object defines (without $): an action's output,
+			-- a declare's name, a loop's iterator; '' for a call whose result is
+			-- not used. UsesReturnValue is a call's "Use return value".
+			-- InputVariable is the variable a change, commit, delete, rollback
+			-- or change-variable works on, or a loop's list (ako/mxcli#2666).
+			OutputVariable TEXT DEFAULT '',
+			UsesReturnValue INTEGER DEFAULT 0,
+			InputVariable TEXT DEFAULT '',
+			-- Stored spelling: Default, Red, Orange, … ('' where none is stored).
+			BackgroundColor TEXT DEFAULT '',
+			-- An end event's return value expression.
+			ReturnValue TEXT DEFAULT '',
 			-- The canvas box: X / Y the stored middle point (describe's
 			-- @position), Width / Height its size.
 			X INTEGER DEFAULT 0,
@@ -1055,10 +1202,98 @@ func (c *Catalog) createTables() error {
 			-- in strings, under its Forms$ClientTemplate's id.
 			Caption TEXT DEFAULT '',
 			Tooltip TEXT DEFAULT '',
+			-- An image's alternative text in the default language, and how it
+			-- is shown: the Image widget's datasource (image, imageUrl, icon),
+			-- background, static or dynamic; '' for any other widget (A11Y001).
+			AlternativeText TEXT DEFAULT '',
+			ImageSource TEXT DEFAULT '',
+			-- A pluggable widget's own settings, a JSON object keyed by the
+			-- property key its package declares ("pagination", "itemSelection"),
+			-- each value as stored: an enumeration, boolean or number as text,
+			-- an expression, a qualified attribute, a text template's text in
+			-- the default language, a selection, an action's stored $Type.
+			-- Unset values are left out; '{}' for a built-in widget, so
+			-- json_extract never meets malformed JSON (ako/mxcli#2725).
+			Properties TEXT DEFAULT '{}',
+			-- The object-list item (a widget_objects row: a Data grid 2 column)
+			-- the widget is placed in, and the property of that item or of the
+			-- pluggable widget that holds it ("content", "filter",
+			-- "emptyPlaceholder"); '' for neither (ako/mxcli#2633).
+			ObjectId TEXT DEFAULT '',
+			Slot TEXT DEFAULT '',
 			ProjectId TEXT,
 			SnapshotId TEXT
 		)`,
 		viewWithFullSnapshot("widgets"),
+
+		// flow_expressions: every expression, XPath constraint and variable
+		// reference of the objects of a microflow, nanoflow or rule, with the
+		// variables each reads (ako/mxcli#1432). Kind is "expression", "xpath"
+		// or "variable" (a variable named bare, e.g. a commit's object);
+		// Variables is a JSON array of names without $. ActivityId is the
+		// activities row of the object; OwnerType and Property say where in it
+		// the text is stored (Microflows$ChangeActionItem, Value). Full build.
+		// Id is unique by construction (<flow id>#<ordinal>) and not a
+		// PRIMARY KEY: its auto-index was a fifth of the pass's cost.
+		`CREATE TABLE IF NOT EXISTS flow_expressions_data (
+			Id TEXT,
+			ActivityId TEXT,
+			MicroflowId TEXT,
+			MicroflowQualifiedName TEXT,
+			ModuleName TEXT,
+			Ordinal INTEGER DEFAULT 0,
+			OwnerType TEXT,
+			Property TEXT,
+			Kind TEXT,
+			Text TEXT,
+			Variables TEXT DEFAULT '[]',
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("flow_expressions"),
+
+		// widget_objects: one row per item of a pluggable widget's object-list
+		// property — a Data grid 2 column, a chart series (ako/mxcli#2633).
+		// Properties is the item's settings, as widgets.Properties.
+		`CREATE TABLE IF NOT EXISTS widget_objects_data (
+			Id TEXT PRIMARY KEY,
+			WidgetId TEXT,
+			ParentObjectId TEXT DEFAULT '',
+			ListKey TEXT,
+			Ordinal INTEGER DEFAULT 0,
+			Properties TEXT DEFAULT '{}',
+			ContainerId TEXT,
+			ContainerQualifiedName TEXT,
+			ContainerType TEXT,
+			ModuleName TEXT,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("widget_objects"),
+
+		// widget_actions: one row per microflow or nanoflow a widget calls,
+		// with the event or property that calls it (ako/mxcli#3280).
+		// widgets.MicroflowRef holds one microflow per widget and refs one
+		// edge per page, so neither says that a text box calls a flow on
+		// change rather than on leave. Event is the built-in widget's stored
+		// property with "Action" left off and every click spelled OnClick
+		// (OnChange, OnEnter, OnLeave, OnEnterKeyPress, OnClick, DataSource),
+		// or a pluggable widget's property key as its package declares it
+		// ("onClick", "datasource").
+		`CREATE TABLE IF NOT EXISTS widget_actions_data (
+			Id TEXT PRIMARY KEY,
+			WidgetId TEXT,
+			Event TEXT,
+			TargetType TEXT,
+			Target TEXT,
+			ContainerId TEXT,
+			ContainerQualifiedName TEXT,
+			ContainerType TEXT,
+			ModuleName TEXT,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("widget_actions"),
 
 		// xpath_expressions
 		`CREATE TABLE IF NOT EXISTS xpath_expressions_data (
@@ -1135,6 +1370,11 @@ func (c *Catalog) createTables() error {
 			MicroflowCallCount INTEGER DEFAULT 0,
 			DecisionCount INTEGER DEFAULT 0,
 			DueDate TEXT,
+			-- The note describe prints as the header annotation: the start
+			-- activity's note, where Studio Pro stores and shows it, else the
+			-- workflow's own (where mxcli wrote it before ako/mxcli#1717).
+			-- Empty for none (ako/mxcli#3279).
+			Annotation TEXT DEFAULT '',
 			ProjectId TEXT,
 			SnapshotId TEXT
 		)`,
@@ -1170,6 +1410,10 @@ func (c *Catalog) createTables() error {
 			Page TEXT,
 			UserTaskEntity TEXT,
 			CalledWorkflow TEXT,
+			-- The activity's own note (@annotation); for a standalone note
+			-- (ActivityType WorkflowAnnotation) its text. Empty for none
+			-- (ako/mxcli#3279).
+			Annotation TEXT DEFAULT '',
 			ProjectId TEXT,
 			SnapshotId TEXT
 		)`,
@@ -1191,6 +1435,52 @@ func (c *Catalog) createTables() error {
 			SnapshotId TEXT
 		)`,
 		viewWithFullSnapshot("business_event_services"),
+
+		// change_data_capture_services — one row per
+		// ChangeDataCapture$EntityChangeDataCaptureService document.
+		//
+		// Revision is the BASELINE's version, not a live one: it is what
+		// mxbuild compares the live sources against (CE1585), so it is the
+		// number that says whether the document is accepted.
+		`CREATE TABLE IF NOT EXISTS change_data_capture_services_data (
+			Id TEXT PRIMARY KEY,
+			Name TEXT,
+			QualifiedName TEXT,
+			ModuleName TEXT,
+			Documentation TEXT,
+			ServiceName TEXT,
+			AppName TEXT,
+			Excluded INTEGER DEFAULT 0,
+			Revision TEXT,
+			SourceCount INTEGER DEFAULT 0,
+			PropertyCount INTEGER DEFAULT 0,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("change_data_capture_services"),
+
+		// change_data_capture_sources — one row per tracked entity.
+		//
+		// Topic is the Kafka topic the entity's changes land on, computed as
+		// Studio Pro's editor computes it (model.ChangeDataCaptureService.Topic):
+		// the only value a downstream consumer needs, and the one the document
+		// does not store, because it is assembled from three properties in two
+		// different halves of it.
+		`CREATE TABLE IF NOT EXISTS change_data_capture_sources_data (
+			Id TEXT PRIMARY KEY,
+			ServiceId TEXT,
+			ServiceQualifiedName TEXT,
+			Entity TEXT,
+			ExposedName TEXT,
+			Version TEXT,
+			Topic TEXT,
+			AttributeCount INTEGER DEFAULT 0,
+			AssociationCount INTEGER DEFAULT 0,
+			ModuleName TEXT,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithSnapshotDateSource("change_data_capture_sources"),
 
 		// navigation_profiles
 		`CREATE TABLE IF NOT EXISTS navigation_profiles_data (
@@ -1294,6 +1584,8 @@ func (c *Catalog) createTables() error {
 			ModuleName TEXT,
 			Folder TEXT,
 			BaseUrl TEXT,
+			BaseUrlConstant TEXT,
+			BaseUrlDynamic INTEGER DEFAULT 0,
 			AuthScheme TEXT,
 			OperationCount INTEGER DEFAULT 0,
 			Documentation TEXT,
@@ -1335,6 +1627,7 @@ func (c *Catalog) createTables() error {
 			ResourceCount INTEGER DEFAULT 0,
 			OperationCount INTEGER DEFAULT 0,
 			Documentation TEXT,
+			AuthenticationTypes TEXT,
 			ProjectId TEXT,
 			SnapshotId TEXT
 		)`,
@@ -1356,6 +1649,47 @@ func (c *Catalog) createTables() error {
 			SnapshotId TEXT
 		)`,
 		viewWithSnapshotDateSource("published_rest_operations"),
+
+		// published_web_services — published SOAP services (ako/mxcli#1295).
+		// A service holds one or more versions; the version-level columns
+		// describe the newest one (LatestVersion), which is what is published.
+		`CREATE TABLE IF NOT EXISTS published_web_services_data (
+			Id TEXT PRIMARY KEY,
+			Name TEXT,
+			QualifiedName TEXT,
+			ModuleName TEXT,
+			Folder TEXT,
+			Documentation TEXT,
+			Excluded INTEGER DEFAULT 0,
+			VersionCount INTEGER DEFAULT 0,
+			OperationCount INTEGER DEFAULT 0,
+			LatestVersion INTEGER DEFAULT 0,
+			TargetNamespace TEXT,
+			HeaderAuthentication TEXT,
+			HeaderMicroflow TEXT,
+			HeaderImportMapping TEXT,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithFullSnapshot("published_web_services"),
+
+		// published_web_service_operations — one row per operation of each
+		// version of a published SOAP service.
+		`CREATE TABLE IF NOT EXISTS published_web_service_operations_data (
+			Id TEXT PRIMARY KEY,
+			ServiceId TEXT,
+			ServiceQualifiedName TEXT,
+			VersionNumber INTEGER DEFAULT 0,
+			Name TEXT,
+			Microflow TEXT,
+			Description TEXT,
+			Documentation TEXT,
+			ParameterCount INTEGER DEFAULT 0,
+			ModuleName TEXT,
+			ProjectId TEXT,
+			SnapshotId TEXT
+		)`,
+		viewWithSnapshotDateSource("published_web_service_operations"),
 
 		// external_entities — has ProjectName in addition to SnapshotDate/Source
 		`CREATE TABLE IF NOT EXISTS external_entities_data (
@@ -1645,6 +1979,10 @@ func (c *Catalog) createTables() error {
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM microflows WHERE MicroflowType = 'RULE'
 			UNION ALL
+			SELECT Id, 'TESTFLOW' as ObjectType, Name, QualifiedName, ModuleName, Folder, Description,
+				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
+			FROM microflows WHERE MicroflowType = 'TESTFLOW'
+			UNION ALL
 			SELECT Id, 'PAGE' as ObjectType, Name, QualifiedName, ModuleName, Folder, Description,
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM pages
@@ -1705,6 +2043,10 @@ func (c *Catalog) createTables() error {
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM regular_expressions
 			UNION ALL
+			SELECT Id, 'AUTHENTICATION' as ObjectType, Name, QualifiedName, ModuleName, Folder, Description,
+				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
+			FROM authentications
+			UNION ALL
 			SELECT Id, 'DATA_TRANSFORMER' as ObjectType, Name, QualifiedName, ModuleName, Folder, Description,
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM data_transformers
@@ -1753,6 +2095,10 @@ func (c *Catalog) createTables() error {
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM business_event_services
 			UNION ALL
+			SELECT Id, 'CHANGE_DATA_CAPTURE_SERVICE' as ObjectType, Name, QualifiedName, ModuleName, '' as Folder, Documentation as Description,
+				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
+			FROM change_data_capture_services
+			UNION ALL
 			SELECT Id, 'DATABASE_CONNECTION' as ObjectType, Name, QualifiedName, ModuleName, Folder, '' as Description,
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM database_connections
@@ -1764,6 +2110,10 @@ func (c *Catalog) createTables() error {
 			SELECT Id, 'PUBLISHED_REST_SERVICE' as ObjectType, Name, QualifiedName, ModuleName, Folder, Documentation as Description,
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
 			FROM published_rest_services
+			UNION ALL
+			SELECT Id, 'PUBLISHED_WEB_SERVICE' as ObjectType, Name, QualifiedName, ModuleName, Folder, Documentation as Description,
+				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
+			FROM published_web_services
 			UNION ALL
 			SELECT Id, 'EXTERNAL_ENTITY' as ObjectType, Name, QualifiedName, ModuleName, '' as Folder, '' as Description,
 				ProjectId, ProjectName, SnapshotId, SnapshotDate, SnapshotSource
@@ -1884,10 +2234,18 @@ func (c *Catalog) createTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_layouts_module ON layouts_data(ModuleName)`,
 		`CREATE INDEX IF NOT EXISTS idx_activities_microflow ON activities_data(MicroflowId)`,
 		`CREATE INDEX IF NOT EXISTS idx_activities_type ON activities_data(ActivityType)`,
+		// A flow's activities by name, in order: LintContext.ActivitiesIn, once per
+		// flow in CONV022–CONV024 and activities_for(). Without it every call
+		// scanned the table and sorted (ako/mxcli#3021).
+		`CREATE INDEX IF NOT EXISTS idx_activities_microflow_name ON activities_data(MicroflowQualifiedName, Sequence)`,
 		`CREATE INDEX IF NOT EXISTS idx_flows_microflow ON flows_data(MicroflowQualifiedName)`,
 		`CREATE INDEX IF NOT EXISTS idx_widgets_container ON widgets_data(ContainerId)`,
 		`CREATE INDEX IF NOT EXISTS idx_widgets_type ON widgets_data(WidgetType)`,
 		`CREATE INDEX IF NOT EXISTS idx_widgets_parent ON widgets_data(ParentWidgetId)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_objects_widget ON widget_objects_data(WidgetId)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_actions_widget ON widget_actions_data(WidgetId)`,
+		`CREATE INDEX IF NOT EXISTS idx_widget_actions_target ON widget_actions_data(Target)`,
+		`CREATE INDEX IF NOT EXISTS idx_flow_expressions_flow ON flow_expressions_data(MicroflowQualifiedName)`,
 		`CREATE INDEX IF NOT EXISTS idx_widget_defs_kind ON widget_definitions_data(WidgetKind)`,
 		`CREATE INDEX IF NOT EXISTS idx_widget_defs_mdlname ON widget_definitions_data(MdlName)`,
 		`CREATE INDEX IF NOT EXISTS idx_widget_def_props_widget ON widget_definition_properties_data(WidgetId)`,
@@ -1930,12 +2288,18 @@ func (c *Catalog) createTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_published_rest_name ON published_rest_services_data(Name)`,
 		`CREATE INDEX IF NOT EXISTS idx_published_rest_module ON published_rest_services_data(ModuleName)`,
 		`CREATE INDEX IF NOT EXISTS idx_published_rest_ops_service ON published_rest_operations_data(ServiceId)`,
+		`CREATE INDEX IF NOT EXISTS idx_published_ws_module ON published_web_services_data(ModuleName)`,
+		`CREATE INDEX IF NOT EXISTS idx_published_ws_ops_service ON published_web_service_operations_data(ServiceId)`,
 		`CREATE INDEX IF NOT EXISTS idx_external_entities_service ON external_entities_data(ServiceName)`,
 		`CREATE INDEX IF NOT EXISTS idx_external_entities_module ON external_entities_data(ModuleName)`,
 		`CREATE INDEX IF NOT EXISTS idx_external_actions_service ON external_actions_data(ServiceName)`,
 		`CREATE INDEX IF NOT EXISTS idx_external_actions_module ON external_actions_data(ModuleName)`,
 		`CREATE INDEX IF NOT EXISTS idx_business_events_service ON business_events_data(ServiceId)`,
 		`CREATE INDEX IF NOT EXISTS idx_business_events_module ON business_events_data(ModuleName)`,
+		`CREATE INDEX IF NOT EXISTS idx_cdc_services_name ON change_data_capture_services_data(QualifiedName)`,
+		`CREATE INDEX IF NOT EXISTS idx_cdc_services_module ON change_data_capture_services_data(ModuleName)`,
+		`CREATE INDEX IF NOT EXISTS idx_cdc_sources_service ON change_data_capture_sources_data(ServiceId)`,
+		`CREATE INDEX IF NOT EXISTS idx_cdc_sources_entity ON change_data_capture_sources_data(Entity)`,
 		`CREATE INDEX IF NOT EXISTS idx_contract_entities_service ON contract_entities_data(ServiceId)`,
 		`CREATE INDEX IF NOT EXISTS idx_contract_entities_module ON contract_entities_data(ModuleName)`,
 		`CREATE INDEX IF NOT EXISTS idx_contract_actions_service ON contract_actions_data(ServiceId)`,
@@ -2028,11 +2392,20 @@ func (c *Catalog) createTables() error {
 		// graph_dead_assets — referenceable documents with no inbound edge.
 		// Restricted to types that *should* be referenced if used; enums/constants/
 		// layouts are excluded because their inbound edges aren't fully captured yet.
+		// A Java action's inbound edges come from the model (a microflow's call),
+		// so it belongs here; a call from other Java code is invisible to the
+		// catalog either way (ako/mxcli#3256).
 		`CREATE VIEW IF NOT EXISTS graph_dead_assets AS
 			SELECT o.QualifiedName, o.ObjectType, o.ModuleName
 			FROM objects o
-			WHERE o.ObjectType IN ('ENTITY', 'MICROFLOW', 'NANOFLOW', 'PAGE', 'SNIPPET')
-				AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.TargetName = o.QualifiedName)`,
+			WHERE o.ObjectType IN ('ENTITY', 'MICROFLOW', 'NANOFLOW', 'PAGE', 'SNIPPET', 'JAVA_ACTION')
+				AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.TargetName = o.QualifiedName)
+				-- An entry point is used without an inbound edge: Studio Pro's
+				-- "Mark as used", and a page or microflow URL (ako/mxcli#2241).
+				AND NOT EXISTS (SELECT 1 FROM microflows m WHERE m.QualifiedName = o.QualifiedName
+					AND (m.MarkAsUsed OR COALESCE(m.URL, '') <> ''))
+				AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.QualifiedName = o.QualifiedName
+					AND (p.MarkAsUsed OR COALESCE(p.URL, '') <> ''))`,
 
 		// graph_refkind_distribution — the edge vocabulary (calibrates the others).
 		`CREATE VIEW IF NOT EXISTS graph_refkind_distribution AS

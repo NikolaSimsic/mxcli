@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 
@@ -46,9 +47,9 @@ var (
 // Seams for tests: resolving mx, running a tool, and reading the project's
 // Mendix version.
 var (
-	postInstallResolveMx = func(mendixVer string) (string, error) {
-		return docker.ResolveMxForVersion("", mendixVer)
-	}
+	// The repairs write the project's model, so only its own release's mx may
+	// run them (ako/mxcli#2681).
+	postInstallResolveMx     = mxForModelWrite
 	postInstallRunTool       = docker.RunToolPreservingFormat
 	postInstallMendixVersion = mendixVersionOf
 )
@@ -62,6 +63,12 @@ func runPostInstallRepairs(out, stderr io.Writer, mprPath, mendixVer string, rep
 		return
 	}
 	mxPath, err := postInstallResolveMx(mendixVer)
+	var releaseErr *mxReleaseError
+	if errors.As(err, &releaseErr) {
+		fmt.Fprintf(out, "\n  Warning: %v\n  so the post-install repairs did not run. Once the matching mx is installed:\n", releaseErr)
+		printManualRepairs(out, mprPath, repairs)
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(out, "\n  Warning: no mx for Mendix %s (%v), so the post-install repairs did not run.\n", mendixVer, err)
 		fmt.Fprintf(out, "  Run 'mxcli setup mxbuild -p %s', then:\n", mprPath)
@@ -103,4 +110,23 @@ func printManualRepairs(out io.Writer, mprPath string, repairs []postInstallRepa
 		fmt.Fprintf(out, "      %s -p %s   # %s\n", r.fixCmd, mprPath, r.clears)
 	}
 	fmt.Fprintf(out, "      mxcli docker check -p %s\n", mprPath)
+}
+
+// repairReference runs on a freshly built reference project the repairs a
+// module install runs on the app, so `marketplace diff` compares like with
+// like. Without them every snippet whose stored widgets the repair rewrites
+// read as a local edit of an untouched module (ako/mxcli#2367). A failure is
+// an error: a half-repaired reference reports false edits, and must not be
+// cached.
+func repairReference(mprPath, mendixVer string) error {
+	mxPath, err := postInstallResolveMx(mendixVer)
+	if err != nil {
+		return fmt.Errorf("locate mx for Mendix %s to repair the reference: %w", mendixVer, err)
+	}
+	for _, r := range moduleRepairs {
+		if _, err := postInstallRunTool(mxPath, mprPath, r.subcommand, io.Discard, io.Discard); err != nil {
+			return fmt.Errorf("repair the reference project (%s, as install does on the app): %w", r.subcommand, err)
+		}
+	}
+	return nil
 }

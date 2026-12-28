@@ -62,6 +62,7 @@ CE0463 of the stored project:
 | Label | Meaning | Fix |
 |---|---|---|
 | `` stale widget definition — `mxcli fix widgets` fixes it `` | the resync clears it | `mxcli fix widgets -p app.mpr` updates the project's widgets and keeps MPR v2 |
+| `a value in a property the widget hides — update-widgets clears it by resetting <properties>` | the resync clears it by replacing values the project set with the widget's defaults: properties its editorConfig hides for the values given. The widget's type is unchanged. | not `fix widgets`, which drops the values and leaves a script that sets them to bring the error back: leave the properties out of the script, or change the values that hide them. `mxcli widget describe` says when it could not read the widget's hide rules. |
 | `persists after update-widgets` | the resync does not clear it: something in the stored widget is wrong in a way a resync does not repair (if mxcli wrote the widget, that is an mxcli defect worth reporting) | not a resync; see [Pluggable Widgets](../guides/pluggable-widgets.md) |
 
 The verdict and the exit status are always the stored project's. The re-check
@@ -133,6 +134,27 @@ Error: project check failed: exit status 1
 - **Pre-build gate** -- `mxcli docker build` runs the same check automatically before building, on the project as stored (use `--skip-check` to bypass; `--update-widgets` checks and builds a widget-normalised copy instead)
 - **CI pipelines** -- fail fast on invalid projects before spending time on a full build
 - **Iterative development** -- check after each MDL script execution to catch errors early
+
+## Keeping scratch files out of the copy
+
+`docker check` and `docker build` copy the project to `$TMPDIR` before running
+`mx`. Build output, caches and VCS folders are left out; anything else in the
+project folder goes along — test data, screenshots, a browser profile an agent
+keeps there. A `.mxcliignore` at the project root names what to leave out as
+well, one gitignore-style pattern per line:
+
+```text
+# agent scratch space
+scratch/
+/docs/media/
+*.mp4
+```
+
+A trailing `/` matches folders only; a `/` before the end anchors the pattern
+to the project root, otherwise it matches a name at any depth. Negation (`!`)
+and `**` are not supported and are refused. The `.mpr` and `mprcontents/` are
+copied whatever the file says. The project's `.gitignore` is not read: a team
+may ignore a file `mx` needs because CI produces it.
 
 ## Integration with mxcli docker build
 

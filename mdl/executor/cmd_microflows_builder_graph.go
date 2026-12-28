@@ -15,6 +15,9 @@ import (
 // buildFlowGraph converts AST statements to a Microflow flow graph.
 // Note: posY represents the CENTER LINE for element alignment, not the top position.
 func (fb *flowBuilder) buildFlowGraph(stmts []ast.MicroflowStatement, returns *ast.MicroflowReturnType) *microflows.MicroflowObjectCollection {
+	// A call re-assignment the visitor lowered is undone where a call involved
+	// returns nothing (ako/mxcli#1257, #953): only here are the callees known.
+	stmts = ast.RestoreVoidCallReassignments(stmts, fb.isVariableDeclared, fb.callReturnsVoid)
 	// Initialize maps if not set
 	if fb.measurer == nil {
 		fb.measurer = &layoutMeasurer{varTypes: fb.varTypes}
@@ -143,14 +146,7 @@ func (fb *flowBuilder) buildFlowGraph(stmts []ast.MicroflowStatement, returns *a
 		if activityID != "" {
 			fb.applyPendingAnnotations(activityID)
 			// Connect to previous object with horizontal SequenceFlow.
-			// When incomingRedirect is set (retry-loop error handler built a
-			// merge before the activity), the inbound flow terminates at the
-			// merge instead of the activity itself.
 			inboundTarget := activityID
-			if fb.incomingRedirect != "" {
-				inboundTarget = fb.incomingRedirect
-				fb.incomingRedirect = ""
-			}
 			var flow *microflows.SequenceFlow
 			if pendingCase != "" {
 				flow = newHorizontalFlowWithCase(lastID, inboundTarget, pendingCase)
@@ -177,7 +173,7 @@ func (fb *flowBuilder) buildFlowGraph(stmts []ast.MicroflowStatement, returns *a
 			}
 			applyUserAnchors(flow, originAnchor, destAnchor)
 			fb.flows = append(fb.flows, flow)
-			fb.addPendingErrorHandlerFlowForStatement(lastID, activityID, stmt, statementsReferenceVar(stmts[i+1:], fb.errorHandlerSkipVar))
+			fb.addPendingErrorHandlerFlowForStatement(lastID, activityID, stmt, stmts[i+1:])
 			fb.previousStmtAnchor = stmtAnchor
 
 			// For compound statements (IF, LOOP), the exit point differs from entry point
@@ -248,7 +244,7 @@ func (fb *flowBuilder) buildFlowGraph(stmts []ast.MicroflowStatement, returns *a
 		if len(fb.returnValue) > 1 && fb.returnValue[0] == '$' {
 			endStmt = &ast.ReturnStmt{Value: &ast.VariableExpr{Name: fb.returnValue[1:]}}
 		}
-		fb.addPendingErrorHandlerFlowForStatement(lastID, endEvent.ID, endStmt)
+		fb.addPendingErrorHandlerFlowForStatement(lastID, endEvent.ID, endStmt, nil)
 		fb.terminatePendingErrorHandlersAtEnd(returns)
 		fb.previousStmtAnchor = nil
 	} else {
@@ -272,12 +268,22 @@ func (fb *flowBuilder) buildFlowGraph(stmts []ast.MicroflowStatement, returns *a
 	// end event, so it cannot create the over-connection that pass fixes.
 	fb.resolveJoins()
 
+	// After every merge and every flow into one exists, before anything moves:
+	// the test is "same position", which is only the declared one here.
+	fb.collapseCoincidentMerges()
+
+	// Once every merge exists: the flows out of the start event and out of a
+	// merge, which no @curve can address, follow the orthogonal lines around
+	// them (ako/mxcli#3310).
+	fb.orthogonalUnaddressedFlows()
+
 	// Rows last: every object exists and every container has its final size, so
 	// this is the first point where a row's real depth is known.
 	fb.separateRows()
 
 	// Note lines after everything has moved: the sides that face each other
 	// depend on where the note and its element finally sit.
+	fb.resolveNoteLinks(startEvent.ID)
 	orientAnnotationFlows(fb.objects, fb.annotationFlows)
 
 	return &microflows.MicroflowObjectCollection{
@@ -352,6 +358,14 @@ func collectListInputVariables(stmts []ast.MicroflowStatement) map[string]bool {
 					walk(s.ErrorHandling.Body)
 				}
 			case *ast.SendEmailStmt:
+				if s.ErrorHandling != nil {
+					walk(s.ErrorHandling.Body)
+				}
+			case *ast.IncrementCounterStmt:
+				if s.ErrorHandling != nil {
+					walk(s.ErrorHandling.Body)
+				}
+			case *ast.SetGaugeStmt:
 				if s.ErrorHandling != nil {
 					walk(s.ErrorHandling.Body)
 				}
@@ -494,6 +508,10 @@ func collectObjectInputVariables(stmts []ast.MicroflowStatement) map[string]bool
 				if s.ErrorHandling != nil {
 					walk(s.ErrorHandling.Body)
 				}
+			case *ast.CallMLModelStmt:
+				if s.ErrorHandling != nil {
+					walk(s.ErrorHandling.Body)
+				}
 			case *ast.RestCallStmt:
 				walkExpr(s.URL)
 				for _, param := range s.URLParams {
@@ -513,6 +531,24 @@ func collectObjectInputVariables(stmts []ast.MicroflowStatement) map[string]bool
 					walk(s.ErrorHandling.Body)
 				}
 			case *ast.SendEmailStmt:
+				for _, e := range s.Expressions() {
+					walkExpr(e)
+				}
+				if s.ErrorHandling != nil {
+					walk(s.ErrorHandling.Body)
+				}
+			case *ast.AssertStmt:
+				for _, e := range s.Expressions() {
+					walkExpr(e)
+				}
+			case *ast.IncrementCounterStmt:
+				for _, e := range s.Expressions() {
+					walkExpr(e)
+				}
+				if s.ErrorHandling != nil {
+					walk(s.ErrorHandling.Body)
+				}
+			case *ast.SetGaugeStmt:
 				for _, e := range s.Expressions() {
 					walkExpr(e)
 				}
@@ -674,6 +710,9 @@ func (fb *flowBuilder) addStatement(stmt ast.MicroflowStatement) model.ID {
 				Annotations: s.Annotations,
 			})
 		}
+		if s.ReassignedBy != "" && fb.refuseReassignment(s) {
+			return fb.addChangeVariableAction(s)
+		}
 		if fb.isListVariable(s.Target) {
 			return fb.addReplaceListAction(s)
 		}
@@ -739,6 +778,8 @@ func (fb *flowBuilder) addStatement(stmt ast.MicroflowStatement) model.ID {
 		return fb.addExecuteDatabaseQueryAction(s)
 	case *ast.CallExternalActionStmt:
 		return fb.addCallExternalActionAction(s)
+	case *ast.CallMLModelStmt:
+		return fb.addCallMLModelAction(s)
 	case *ast.ShowPageStmt:
 		return fb.addShowPageAction(s)
 	case *ast.ClosePageStmt:
@@ -757,6 +798,12 @@ func (fb *flowBuilder) addStatement(stmt ast.MicroflowStatement) model.ID {
 		return fb.addRestCallAction(s)
 	case *ast.SendEmailStmt:
 		return fb.addSendEmailAction(s)
+	case *ast.AssertStmt:
+		return fb.addAssertAction(s)
+	case *ast.IncrementCounterStmt:
+		return fb.addIncrementCounterAction(s)
+	case *ast.SetGaugeStmt:
+		return fb.addSetGaugeAction(s)
 	case *ast.SendRestRequestStmt:
 		return fb.addSendRestRequestAction(s)
 	case *ast.ImportFromMappingStmt:
@@ -770,10 +817,16 @@ func (fb *flowBuilder) addStatement(stmt ast.MicroflowStatement) model.ID {
 		return fb.addCallWorkflowAction(s)
 	case *ast.GetWorkflowDataStmt:
 		return fb.addGetWorkflowDataAction(s)
+	case *ast.GetAuthenticationDataStmt:
+		return fb.addGetAuthenticationDataAction(s)
 	case *ast.GetWorkflowsStmt:
 		return fb.addGetWorkflowsAction(s)
 	case *ast.GetWorkflowActivityRecordsStmt:
 		return fb.addGetWorkflowActivityRecordsAction(s)
+	case *ast.GenerateJumpToOptionsStmt:
+		return fb.addGenerateJumpToOptionsAction(s)
+	case *ast.ApplyJumpToOptionStmt:
+		return fb.addApplyJumpToOptionAction(s)
 	case *ast.WorkflowOperationStmt:
 		return fb.addWorkflowOperationAction(s)
 	case *ast.SetTaskOutcomeStmt:
@@ -792,4 +845,25 @@ func (fb *flowBuilder) addStatement(stmt ast.MicroflowStatement) model.ID {
 		// For now, skip unknown statement types
 		return ""
 	}
+}
+
+// callReturnsVoid reports whether a microflow or nanoflow call targets a flow
+// the script or the project says returns nothing. A stored flow with no
+// return type reads back as nil, the same as one not found (flowReturnsVoid),
+// so nil counts as void only when there is a project to have looked in; with
+// none, an unresolved callee is not void.
+func (fb *flowBuilder) callReturnsVoid(s ast.MicroflowStatement) bool {
+	var rt microflows.DataType
+	switch st := s.(type) {
+	case *ast.CallMicroflowStmt:
+		rt = fb.lookupMicroflowReturnType(st.MicroflowName.String())
+	case *ast.CallNanoflowStmt:
+		rt = fb.lookupNanoflowReturnType(st.NanoflowName.String())
+	default:
+		return false
+	}
+	if rt == nil {
+		return fb.backend != nil
+	}
+	return flowReturnsVoid(rt)
 }

@@ -102,6 +102,10 @@ FAIL  the board is 81 squares
       expected length($result) = 81, actual: 27
 ```
 
+Every `@expect` is evaluated, and each one that fails is reported, joined by `; `.
+An assertion combined with `and` / `or` reports each comparison it can type
+(`actual: $A = 3, $B = 5`).
+
 The value is omitted rather than guessed when neither side of the comparison
 establishes a type (`@expect $a = $b`), because Mendix's expression engine is
 typed and a wrong guess would break the build instead of the test.
@@ -217,7 +221,8 @@ rather than left to trip you up:
   and parentheses, so a `where Value = 5` in the query is left alone.
 - **Every selected column needs a name.** Mendix's OQL rejects a bare
   `select count(*)` with *"All OQL select columns must have a name"*, so write
-  `select count(*) as n`. That comes back as an ERROR, not a pass.
+  `select count(*) as n`. A column with no name is refused when the test is
+  parsed, so `mxcli check` reports it and a run makes the test an ERROR.
 
 Operators: `=`, `!=` (`<>` accepted), `<`, `<=`, `>`, `>=`. Numbers compare
 numerically even though the runtime returns them as strings.
@@ -229,6 +234,13 @@ entity, malformed OQL, a non-scalar result, or something that was never a query:
 ERROR  dealing a board writes 81 cells
        @verify select count(*) as n from Sudoku.NoSuch = 1: OQL error: Unknown entity
 ```
+
+With a project, `mxcli check suite.test.mdl -p app.mpr` reports the unknown
+entity first (`MDL-TEST01`, on the `@verify`'s line), and an unknown attribute
+in the WHERE clause or a selected column — bare in a single-source query
+(`where Value = 0`), or through an alias (`c.Value`). A bare name in a query
+with a JOIN or a subquery, and a path through an association, are left to the
+run.
 
 and a false one fails with the value that came back:
 

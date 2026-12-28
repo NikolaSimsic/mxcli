@@ -72,6 +72,11 @@ var (
 	// plain value to Visible, `Attr in (…)` to VisibleWhen, `roles (…)` to
 	// VisibleRoles. One property, four keys.
 	visibilityKeys = []string{"Visible", "VisibleIf", "VisibleWhen", "VisibleRoles"}
+	// Every Forms$ widget stores a TabIndex (applyWidgetBase writes it), so
+	// the tail takes it for every kind it runs for (ako/mxcli#3168). Not part
+	// of appearanceKeys: a table row or cell, a layout grid column, takes those
+	// and stores no TabIndex.
+	tabIndexKeys = []string{"TabIndex"}
 )
 
 // inputReads are what every attribute-bound input's builder reads. OnEnter /
@@ -95,22 +100,26 @@ var nativeWidgetKinds = map[string]nativeWidgetKind{
 	// Inputs.
 	"textbox": {stored: "Forms$TextBox", tail: true, visible: true,
 		reads: withReads(inputReads, "Placeholder", "ReadOnlyStyle", "Password", "Validation", "ValidationMessage",
-			"SubmitBehaviour", "SubmitOnInputDelay", "KeyboardType", "OnEnterKeyPress", "OnEnterKeyPressAction")},
+			"SubmitBehaviour", "SubmitOnInputDelay", "KeyboardType", "OnEnterKeyPress", "OnEnterKeyPressAction",
+			"AutoFocus", "AriaRequired", "Autocomplete", "AutocompletePurpose")},
 	"textarea": {stored: "Forms$TextArea", tail: true, visible: true,
 		reads: withReads(inputReads, "Placeholder", "ReadOnlyStyle", "NumberOfLines", "Autocomplete",
-			"SubmitBehaviour", "SubmitOnInputDelay")},
+			"SubmitBehaviour", "SubmitOnInputDelay", "AriaRequired")},
 	"datepicker": {stored: "Forms$DatePicker", tail: true, visible: true,
-		reads: withReads(inputReads, "ReadOnlyStyle")},
+		reads: withReads(inputReads, "ReadOnlyStyle", "AriaRequired")},
 	"dropdown":     {stored: "Forms$DropDown", tail: true, visible: true, reads: withReads(inputReads)},
 	"checkbox":     {stored: "Forms$CheckBox", tail: true, visible: true, reads: withReads(inputReads, "ReadOnlyStyle", "LabelPosition")},
-	"radiobuttons": {stored: "Forms$RadioButtonGroup", tail: true, visible: true, reads: withReads(inputReads, "ReadOnlyStyle", "RenderHorizontal")},
+	"radiobuttons": {stored: "Forms$RadioButtonGroup", tail: true, visible: true, reads: withReads(inputReads, "ReadOnlyStyle", "RenderHorizontal", "AriaRequired")},
 	"filemanager": {stored: "Forms$FileManager", tail: true, visible: true,
 		reads: []string{"Label", "ShowLabel", "Type", "MaxFileSize", "AllowedExtensions", "ShowFileInBrowser"}},
 
 	// Text.
 	"dynamictext": {stored: "Forms$DynamicText", tail: true, visible: true,
 		reads: []string{"Content", "ContentParams", "Attribute", "RenderMode", "NativeTextStyle"}},
-	"title": {stored: "Forms$Title", tail: true, visible: true, reads: []string{"Content"}},
+	// A page title shows its page's Title and stores no text of its own
+	// (Forms$Title has no caption, mendixlabs/mxcli#1373); `Content:` was
+	// accepted and dropped (ako/mxcli#2768).
+	"title": {stored: "Forms$Title", tail: true, visible: true, reads: []string{}},
 	"label": {stored: "Forms$Label", tail: true, visible: true, reads: []string{"Content"}},
 
 	// Buttons. `ContentParams:` is what describe printed for a button's caption
@@ -128,6 +137,7 @@ var nativeWidgetKinds = map[string]nativeWidgetKind{
 		reads: []string{"Caption", "Collapsible", "HeaderMode"}},
 	"tabcontainer": {stored: "Forms$TabControl", tail: true, visible: true},
 	"layoutgrid":   {stored: "Forms$LayoutGrid", tail: true, visible: true, reads: []string{"Width"}},
+	"table":        {stored: "Forms$Table", tail: true, visible: true, reads: []string{"WidthUnit", "ColumnWidths"}},
 	// A top-level `row` / `column` is a container holding a one-row layout
 	// grid: the tail writes the container, the row's or column's own builder
 	// reads the rest.
@@ -163,6 +173,11 @@ var nativeWidgetKinds = map[string]nativeWidgetKind{
 		reads: []string{"Class", "Size", "SizeMode", "ToggleMode"}},
 	"layoutheader region": {stored: "Forms$Header"},
 	"layoutgrid row":      {stored: "Forms$LayoutGridRow", reads: layoutGridRowReads},
+	// A classic table's row has an appearance and a visibility; its cell an
+	// appearance, its spans and the header flag — and no visibility, which
+	// Forms$DbTableCell does not store (ako/mxcli#2622).
+	"table row":  {stored: "Forms$TableRow", reads: withReads(appearanceKeys, visibilityKeys...)},
+	"table cell": {stored: "Forms$DbTableCell", reads: withReads(appearanceKeys, "RowSpan", "ColSpan", "Header")},
 	"layoutgrid column": {stored: "Forms$LayoutGridColumn",
 		reads: withReads(appearanceKeys, "VerticalAlignment", "DesktopWidth", "TabletWidth", "PhoneWidth")},
 	"navigationlist item": {stored: "Forms$NavigationListItem",
@@ -182,6 +197,8 @@ var nativeChildKinds = map[string]string{
 	"scrollcontainer region": "scrollcontainer region",
 	"layoutheader region":    "layoutheader region",
 	"layoutgrid row":         "layoutgrid row",
+	"table row":              "table row",
+	"row cell":               "table cell",
 	"row column":             "layoutgrid column",
 	"navigationlist item":    "navigationlist item",
 	"dataview footer":        "dataview footer",
@@ -314,7 +331,7 @@ var nativeWidgetKeyAliases = map[string]string{"onclick": "Action"}
 func nativeWidgetKeySets(k nativeWidgetKind) [][]string {
 	sets := [][]string{k.reads}
 	if k.tail {
-		sets = append(sets, appearanceKeys)
+		sets = append(sets, appearanceKeys, tabIndexKeys)
 		if k.visible {
 			sets = append(sets, visibilityKeys)
 		}
@@ -427,12 +444,23 @@ var (
 	nativeTextKinds   = map[string]bool{"dynamictext": true, "title": true, "label": true}
 )
 
+// titleTextHint says where a heading's own text goes: a page title widget
+// always shows its page's Title (ako/mxcli#2768).
+const titleTextHint = "a page title widget shows its page's Title, which the page's `Title:` sets; " +
+	"for heading text of its own use `dynamictext name (Content: '…', RenderMode: H2)`"
+
 // nativeWidgetPropHint names what the author most likely meant: the property
 // this kind uses for the thing the key means on another widget, or the
 // nearest key it takes.
 func nativeWidgetPropHint(kind, keyword, key string) string {
 	if h := inputEventHint(kind, key); h != "" {
 		return h
+	}
+	if kind == "title" {
+		switch strings.ToLower(key) {
+		case "content", "contentparams", "caption", "captionparams":
+			return titleTextHint
+		}
 	}
 	switch strings.ToLower(key) {
 	case "caption", "captionparams":

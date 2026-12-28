@@ -209,6 +209,8 @@ made outside Studio Pro:
 mxcli git commit -m "Add order history page" -p app.mpr
 mxcli git commit -m "Fix stock filter" -p app.mpr --push
 mxcli git commit -m "WIP" -p app.mpr --dry-run
+mxcli git commit -m "Add Thing" -p app.mpr --tracked-only
+mxcli git commit -F msg.txt -p app.mpr      # message from a file; -F - reads stdin
 ```
 
 In order it:
@@ -220,7 +222,9 @@ In order it:
    own `.mendix-cache/`, `deployment/`, `theme-cache/` and `.mxcli/`, the
    folders Studio Pro, mxbuild and mxcli create beside the `.mpr`. A folder of
    the same name further down, such as `resources/deployment/`, is committed;
-3. runs `git commit` with your message and your git identity;
+3. runs `git commit` with your message and your git identity — `-m`, or
+   `-F <file>` (`-F -` for stdin) for a multi-line message with a body and
+   trailers, as `git commit -F` takes it;
 4. computes the mx_metadata note from the new commit and attaches it, and
    prints the `git push origin <branch> refs/notes/mx_metadata` command —
    `--push` runs it for you, because the branch and the notes ref must travel
@@ -232,6 +236,13 @@ commit the conflict markers. `--dry-run` verifies and reports (including
 ContentsHash drift, which it does not repair — a dry run writes nothing),
 and reports what it would commit without committing. It stages into a copy of
 the index, so whatever you had staged is left exactly as it was.
+
+`--tracked-only` stages less in step 2: the model (the `.mpr` and
+`mprcontents/`, a new document's new unit file included), the changes to files
+git already tracks, and what you staged yourself — but no other new file. A
+scratch script left in the project folder stays out of the commit, and the run
+lists the untracked files it left out. Use it when an agent commits unattended,
+where nobody reads the `--dry-run` listing.
 
 ## Merging branches: `mxcli git merge`
 
@@ -256,7 +267,14 @@ HEAD) and theirs revisions are checked out into temporary worktrees and the
 three projects' .mpr files go to `mx merge` (resolved for the project's
 Mendix version; MINE is never the working tree mid-merge — the engine
 chokes on the conflicted state); the engine writes its result into MINE and
-it is copied back, so the engine owns the `.mpr`:
+it is copied back, so the engine owns the `.mpr`. The engine must be the
+project's own Mendix release: an mx of another version (an `mx` on PATH, or
+the only cached download), or one whose version cannot be told, is refused
+before it runs and the merge is aborted. An installed or cached mx of the
+project's release is used before an `mx` on PATH. Install the matching one with
+`mxcli setup mxbuild --version <project version>`, which is the usual first
+step on a Linux container or CI runner; `--mxbuild-path` names an mx on
+purpose (the folder must hold one), and then a mismatch is only a warning:
 
 - what the engine auto-resolves is copied back, hash-checked, staged and
   committed as the normal two-parent merge commit, with the note attached.

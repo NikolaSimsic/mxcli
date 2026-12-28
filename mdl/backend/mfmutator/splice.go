@@ -90,6 +90,8 @@ type Mutator struct {
 	// splice_edit.go); edited are the stored activities a Replace edited so.
 	carried map[string][]byte
 	edited  map[string]bool
+	// keepCaptions is set by KeepUnstatedCaptions (splice_edit.go).
+	keepCaptions bool
 }
 
 var _ backend.MicroflowMutator = (*Mutator)(nil)
@@ -350,13 +352,24 @@ func (m *Mutator) spliceOnFlow(g *graph, f flowRef, frag *backend.MicroflowFragm
 	var entrySide, exitSide int
 	if frag.Placed {
 		// The script stated where the fragment goes: it stays where the
-		// builder put it, nothing is moved to make room, and each new end
-		// faces the node it connects to.
+		// builder put it, what follows it moves along when it would be drawn
+		// over (ako/mxcli#3149), and each new end faces the node it connects to.
+		if err := m.makeRoomPast(g, fb, f, x, y); err != nil {
+			return err
+		}
 		if entrySide, exitSide, err = placedSides(frag, x, y); err != nil {
 			return err
 		}
 	} else if entrySide, exitSide, err = m.makeRoom(g, fb, f, x, y); err != nil {
 		return err
+	}
+	// A side the script states for an end wins over the one facing the
+	// neighbour (ako/mxcli#3149).
+	if frag.EntryTo != nil {
+		entrySide = *frag.EntryTo
+	}
+	if frag.ExitFrom != nil {
+		exitSide = *frag.ExitFrom
 	}
 	destIdx, destVec := flowEnd(f.doc, "Destination")
 	if err := m.addFragmentIn(frag, scope); err != nil {
@@ -430,6 +443,62 @@ func (m *Mutator) makeRoom(g *graph, fb *fragmentBox, f flowRef, x, y *node) (en
 		return 0, 0, err
 	}
 	return side(ax, -s), side(ax, s), nil
+}
+
+// makeRoomPast is makeRoom for a fragment the script places itself: the
+// fragment stays where it is stated, and when its far edge, plus a gap, runs
+// into y, everything from y on along the flow moves along by what is missing.
+// `insert after $X begin @position(600, 200) log … end` drew the log 80px into
+// the commit after it, which then connected back right to left
+// (ako/mxcli#3149). Without a stated position the gap is made the same way
+// (makeRoom).
+//
+// What follows is left where it is when the script states its position too —
+// a create or modify that draws the whole flow says where everything goes —
+// and a fragment the script draws over something that stays is refused.
+func (m *Mutator) makeRoomPast(g *graph, fb *fragmentBox, f flowRef, x, y *node) error {
+	ax, s, err := flowAxis(x, y)
+	if err != nil {
+		return nil // no axis to make room along; placedSides says what it can
+	}
+	scope := x.loop
+	a := x.pos.get(ax) + s*x.size.get(ax)/2 // x's far edge
+	near, far := fb.min.get(ax), fb.max.get(ax)
+	if s < 0 {
+		near, far = far, near
+	}
+	if s*(near-a) < 0 {
+		// Drawn before x, against the flow: nothing past it to move.
+		return m.placedClear(g, fb, scope, f)
+	}
+	b := y.pos.get(ax) - s*y.size.get(ax)/2 // y's near edge
+	if deficit := s*(far-b) + minGap; deficit > 0 {
+		cut := float64(a+near) / 2
+		if m.pinnedPast(g, scope, ax, s, cut, "") != nil {
+			return nil // what follows is drawn where the script states
+		}
+		m.shiftIn(g, scope, ax, s, cut, s*deficit, "")
+	}
+	return m.placedClear(g, fb, scope, f)
+}
+
+// placedClear refuses a placed fragment drawn over an object that stays.
+func (m *Mutator) placedClear(g *graph, fb *fragmentBox, scope string, f flowRef) error {
+	// The start event is not counted: it is drawn beside the first activity,
+	// and a script that places a new first statement states @start with it,
+	// so where the start stands is the statement's own layout, not stored
+	// work the fragment would cover.
+	skip := ""
+	for _, n := range g.order {
+		if n.loop == scope && n.typ == "Microflows$StartEvent" {
+			skip = n.id
+		}
+	}
+	if err := fb.checkRoomIn(g, scope, skip, f.id); err != nil {
+		return fmt.Errorf("%w; state an @position where there is room, or leave @position out so that the "+
+			"statements are placed in the gap and what follows moves along", err)
+	}
+	return nil
 }
 
 // placedSides returns the sides a placed fragment's new flow ends connect at:
@@ -1089,6 +1158,41 @@ func (m *Mutator) RemoveNotes(target model.ID) error {
 	return nil
 }
 
+// SetNoteText sets the text of the note attached to target that reads from
+// (line breaks compared as LF) to to, in place: the note keeps its $ID, its
+// place and every line drawn from it, so a note shared with other activities
+// reads the new text on all of them (ako/mxcli#3313).
+func (m *Mutator) SetNoteText(target model.ID, from, to string) error {
+	g := m.graph()
+	x, err := g.anyNode(target)
+	if err != nil {
+		return err
+	}
+	lf := func(s string) string { return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n") }
+	var match *node
+	for _, af := range g.annotationFlows(x.id) {
+		other := af.origin
+		if other == x.id {
+			other = af.dest
+		}
+		n := g.nodes[other]
+		if n == nil || n.typ != "Microflows$Annotation" || lf(dString(n.doc, "Caption")) != lf(from) {
+			continue
+		}
+		if match != nil && match.id != n.id {
+			return fmt.Errorf("two notes on %s read %q, so the one to reword is not known", describeNode(x), from)
+		}
+		match = n
+	}
+	if match == nil {
+		return fmt.Errorf("no note on %s reads %q", describeNode(x), from)
+	}
+	if !dSet(match.doc, "Caption", to) {
+		return fmt.Errorf("the note %q on %s stores no Caption", from, describeNode(x))
+	}
+	return nil
+}
+
 // AddNotes attaches the notes frag holds to target, in place: target, its
 // flows and every other element stay. frag is one stand-in object — what the
 // builder drew the notes against — and the notes and their lines to it; each
@@ -1246,17 +1350,84 @@ func (m *Mutator) SetCondition(target model.ID, expression, caption string) erro
 // @start that differs from the stored one. Only the node's RelativeMiddlePoint
 // changes. Its flows keep their ends, sides and control vectors — a control
 // vector is relative to its end, so a curve keeps its shape — and no other
-// node moves. A node inside a loop body is refused: its coordinates are
-// relative to the loop box, and alter does not edit inside a loop yet.
+// node moves. A node inside a loop body is placed in the loop box's
+// coordinates, which is what its stored position and the script's @position
+// are in (ako/mxcli#2564); the executor fits the box afterwards (FitLoop).
 func (m *Mutator) Move(target model.ID, to model.Point) error {
 	g := m.graph()
-	x, err := g.node(target)
+	x, err := g.anyNode(target)
 	if err != nil {
 		return err
 	}
 	if !dSet(x.doc, "RelativeMiddlePoint", point{to.X, to.Y}.String()) {
 		return fmt.Errorf("%s stores no position", describeNode(x))
 	}
+	return nil
+}
+
+// FitLoop sizes the box of loop target to size, or, with none, to its body
+// as the builder sizes a new loop (fitContainerSize): the body's right and
+// bottom edges plus loopPadding, no smaller than minimum (ako/mxcli#2564). The
+// box keeps its centre, so its body, drawn in the box's coordinates from its
+// top-left corner, stays where the script draws it in the box.
+func (m *Mutator) FitLoop(target model.ID, size *model.Size, minimum model.Size) error {
+	g := m.graph()
+	l, err := g.anyNode(target)
+	if err != nil {
+		return err
+	}
+	if l.typ != "Microflows$LoopedActivity" {
+		return fmt.Errorf("%s is not a loop", describeNode(l))
+	}
+	want := point{minimum.Width, minimum.Height}
+	if size != nil {
+		want = point{size.Width, size.Height}
+	} else if b := m.contentBounds(l.id); b.n > 0 {
+		want = point{max(b.max.X+loopPadding, want.X), max(b.max.Y+loopPadding, want.Y)}
+	}
+	if want == l.size {
+		return nil
+	}
+	lo := point{l.pos.X - want.X/2, l.pos.Y - want.Y/2}
+	hi := point{l.pos.X + want.X/2, l.pos.Y + want.Y/2}
+	for _, n := range g.order {
+		if n.loop != l.loop || n.id == l.id || n.typ == "Microflows$MicroflowParameter" || n.typ == "Microflows$Annotation" {
+			continue
+		}
+		nlo := point{n.pos.X - n.size.X/2, n.pos.Y - n.size.Y/2}
+		nhi := point{n.pos.X + n.size.X/2, n.pos.Y + n.size.Y/2}
+		if nlo.X < hi.X && lo.X < nhi.X && nlo.Y < hi.Y && lo.Y < nhi.Y {
+			return fmt.Errorf("fitted to its body, %s would be %dx%d and drawn over %s; move that object, "+
+				"or state the box with @size(w, h)", describeNode(l), want.X, want.Y, describeNode(n))
+		}
+	}
+	l.size = want
+	dSet(l.doc, "Size", want.String())
+	return nil
+}
+
+// Resize sets the box of the activity or decision target (ako/mxcli#2589). It
+// keeps its centre — RelativeMiddlePoint is the centre — so its flows' ends
+// stay where they are drawn.
+func (m *Mutator) Resize(target model.ID, size model.Size) error {
+	g := m.graph()
+	x, err := g.anyNode(target)
+	if err != nil {
+		return err
+	}
+	switch x.typ {
+	case "Microflows$ActionActivity", "Microflows$ExclusiveSplit", "Microflows$InheritanceSplit":
+	default:
+		return fmt.Errorf("%s is not an activity or a decision; only those take @size here", describeNode(x))
+	}
+	want := point{size.Width, size.Height}
+	if want == x.size {
+		return nil
+	}
+	if !dSet(x.doc, "Size", want.String()) {
+		return fmt.Errorf("%s stores no size", describeNode(x))
+	}
+	x.size = want
 	return nil
 }
 
@@ -1601,7 +1772,7 @@ func (m *Mutator) fitLoopTo(g *graph, scope string, before bounds) error {
 	}
 	if near > 0 {
 		return fmt.Errorf("the body of %s would need %dpx more room on the side its flow enters from; "+
-			"replace the loop's body instead, or make room in Studio Pro first", describeNode(l), near)
+			"replace the loop's body instead", describeNode(l), near)
 	}
 	cross := ax.other()
 	grow := point{}
@@ -1699,7 +1870,7 @@ func (m *Mutator) growLoop(g *graph, l *node, grow point, keepBody bool) (point,
 			nhi := point{n.pos.X + n.size.X/2, n.pos.Y + n.size.Y/2}
 			if nlo.X < hi.X && lo.X < nhi.X && nlo.Y < hi.Y && lo.Y < nhi.Y {
 				return point{}, fmt.Errorf("there is no free room for %s to grow to fit its body: at (%d, %d)-(%d, %d) "+
-					"it would be drawn over %s; move that object aside in Studio Pro first", describeNode(l),
+					"it would be drawn over %s", describeNode(l),
 					lo.X, lo.Y, hi.X, hi.Y, describeNode(n))
 			}
 		}
@@ -2101,8 +2272,8 @@ func (fb *fragmentBox) checkRoomIn(g *graph, scope, skip, onFlow string) error {
 		lo := point{n.pos.X - n.size.X/2, n.pos.Y - n.size.Y/2}
 		hi := point{n.pos.X + n.size.X/2, n.pos.Y + n.size.Y/2}
 		if lo.X < fb.max.X && fb.min.X < hi.X && lo.Y < fb.max.Y && fb.min.Y < hi.Y {
-			return fmt.Errorf("there is no free room for the fragment: at (%d, %d)-(%d, %d) it would be drawn over %s; "+
-				"move that object aside in Studio Pro first", fb.min.X, fb.min.Y, fb.max.X, fb.max.Y, describeNode(n))
+			return fmt.Errorf("there is no free room for the fragment: at (%d, %d)-(%d, %d) it would be drawn over %s",
+				fb.min.X, fb.min.Y, fb.max.X, fb.max.Y, describeNode(n))
 		}
 	}
 	return fb.checkBranches(g, skip, onFlow)
@@ -2140,7 +2311,7 @@ func (fb *fragmentBox) checkBranches(g *graph, skip, onFlow string) error {
 			if segmentCrosses(a.pos, b.pos, r) {
 				p := end.GetPosition()
 				return fmt.Errorf("there is no free room for the return at (%d, %d): its branch would be drawn across the "+
-					"flow from %s to %s; move them aside in Studio Pro first", p.X, p.Y, describeNode(a), describeNode(b))
+					"flow from %s to %s", p.X, p.Y, describeNode(a), describeNode(b))
 			}
 		}
 	}

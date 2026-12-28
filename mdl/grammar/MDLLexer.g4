@@ -545,6 +545,7 @@ EXCLUSION: E X C L U S I O N;
 ARTIFACT: A R T I F A C T;
 INCLUDED: I N C L U D E D;
 MODEL: M O D E L;
+ML: M L; // `call ml model` (ako/mxcli#2623); a name too, see the keyword rule
 MODELS: M O D E L S;
 AGENT: A G E N T;
 AGENTS: A G E N T S;
@@ -594,6 +595,7 @@ DANGER: D A N G E R;
 WARNING_STYLE: W A R N I N G;
 INFO_STYLE: I N F O;
 TEMPLATE: T E M P L A T E;
+TEMPLATES: T E M P L A T E S;
 ONCLICK: O N C L I C K;
 ONCHANGE: O N C H A N G E;
 TABINDEX: T A B I N D E X;
@@ -697,6 +699,8 @@ OPENAPI: O P E N A P I;
 BASE: B A S E;
 AUTH: A U T H;
 AUTHENTICATION: A U T H E N T I C A T I O N;
+AUTHENTICATIONS: A U T H E N T I C A T I O N S;  // LIST AUTHENTICATIONS (Mendix 11.18 authentication documents)
+CREDENTIALS: C R E D E N T I A L S;  // CREATE AUTHENTICATION … OAUTH CLIENT CREDENTIALS ( … )
 BASIC: B A S I C;
 NOTHING: N O T H I N G;
 OAUTH: O A U T H;
@@ -711,6 +715,14 @@ SEND: S E N D;
 // Send Email activity (Microflows$SendEmailAction, 11.13+). Its settings are
 // property-list keys (identifiers), so the verb is the only new word.
 EMAIL: E M A I L;
+// Metrics activities (Microflows$*MeterAction): `increment counter …`, `set gauge …`.
+INCREMENT: I N C R E M E N T;
+COUNTER: C O U N T E R;
+GAUGE: G A U G E;
+// Integrated testing (Mendix 11.18): the Assert activity and the Testflow document.
+ASSERT: A S S E R T;
+TESTFLOW: T E S T F L O W;
+TESTFLOWS: T E S T F L O W S;
 RECEIVE: R E C E I V E;
 DEPRECATED: D E P R E C A T E D;
 RESOURCE: R E S O U R C E;
@@ -883,6 +895,7 @@ HANDLER: H A N D L E R;
 SUBSCRIBE: S U B S C R I B E;
 SETTINGS: S E T T I N G S;
 CONFIGURATION: C O N F I G U R A T I O N;
+CUSTOM: C U S T O M; // `alter settings custom 'Name' value …` (ako/mxcli#2947); a name too, see the keyword rule
 
 // =============================================================================
 // VERSION FEATURE REGISTRY KEYWORDS
@@ -925,6 +938,8 @@ TARGET: T A R G E T;
 NOTIFICATION: N O T I F I C A T I O N;
 TIMER: T I M E R;
 JUMP: J U M P;
+OPTION: O P T I O N;   // `apply jump to option $Details` (ako/mxcli#2703); a name too, see the keyword rule
+OPTIONS: O P T I O N S; // `generate jump to options $Workflow` (ako/mxcli#2703); a name too
 DUE: D U E;
 OVERVIEW: O V E R V I E W;
 DATE: D A T E;
@@ -981,6 +996,9 @@ TIMES: T I M E S;
 
 // Data transformer tokens
 DATA: D A T A;
+// CAPTURE is only ever part of CHANGE DATA CAPTURE; it is in the `keyword` rule
+// so `capture` stays usable as an element name (the ako/mxcli#2389 lesson).
+CAPTURE: C A P T U R E;
 TRANSFORM: T R A N S F O R M;
 TRANSFORMER: T R A N S F O R M E R;
 TRANSFORMERS: T R A N S F O R M E R S;

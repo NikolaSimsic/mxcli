@@ -98,9 +98,12 @@ func (pb *pageBuilder) buildDataViewV3(w *ast.WidgetV3) (*pages.DataView, error)
 				"dataview %q cannot use a database data source (from %s) — a data view shows one object; use a microflow/nanoflow source (or a page parameter), or a list widget (listview/datagrid/gallery) for a collection [MDL-WIDGET09]",
 				w.Name, databaseSourceFrom(ds))
 		}
-		dataSource, entityName, err := pb.buildDataSourceV3(ds)
-		if err != nil {
-			return nil, mdlerrors.NewBackend("build datasource", err)
+		dataSource, entityName, ok := pb.enclosingObjectSource(ds)
+		if !ok {
+			dataSource, entityName, err = pb.buildDataSourceV3(ds)
+			if err != nil {
+				return nil, mdlerrors.NewBackend("build datasource", err)
+			}
 		}
 		dv.DataSource = dataSource
 
@@ -175,6 +178,37 @@ func (pb *pageBuilder) buildDataViewV3(w *ast.WidgetV3) (*pages.DataView, error)
 	return dv, nil
 }
 
+// enclosingObjectSource builds `DataSource: $currentObject` on a data view
+// inside a data container: the container's object (ako/mxcli#3316). Studio
+// Pro stores it as a context source with the container's entity and no
+// variable — the zero-step form of `$currentObject/Module.Assoc`, whose steps
+// go in an IndirectEntityRef with the same null SourceVariable. A parameter of
+// the page or snippet named currentObject is that parameter, and outside any
+// data container there is no object to take (ok false: the parameter source
+// refuses it).
+func (pb *pageBuilder) enclosingObjectSource(ds *ast.DataSourceV3) (pages.DataSource, string, bool) {
+	if ds.Type != "parameter" || pb.entityContext == "" {
+		return nil, "", false
+	}
+	name := strings.TrimPrefix(strings.TrimSpace(ds.Reference), "$")
+	if !strings.EqualFold(name, "currentObject") {
+		return nil, "", false
+	}
+	if _, ok := pb.paramScope[name]; ok {
+		return nil, "", false
+	}
+	if _, ok := pb.paramScope["$"+name]; ok {
+		return nil, "", false
+	}
+	return &pages.DataViewSource{
+		BaseElement: model.BaseElement{
+			ID:       model.ID(types.GenerateID()),
+			TypeName: "Forms$DataViewSource",
+		},
+		EntityName: pb.entityContext,
+	}, pb.entityContext, true
+}
+
 // buildClientTemplateParams converts AST template parameters (e.g. from
 // CaptionParams / ContentParams) into pages.ClientTemplateParameter values
 // with attribute paths resolved against the current entity context.
@@ -231,10 +265,12 @@ func (pb *pageBuilder) buildColumnSpecFromAST(child *ast.WidgetV3) (*backend.Dat
 		resolvedAttr = finalQN
 		attrSteps = steps
 	}
+	_, captionStated := child.Properties["Caption"].(string)
 	col := backend.DataGridColumnSpec{
 		Attribute:         resolvedAttr,
 		AttributeRefSteps: attrSteps,
 		Caption:           child.GetCaption(),
+		CaptionStated:     captionStated,
 		CaptionParams:     pb.buildClientTemplateParams(child.GetCaptionParams()),
 		ShowContentAs:     child.GetStringProp("ShowContentAs"),
 		Content:           child.GetContent(),
@@ -538,6 +574,14 @@ func (pb *pageBuilder) buildTextBoxV3(w *ast.WidgetV3) (*pages.TextBox, error) {
 		},
 	}
 
+	// "Aria required"; unset keeps false (ako/mxcli#2710).
+	if err := applyAriaRequired(w, &tb.AriaRequired); err != nil {
+		return nil, err
+	}
+	if err := applyTextBoxAutocomplete(w, tb); err != nil {
+		return nil, err
+	}
+
 	// Handle Attribute (attribute path)
 	if attr := inputAttributeText(w); attr != "" {
 		path, steps, sv, err := pb.resolveInputBinding(w, attr)
@@ -562,6 +606,14 @@ func (pb *pageBuilder) buildTextBoxV3(w *ast.WidgetV3) (*pages.TextBox, error) {
 			return nil, mdlerrors.NewBackend("textbox Password", err)
 		}
 		tb.IsPassword = v
+	}
+	// Forms$TextBox.AutoFocus; unset keeps false (ako/mxcli#2519).
+	if raw, ok := lookupPropCI(w, "AutoFocus"); ok {
+		v, err := propBool(raw)
+		if err != nil {
+			return nil, mdlerrors.NewBackend("textbox AutoFocus", err)
+		}
+		tb.AutoFocus = v
 	}
 	// Forms$WidgetValidation. Both fields are optional and empty means "not
 	// authored", which leaves the writer emitting the empty validation Studio
@@ -638,6 +690,11 @@ func (pb *pageBuilder) buildTextAreaV3(w *ast.WidgetV3) (*pages.TextArea, error)
 			},
 			Name: w.Name,
 		},
+	}
+
+	// "Aria required"; unset keeps false (ako/mxcli#2710).
+	if err := applyAriaRequired(w, &ta.AriaRequired); err != nil {
+		return nil, err
 	}
 
 	// Handle Attribute
@@ -725,6 +782,11 @@ func (pb *pageBuilder) buildDatePickerV3(w *ast.WidgetV3) (*pages.DatePicker, er
 			},
 			Name: w.Name,
 		},
+	}
+
+	// "Aria required"; unset keeps false (ako/mxcli#2710).
+	if err := applyAriaRequired(w, &dp.AriaRequired); err != nil {
+		return nil, err
 	}
 
 	// Handle Attribute
@@ -999,6 +1061,11 @@ func (pb *pageBuilder) buildRadioButtonsV3(w *ast.WidgetV3) (*pages.RadioButtons
 		Label: inputLabel(w),
 	}
 
+	// "Aria required"; unset keeps false (ako/mxcli#2710).
+	if err := applyAriaRequired(w, &rb.AriaRequired); err != nil {
+		return nil, err
+	}
+
 	// Get attribute path from Attribute property
 	if attr := inputAttributeText(w); attr != "" {
 		path, steps, sv, err := pb.resolveInputBinding(w, attr)
@@ -1091,9 +1158,20 @@ func (pb *pageBuilder) buildDynamicTextV3(w *ast.WidgetV3) (*pages.DynamicText, 
 		RenderMode: pages.TextRenderModeText,
 	}
 
-	// Handle RenderMode
+	// Handle RenderMode. The codec stores it verbatim, so canonicalize the
+	// spelling here: `text` passes mx check but `mx convert` rewrites it to
+	// `Text`, and the page then churns on every re-run.
 	if rm := w.GetRenderMode(); rm != "" {
-		dt.RenderMode = pages.TextRenderMode(rm)
+		mode, ok := pages.CanonicalTextRenderMode(rm)
+		if !ok {
+			names := make([]string, len(pages.TextRenderModes))
+			for i, m := range pages.TextRenderModes {
+				names[i] = string(m)
+			}
+			return nil, mdlerrors.NewValidationf("dynamictext %q: unknown RenderMode %q — valid modes are %s",
+				w.Name, rm, strings.Join(names, ", "))
+		}
+		dt.RenderMode = mode
 	}
 	// NativeTextStyle is RenderMode's counterpart on a native page. MDL had no
 	// spelling for it, so the writer stored Text and a native heading
@@ -1284,17 +1362,9 @@ func (pb *pageBuilder) buildTitleV3(w *ast.WidgetV3) (*pages.Title, error) {
 		},
 	}
 
-	// Set caption from Content property
-	content := w.GetContent()
-	if content != "" {
-		title.Caption = &model.Text{
-			BaseElement: model.BaseElement{
-				ID:       model.ID(types.GenerateID()),
-				TypeName: "Texts$Text",
-			},
-			Translations: map[string]string{pb.textLang(): content},
-		}
-	}
+	// No text of its own: a page title shows its page's Title, and the writer
+	// stores none (mendixlabs/mxcli#1373). `Content:` is refused at check
+	// (MDL-WIDGET52, ako/mxcli#2768).
 
 	if err := pb.registerWidgetName(w.Name, title.ID); err != nil {
 		return nil, err
@@ -1392,8 +1462,14 @@ type buttonFace struct {
 // ButtonStyle and Icon.
 func (pb *pageBuilder) buildButtonFaceV3(w *ast.WidgetV3) (buttonFace, error) {
 	var face buttonFace
-	// Handle Caption
-	if caption := w.GetCaption(); caption != "" {
+	// Handle Caption. A caption stated empty (`Caption: ''`) is written as the
+	// authoring language with an empty text, the way Studio Pro stores an
+	// icon-only button. Built as a text with no translation at all, it was
+	// indistinguishable from a caption the statement left out, and a rewrite's
+	// translation carry filled the stored language back in: the old caption
+	// stayed and exec said "Unchanged" (ako/mxcli#2790).
+	_, captionStated := w.Properties["Caption"].(string)
+	if caption := w.GetCaption(); caption != "" || captionStated {
 		face.caption = &pages.ClientTemplate{
 			BaseElement: model.BaseElement{
 				ID:       model.ID(types.GenerateID()),
@@ -1562,7 +1638,7 @@ func (pb *pageBuilder) buildNavigationListItemV3(w *ast.WidgetV3) (*pages.Naviga
 		}
 		item.ConditionalVisibility = cvs
 	}
-	item.ConditionalVisibility = withVisibleRoles(item.ConditionalVisibility, w)
+	item.ConditionalVisibility = withVisibleRoles(item.ConditionalVisibility, w, pb.moduleName)
 
 	// Set caption from Caption property
 	if caption := w.GetCaption(); caption != "" {
@@ -1647,7 +1723,18 @@ func (pb *pageBuilder) buildSnippetCallParams(sc *pages.SnippetCallWidget, snipp
 			break
 		}
 	}
-	if targetSnippet == nil || len(targetSnippet.Parameters) == 0 {
+	if targetSnippet == nil {
+		return nil
+	}
+	// An argument naming no parameter of the snippet has nowhere to go, and
+	// dropping it is how a call written before the script's own `create or modify
+	// snippet` added that parameter reached mxbuild as CE1571 (ako/mxcli#3175).
+	for _, p := range supplied {
+		if !snippetDeclaresParam(targetSnippet.Parameters, p.ParamName) {
+			return mdlerrors.NewValidation(snippetCallUnknownArgumentMessage(sc.Name, snippetQName, p.ParamName))
+		}
+	}
+	if len(targetSnippet.Parameters) == 0 {
 		// Snippet has no declared parameters — nothing to validate or map.
 		return nil
 	}
@@ -1677,7 +1764,14 @@ func (pb *pageBuilder) buildSnippetCallParams(sc *pages.SnippetCallWidget, snipp
 		if !ok {
 			// Omitted. Legal exactly when the surrounding data context supplies
 			// the parameter's entity; otherwise nothing can satisfy it and the
-			// author gets the guidance rather than a build error later.
+			// author gets the guidance rather than a build error later. No data
+			// context supplies a primitive (11.17+): it is always passed.
+			if declared.Type != "" {
+				return mdlerrors.NewValidationf(
+					"snippet %s requires parameter $%s — add Params: (%s = $<variable>) to the SNIPPETCALL, "+
+						"passing a page parameter, page variable or snippet parameter of that type",
+					snippetQName, declared.Name, declared.Name)
+			}
 			if pb.contextSupplies(declared.EntityName) {
 				continue
 			}
@@ -1692,9 +1786,11 @@ func (pb *pageBuilder) buildSnippetCallParams(sc *pages.SnippetCallWidget, snipp
 		// the snippet does not have — CE0115 (ako/mxcli#721 L3).
 		// A page `Variables:` entry is named in LocalVariable (ako/mxcli#826).
 		_, kind := pb.classifyFlowArgValue(argument)
-		if kind == "local" {
-			// A page variable is primitive and a snippet parameter an object:
-			// CE0115 whichever slot it is written to (ako/mxcli#833).
+		if kind == "local" && declared.Type == "" {
+			// A page variable is primitive and this snippet parameter an
+			// object: CE0115 whichever slot it is written to (ako/mxcli#833).
+			// A primitive snippet parameter (11.17+) takes one, in the
+			// LocalVariable slot — mx 11.17.0 checks that clean.
 			return mdlerrors.NewValidation(snippetCallPageVariableMessage(sc.Name, declared.Name, strings.TrimPrefix(argument, "$")))
 		}
 		sc.ParameterMappings = append(sc.ParameterMappings, pages.SnippetParamMapping{
@@ -1709,6 +1805,27 @@ func (pb *pageBuilder) buildSnippetCallParams(sc *pages.SnippetCallWidget, snipp
 	}
 
 	return nil
+}
+
+// snippetDeclaresParam reports whether params has one named name ($ optional).
+func snippetDeclaresParam(params []*pages.SnippetParameter, name string) bool {
+	name = strings.TrimPrefix(name, "$")
+	for _, p := range params {
+		if p != nil && strings.EqualFold(p.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// snippetCallUnknownArgumentMessage is exec's and check's refusal of an
+// argument for a parameter the snippet does not have when the call is built.
+func snippetCallUnknownArgumentMessage(call, snippet, param string) string {
+	param = strings.TrimPrefix(param, "$")
+	return fmt.Sprintf("snippetcall %s: snippet %s has no parameter $%s when this statement runs, so the argument "+
+		"`%s = …` has nowhere to go (mxbuild would report CE1571 for a parameter added later). If this script adds "+
+		"$%s, put the snippet's CREATE OR MODIFY before this statement; otherwise remove the argument",
+		call, snippet, param, param, param)
 }
 
 // isContextArgument reports whether a SNIPPETCALL argument names the enclosing

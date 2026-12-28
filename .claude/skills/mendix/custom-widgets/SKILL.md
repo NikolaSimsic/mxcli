@@ -132,7 +132,7 @@ filter store" if you put a column filter there.
 ### When the name is not found
 
 A name resolving to no installed definition is an **error** (MDL-WIDGET25, with
-near-miss suggestions), and a container the parent does not declare is
+near-miss suggestions; "refused" means the `.def.json` is broken, not missing), and a container the parent does not declare is
 MDL-WIDGET26. Both need `-p`: without a project, mxcli knows only its embedded
 widgets, so it stays quiet rather than reporting every real widget as unknown.
 
@@ -146,7 +146,7 @@ If a widget you have installed is not found, extract its definition:
 mxcli widget init -p app.mpr
 ```
 
-The keyword is the widget id's last segment; a **native** widget (`com.mendix.widget.native.*`) is prefixed `native` (`nativeimage`, `nativebadge`).
+The keyword is the widget id's last segment; a **native** widget (`com.mendix.widget.native.*`) is prefixed `native` (`nativeimage`, `nativebadge`). Native widgets' required settings, platform, slots and own `editable`: [reference/native-widgets.md](reference/native-widgets.md).
 A project definition never takes a built-in keyword (`image`, `radiobuttons`, …) for another widget id: it warns and stays `pluggablewidget '<id>'`; delete a stale native `image.def.json` / `radiobuttons.def.json` and re-run `widget init` (mendixlabs/mxcli#1463).
 
 ## Built-in Pluggable Widgets
@@ -190,10 +190,10 @@ Two modes depending on the attribute type:
 -- Enumeration mode (Attribute is an enum)
 combobox cbStatus (label: 'Status', attribute: status)
 
--- Association mode (Attribute is an association)
+-- Association mode: written `Association:` (`attribute:` is refused, MDL-WIDGET57)
 combobox cmbCustomer (
   label: 'Customer',
-  attribute: Order_Customer,
+  Association: Order_Customer,
   datasource: database Module.Customer,
   CaptionAttribute: Name
 )
@@ -402,7 +402,7 @@ knows the slot is action-typed. Every other action form (`show page`,
 `onSelectionChange` is *hidden when `itemSelection` = None*, so it needs
 `Selection: Multiple` (or `Single`) alongside it. `mxcli check` refuses the
 statement with **MDL-WIDGET10** rather than letting the build fail. `mxcli widget
-describe <name>` lists each slot's `hidden when` condition.
+describe <name>` lists each slot's `hidden when` condition. A slot that offers action variables (the Combobox's `filterInput`) takes them as `$widget.key`: [reference/action-variables.md](reference/action-variables.md).
 
 Object-list *item* action slots (chart series `staticOnClickAction`, popupmenu
 item `action`) have mappings generated but the engine still skips them at apply

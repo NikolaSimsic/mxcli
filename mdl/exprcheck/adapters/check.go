@@ -25,6 +25,14 @@ type CheckAdapter struct {
 	// returnKind is the primitive type the flow under walk returns, or
 	// KindUnknown; a RETURN is checked against it.
 	returnKind exprcheck.TypeKind
+	// returnRef names the enumeration when returnKind is KindEnumeration.
+	returnRef string
+	// client is set for the duration of a nanoflow's walk: its built-ins are
+	// typed by the client signatures (ako/mxcli#3219).
+	client bool
+	// callResult types the output variable of a call statement (a microflow,
+	// nanoflow or Java action call), or KindUnknown (ako/mxcli#2464).
+	callResult func(ast.MicroflowStatement) exprcheck.TypeKind
 }
 
 // Option configures a CheckAdapter.
@@ -45,6 +53,14 @@ func WithSourceFunc(f func(ast.Expression) string) Option {
 			c.source = f
 		}
 	}
+}
+
+// WithCallResultKinds types the output variable of a call statement, so a
+// called flow's or Java action's result is checked where it is used: `$Guid =
+// call java action …getGUID(…)` (Integer) assigned to a String attribute was
+// unchecked because $Guid was Unknown (ako/mxcli#2464).
+func WithCallResultKinds(f func(ast.MicroflowStatement) exprcheck.TypeKind) Option {
+	return func(c *CheckAdapter) { c.callResult = f }
 }
 
 func NewCheckAdapter(cat exprcheck.CatalogReader, opts ...Option) *CheckAdapter {
@@ -74,7 +90,7 @@ func (c *CheckAdapter) CheckMicroflow(stmt *ast.CreateMicroflowStmt) *Result {
 	if stmt == nil {
 		return r
 	}
-	c.returnKind = primitiveTarget(returnDataType(stmt.ReturnType))
+	c.returnKind, c.returnRef = c.declaredTarget(returnDataType(stmt.ReturnType))
 	c.walkFlow(stmt.Body, stmt.Parameters, stmt.Name.String(), r)
 	return r
 }
@@ -91,8 +107,24 @@ func (c *CheckAdapter) CheckNanoflow(stmt *ast.CreateNanoflowStmt) *Result {
 	if stmt == nil {
 		return r
 	}
-	c.returnKind = primitiveTarget(returnDataType(stmt.ReturnType))
+	c.returnKind, c.returnRef = c.declaredTarget(returnDataType(stmt.ReturnType))
+	c.client = true
+	defer func() { c.client = false }()
 	c.walkFlow(stmt.Body, stmt.Parameters, stmt.Name.String(), r)
+	return r
+}
+
+// CheckTestflow checks a testflow's expressions. A testflow takes no
+// parameters and returns nothing; its own activity, assert, decides on a
+// Boolean (check-gap sweep 11 f234 f235: a String or an Integer there is
+// CE0117 on MxBuild 11.18.0, and a comparison is clean).
+func (c *CheckAdapter) CheckTestflow(stmt *ast.CreateTestflowStmt) *Result {
+	r := &Result{}
+	if stmt == nil {
+		return r
+	}
+	c.returnKind, c.returnRef = exprcheck.KindUnknown, ""
+	c.walkFlow(stmt.Body, nil, stmt.Name.String(), r)
 	return r
 }
 
@@ -107,9 +139,12 @@ func (c *CheckAdapter) CheckNanoflow(stmt *ast.CreateNanoflowStmt) *Result {
 // most ordinary shape in the language (mendixlabs/mxcli#1100).
 func (c *CheckAdapter) walkFlow(body []ast.MicroflowStatement, params []ast.MicroflowParam, mf string, r *Result) {
 	scope := buildFlowScope(body, params, c.assoc)
+	if c.callResult != nil {
+		scope.recordCallResults(body, c.callResult)
+	}
 	c.entities = entityScope{vars: scope.entities, assoc: c.assoc}
 	c.kinds = kindScope(scope.kinds)
-	defer func() { c.entities, c.kinds, c.returnKind = nil, nil, exprcheck.KindUnknown }()
+	defer func() { c.entities, c.kinds, c.returnKind, c.returnRef = nil, nil, exprcheck.KindUnknown, "" }()
 	c.walkBodyWithScope(body, mf, scope.entities, r)
 }
 
@@ -123,14 +158,44 @@ func (c *CheckAdapter) walkBodyWithScope(body []ast.MicroflowStatement, mf strin
 		case *ast.WhileStmt:
 			c.checkExpr(n.Condition, "WhileStmt.Condition", mf, r)
 			c.walkBodyWithScope(n.Body, mf, scope, r)
+		case *ast.AssertStmt:
+			c.checkExpr(n.Expression, "AssertStmt.Expression", mf, r)
 		case *ast.LoopStmt:
 			c.walkBodyWithScope(n.Body, mf, scope, r)
+		case *ast.RetrieveStmt:
+			// A Custom range's limit and offset are Integers: a String there is
+			// CE0117, and an Integer variable is clean (check-gap f205, measured
+			// on MxBuild 11.16.1). They are kept as text, not an Expression.
+			c.checkSourceAs(n.Limit, "RetrieveStmt.Limit", mf, exprcheck.KindInteger, r)
+			c.checkSourceAs(n.Offset, "RetrieveStmt.Offset", mf, exprcheck.KindInteger, r)
 		case *ast.ListOperationStmt:
 			c.checkListOperationCondition(n, mf, scope, r)
+			if n.Operation == ast.ListOpRange {
+				// A range's offset and amount are Integers: a String or a
+				// Decimal is CE0117 (check-gap sweep 12 f242-f244, MxBuild 11.18.0).
+				c.checkExpr(n.OffsetExpr, "ListOperation.RangeOffset", mf, r)
+				c.checkExpr(n.LimitExpr, "ListOperation.RangeLimit", mf, r)
+			}
+		case *ast.AggregateListStmt:
+			c.checkAggregate(n, mf, scope, r)
+		case *ast.ShowMessageStmt:
+			// The text itself must be a String, as its arguments must: an
+			// Integer is CE0117 (check-gap sweep 13 f252, MxBuild 11.18.0).
+			c.checkExpr(n.Message, "ShowMessage.Text", mf, r)
+			for _, a := range n.TemplateArgs {
+				c.checkExpr(a, "ShowMessage.TemplateParam", mf, r)
+			}
+		case *ast.ValidationFeedbackStmt:
+			// check-gap sweep 13 f253: an Integer attribute as the message is CE0117.
+			c.checkExpr(n.Message, "ValidationFeedback.Message", mf, r)
+			for _, a := range n.TemplateArgs {
+				c.checkExpr(a, "ValidationFeedback.TemplateParam", mf, r)
+			}
 		case *ast.ReturnStmt:
-			c.checkExprAs(n.Value, "ReturnStmt.Value", mf, c.returnKind, r)
+			c.checkExprAsRef(n.Value, "ReturnStmt.Value", mf, c.returnKind, c.returnRef, r)
 		case *ast.DeclareStmt:
-			c.checkExprAs(n.InitialValue, "DeclareStmt.InitialValue", mf, primitiveTarget(&n.Type), r)
+			k, ref := c.declaredTarget(&n.Type)
+			c.checkExprAsRef(n.InitialValue, "DeclareStmt.InitialValue", mf, k, ref, r)
 		case *ast.MfSetStmt:
 			c.checkExprAs(n.Value, "MfSetStmt.Value", mf, c.setTargetKind(n.Target), r)
 		case *ast.LogStmt:
@@ -166,8 +231,42 @@ func (c *CheckAdapter) walkBodyWithScope(body []ast.MicroflowStatement, mf strin
 			for _, a := range n.Arguments {
 				c.checkExpr(a.Value, exprcheck.CallArgumentSlot(n.NanoflowName.String(), a.Name), mf, r)
 			}
+		case *ast.CallJavaScriptActionStmt:
+			// Declared the same way as a Java action's (check-gap f84).
+			for _, a := range n.Arguments {
+				c.checkExpr(a.Value, exprcheck.CallArgumentSlot(n.ActionName.String(), a.Name), mf, r)
+			}
+		case *ast.CallJavaActionStmt:
+			// The executor declares a Java action's primitive parameters as a
+			// flow's (declareJavaActionParams), so the call-argument matrix
+			// applies here too (check-gap f62). A text-template argument is
+			// not an expression of the parameter's type.
+			for _, a := range n.Arguments {
+				if len(a.TemplateParams) > 0 {
+					continue
+				}
+				c.checkExpr(a.Value, exprcheck.CallArgumentSlot(n.ActionName.String(), a.Name), mf, r)
+			}
 		case *ast.SendEmailStmt:
 			c.checkSendEmail(n, mf, r)
+		case *ast.IncrementCounterStmt:
+			c.checkMeter(n.Name, n.By, "MeterStmt.CounterValue", n.Tags, mf, r)
+		case *ast.SetGaugeStmt:
+			c.checkMeter(n.Name, n.Value, "MeterStmt.GaugeValue", n.Tags, mf, r)
+		case *ast.RestCallStmt:
+			// A binary body sends the bytes of a Binary expression: Studio Pro
+			// stores a FileDocument's Contents there. The object itself
+			// passed check and exec and failed the build with CE0117
+			// (mendixlabs/mxcli#1897).
+			if n.Body != nil && n.Body.Type == ast.RestBodyBinary && n.Body.Template != nil {
+				c.checkExprAs(n.Body.Template, exprcheck.BinaryBodySlot, mf, exprcheck.KindBinary, r)
+			}
+			// The timeout is a whole number of seconds: a Decimal or a String
+			// passed check and exec and failed the build with CE0233
+			// (ako/mxcli#3093).
+			if n.Timeout != nil {
+				c.checkExprAs(n.Timeout, exprcheck.RestCallTimeoutSlot, mf, exprcheck.KindInteger, r)
+			}
 		}
 		// A custom ON ERROR body is a block of ordinary statements and its
 		// expressions are as checkable as any other. It was not walked at all,
@@ -220,8 +319,92 @@ func (c *CheckAdapter) checkListOperationCondition(n *ast.ListOperationStmt, mf 
 	vars["currentObject"] = elem
 	saved := c.entities
 	c.entities = entityScope{vars: vars, assoc: c.assoc}
-	c.checkExpr(n.Condition, "ListOperation.Condition", mf, r)
+	c.checkExpr(c.anchorBareAttributes(n.Condition, elem), "ListOperation.Condition", mf, r)
 	c.entities = saved
+}
+
+// checkAggregate types the two aggregate expressions mxbuild judges by kind
+// (check-gap sweep 13, MxBuild 11.18.0): the predicate of `all` / `any`, a
+// Boolean over the item under test like a find/filter predicate (an Integer
+// attribute there is CE0117, f246), and the initial value of a `reduce`, which
+// must be of the type the reduce returns (a String for an Integer is CE0117,
+// f247). The other aggregates' expressions are flowMemberRefs'.
+func (c *CheckAdapter) checkAggregate(n *ast.AggregateListStmt, mf string, scope map[string]string, r *Result) {
+	switch n.Operation {
+	case ast.AggregateAll, ast.AggregateAny:
+		if !n.IsExpression || n.Expression == nil {
+			return
+		}
+		elem := scope[strings.TrimPrefix(n.InputVariable, "$")]
+		if elem == "" {
+			return
+		}
+		vars := make(map[string]string, len(scope)+1)
+		for k, v := range scope {
+			vars[k] = v
+		}
+		vars["currentObject"] = elem
+		saved := c.entities
+		c.entities = entityScope{vars: vars, assoc: c.assoc}
+		c.checkExpr(c.anchorBareAttributes(n.Expression, elem), "Aggregate.Predicate", mf, r)
+		c.entities = saved
+	case ast.AggregateReduce:
+		if n.InitialValue == nil || n.ReturnType == nil {
+			return
+		}
+		k, ref := c.declaredTarget(n.ReturnType)
+		c.checkExprAsRef(n.InitialValue, "Aggregate.ReduceInitial", mf, k, ref, r)
+	}
+}
+
+// anchorBareAttributes rewrites a bare attribute name in a FIND/FILTER
+// predicate to `$currentObject/<Attr>`, as exec does when it writes the
+// activity (qualifyIteratorAttributes). Judged as written, a bare name has no
+// kind, so `filter $L where Qty` (an Integer attribute) passed, and MxBuild
+// 11.18.0 refused it with CE0117 (check-gap sweep 12 f241); a bare Boolean
+// attribute there is clean. Only a name the catalog knows as an attribute of
+// the element entity is anchored. The copy is for checking only, so a
+// SourceExpr's text is dropped in favour of the rewritten tree.
+func (c *CheckAdapter) anchorBareAttributes(cond ast.Expression, elem string) ast.Expression {
+	if c.catalog == nil || cond == nil {
+		return cond
+	}
+	var rewrite func(ast.Expression) ast.Expression
+	rewrite = func(e ast.Expression) ast.Expression {
+		switch n := e.(type) {
+		case *ast.IdentifierExpr:
+			if _, ok := c.catalog.AttributeKind(elem, n.Name); !ok {
+				return n
+			}
+			return &ast.AttributePathExpr{
+				Variable: "currentObject",
+				Path:     []string{n.Name},
+				Segments: []ast.PathSegment{{Name: n.Name, Separator: "/"}},
+			}
+		case *ast.BinaryExpr:
+			return &ast.BinaryExpr{Left: rewrite(n.Left), Operator: n.Operator, Right: rewrite(n.Right)}
+		case *ast.UnaryExpr:
+			return &ast.UnaryExpr{Operator: n.Operator, Operand: rewrite(n.Operand)}
+		case *ast.ParenExpr:
+			return &ast.ParenExpr{Inner: rewrite(n.Inner)}
+		case *ast.FunctionCallExpr:
+			args := make([]ast.Expression, len(n.Arguments))
+			for i, a := range n.Arguments {
+				args[i] = rewrite(a)
+			}
+			return &ast.FunctionCallExpr{Name: n.Name, Arguments: args}
+		case *ast.IfThenElseExpr:
+			return &ast.IfThenElseExpr{Condition: rewrite(n.Condition), ThenExpr: rewrite(n.ThenExpr), ElseExpr: rewrite(n.ElseExpr)}
+		case *ast.SourceExpr:
+			inner := rewrite(n.Expression)
+			if inner == n.Expression {
+				return n
+			}
+			return inner
+		}
+		return e
+	}
+	return rewrite(cond)
 }
 
 func (c *CheckAdapter) checkExpr(expr ast.Expression, slot, mf string, r *Result) {
@@ -232,6 +415,31 @@ func (c *CheckAdapter) checkExpr(expr ast.Expression, slot, mf string, r *Result
 // DECLARE, a SET, a RETURN. target is the primitive kind the expression must
 // have, or KindUnknown when there is none to check against.
 func (c *CheckAdapter) checkExprAs(expr ast.Expression, slot, mf string, target exprcheck.TypeKind, r *Result) {
+	c.checkExprAsRef(expr, slot, mf, target, "", r)
+}
+
+// checkSourceAs is checkExprAs for a position the AST keeps as source text.
+func (c *CheckAdapter) checkSourceAs(src, slot, mf string, target exprcheck.TypeKind, r *Result) {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		return
+	}
+	_, hints := c.parser.Parse(src, exprcheck.Context{
+		SlotPath:  slot,
+		Microflow: mf,
+		Slots:     c.slots,
+		Catalog:   c.catalog,
+		Entities:  c.entities,
+		Scope:     c.kinds,
+		Target:    target,
+		Client:    c.client,
+	})
+	r.Hints = append(r.Hints, hints...)
+}
+
+// checkExprAsRef is checkExprAs with the enumeration an Enumeration target
+// holds, when it is known.
+func (c *CheckAdapter) checkExprAsRef(expr ast.Expression, slot, mf string, target exprcheck.TypeKind, targetRef string, r *Result) {
 	// The captured source can carry the trailing layout of the statement it was
 	// lifted from ("'Open'\n  "), which the lexer would then have to recover
 	// from. Trim before parsing rather than teaching every rule about it.
@@ -247,6 +455,8 @@ func (c *CheckAdapter) checkExprAs(expr ast.Expression, slot, mf string, target 
 		Entities:  c.entities,
 		Scope:     c.kinds,
 		Target:    target,
+		TargetRef: targetRef,
+		Client:    c.client,
 	})
 	r.Hints = append(r.Hints, hints...)
 }
@@ -319,6 +529,25 @@ func (c *CheckAdapter) checkSendEmail(n *ast.SendEmailStmt, mf string, r *Result
 	}
 }
 
+// checkMeter checks a metrics activity's name, value and tags against the types
+// mxbuild requires (CE0117 otherwise).
+func (c *CheckAdapter) checkMeter(name, value ast.Expression, valueSlot string, tags []ast.MeterTag, mf string, r *Result) {
+	if name != nil {
+		c.checkExpr(name, "MeterStmt.Name", mf, r)
+	}
+	if value != nil {
+		c.checkExpr(value, valueSlot, mf, r)
+	}
+	for _, t := range tags {
+		if t.Key != nil {
+			c.checkExpr(t.Key, "MeterStmt.Tag", mf, r)
+		}
+		if t.Value != nil {
+			c.checkExpr(t.Value, "MeterStmt.Tag", mf, r)
+		}
+	}
+}
+
 // primitiveTarget is the kind an expression must have to be stored in, or
 // returned as, a value of type t — for the six primitives only. An enumeration,
 // an entity, a list or anything unusual is KindUnknown, which checks nothing:
@@ -344,6 +573,31 @@ func primitiveTarget(t *ast.DataType) exprcheck.TypeKind {
 		return exprcheck.KindDateTime
 	}
 	return exprcheck.KindUnknown
+}
+
+// declaredTarget is primitiveTarget plus an enumeration (ako/mxcli#3092): the
+// kind and enumeration name of a DECLARE or a flow's return type written as an
+// enumeration. A bare qualified name parses as TypeEnumeration too and may be
+// an entity, so it counts only when written `enum M.E` (ExplicitEnum) or when
+// the catalog knows M.E as an enumeration — a microflow signature's `enum`
+// does not set ExplicitEnum. The name is returned only when the catalog knows
+// it, so a fix never names an enumeration that does not exist yet.
+func (c *CheckAdapter) declaredTarget(t *ast.DataType) (exprcheck.TypeKind, string) {
+	if t == nil || t.Kind != ast.TypeEnumeration || t.EnumRef == nil || t.EntityRef != nil {
+		return primitiveTarget(t), ""
+	}
+	qn := t.EnumRef.String()
+	known := false
+	if c.catalog != nil {
+		_, known = c.catalog.EnumCases(qn)
+	}
+	switch {
+	case known:
+		return exprcheck.KindEnumeration, qn
+	case t.ExplicitEnum:
+		return exprcheck.KindEnumeration, ""
+	}
+	return exprcheck.KindUnknown, ""
 }
 
 func returnDataType(rt *ast.MicroflowReturnType) *ast.DataType {

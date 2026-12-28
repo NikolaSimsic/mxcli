@@ -11,10 +11,10 @@ description: "Produce and read the tests report (mxcli report tests): microflow 
 | lines | section |
 |---|---|
 | 31-43 | Preconditions (check every one) |
-| 44-66 | Run it |
-| 67-80 | Reading it |
-| 81-94 | Which gaps deserve a test |
-| 95-98 | Related |
+| 44-85 | Run it |
+| 86-102 | Reading it |
+| 103-119 | Which gaps deserve a test |
+| 120-123 | Related |
 
 <!-- /skill-index -->
 # Tests Report
@@ -57,7 +57,26 @@ mxcli report tests --from docs/testing/tests.json --annotations docs/testing/not
 The journey log is JSONL, one line per journey (or step):
 
 ```json
-{"journey":"Swap a shift","start":"2026-11-12T10:00:01.120Z","end":"2026-11-12T10:00:09.410Z","status":"passed","checks":["sees 3 offers","swap requested"]}
+{"journey":"Swap a shift","step":"open marketplace","start":"2026-11-12T10:00:01.120Z","end":"2026-11-12T10:00:02.410Z","status":"passed","checks":["sees 3 offers"],"pages":["Shifts.Marketplace"]}
+```
+
+| Field | Meaning |
+|---|---|
+| `journey`, `start`, `end`, `status` | required: the name, the time window spans are matched against, `passed` / `failed` / `skipped` |
+| `step` | the step within the journey; steps of one journey merge into it |
+| `checks` | the script's own assertion messages, shown verbatim |
+| `pages` | the qualified names of the pages the step opened. **List them:** a page fed only by database data sources runs no microflow, so this is the only way a journey proves a requirement anchored at it (`report traceability`) |
+| `message` | why a failed step failed |
+| `run`, `browserMs` | the repeat number and browser time, for `report performance` |
+
+A line `{"meta":true,"database":"fresh seed 2026-11-12","notes":["…"]}` records the
+database state the run used.
+
+The same journeys bring pages with a parameter into `report ui`: after appending a
+step's line, the logger calls the UI probe when one is set, and does nothing otherwise.
+
+```js
+if (process.env.MXCLI_UI_PROBE) await require(process.env.MXCLI_UI_PROBE).probe(page, pages, { journey, step });
 ```
 
 Write `checks` from the script's own assertion messages. Prose written from a
@@ -76,11 +95,17 @@ checks verbatim for that reason.
 - **Tests that call no microflow** (create, retrieve, assert) are listed: they add
   nothing to reach and may test the platform rather than the app.
 - **"Startup or scheduled" is not a gap.** It is the after-startup, before-shutdown
-  and health-check flows and scheduled events, with what they call.
+  and health-check flows and scheduled events, with what they call; the Gaps section
+  lists the two apart under "Runs without a test".
+- **"What only one journey runs"** lists, per journey, the microflows no other journey
+  and no test reaches — what is lost if that journey is dropped or starts failing.
 
 ## Which gaps deserve a test
 
-Give each module's gap list a verdict (`gap:<Module>`): `needs a test` for business
+The page groups the gaps **by kind** first: *callable by a role* (a page or the
+client can start it — usually needs a test), *called by other logic*, *seed or demo
+data* (by name; usually not), and *no reference in the model* — dead code, or called
+from Java, which the model does not show. Then give each module's gap list a verdict (`gap:<Module>`): `needs a test` for business
 rules and anything that writes data; `admin only` for back-office screens covered by
 a journey's smoke check; `dead — remove` when the architecture report's unused list
 agrees. Do not chase 100%: a gap list that is explained is the goal.

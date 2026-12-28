@@ -81,6 +81,7 @@ const (
 	ShowBusinessEventServices        // SHOW BUSINESS EVENT SERVICES [IN module]
 	ShowBusinessEventClients         // SHOW BUSINESS EVENT CLIENTS [IN module]
 	ShowBusinessEvents               // SHOW BUSINESS EVENTS [IN module] (individual messages)
+	ShowChangeDataCaptureServices    // SHOW CHANGE DATA CAPTURE SERVICES [IN module]
 	ShowSettings                     // SHOW SETTINGS
 	ShowFragments                    // SHOW FRAGMENTS
 	ShowDatabaseConnections          // SHOW DATABASE CONNECTIONS [IN module]
@@ -112,6 +113,9 @@ const (
 	// ShowAnnotations lists a domain model's canvas notes.
 	ShowAnnotations
 	ShowPublishedMCPServices // LIST PUBLISHED MCP SERVICES [IN module] (agent-editor, MCP Server 5.x)
+	ShowTestflows            // LIST TESTFLOWS [IN module] (Mendix 11.18)
+	ShowAuthentications      // LIST AUTHENTICATIONS [IN module] (Mendix 11.18)
+	ShowPageTemplates        // SHOW PAGE TEMPLATES [IN module]
 )
 
 // String returns the human-readable name of the show object type.
@@ -213,6 +217,8 @@ func (t ShowObjectType) String() string {
 		return "BUSINESS EVENT CLIENTS"
 	case ShowBusinessEvents:
 		return "BUSINESS EVENTS"
+	case ShowChangeDataCaptureServices:
+		return "CHANGE DATA CAPTURE SERVICES"
 	case ShowSettings:
 		return "SETTINGS"
 	case ShowFragments:
@@ -269,8 +275,14 @@ func (t ShowObjectType) String() string {
 		return "JAR DEPENDENCIES"
 	case ShowBuildingBlocks:
 		return "BUILDING BLOCKS"
+	case ShowPageTemplates:
+		return "PAGE TEMPLATES"
 	case ShowConnections:
 		return "CONNECTIONS"
+	case ShowAuthentications:
+		return "AUTHENTICATIONS"
+	case ShowTestflows:
+		return "TESTFLOWS"
 	default:
 		return "UNKNOWN"
 	}
@@ -323,6 +335,11 @@ type DescribeStmt struct {
 	// variable, caption or statement, with an ordinal when needed). The
 	// handles are comments, so the output still executes unchanged.
 	WithHandles bool
+	// WithLayout makes DESCRIBE MICROFLOW / NANOFLOW state the whole layout —
+	// @start, every @position, every connected activity's @anchor with both
+	// sides — also where it equals what the builder would derive
+	// (ako/mxcli#2591). The canonical description leaves those out.
+	WithLayout bool
 }
 
 func (s *DescribeStmt) isStatement() {}
@@ -351,6 +368,7 @@ const (
 	DescribeNavigation                  // DESCRIBE NAVIGATION [profile]
 	DescribeWorkflow                    // DESCRIBE WORKFLOW Module.Name
 	DescribeBusinessEventService        // DESCRIBE BUSINESS EVENT SERVICE Module.Name
+	DescribeChangeDataCaptureService    // DESCRIBE CHANGE DATA CAPTURE SERVICE Module.Name
 	DescribeDatabaseConnection          // DESCRIBE DATABASE CONNECTION Module.Name
 	DescribeSettings                    // DESCRIBE SETTINGS
 	DescribeFragment                    // DESCRIBE FRAGMENT Name
@@ -385,6 +403,9 @@ const (
 	DescribeRegularExpression   // DESCRIBE REGULAR EXPRESSION Module.Name
 	DescribeAuto                // DESCRIBE Module.Name — type auto-detected at execution time
 	DescribePublishedMCPService // DESCRIBE PUBLISHED MCP SERVICE Module.Name (agent-editor, MCP Server 5.x)
+	DescribeTestflow            // DESCRIBE TESTFLOW Module.Name (Mendix 11.18)
+	DescribeAuthentication      // DESCRIBE AUTHENTICATION Module.Name (Mendix 11.18)
+	DescribePageTemplate        // DESCRIBE PAGE TEMPLATE Module.Name
 )
 
 // String returns the human-readable name of the describe object type.
@@ -430,6 +451,8 @@ func (t DescribeObjectType) String() string {
 		return "WORKFLOW"
 	case DescribeBusinessEventService:
 		return "BUSINESS EVENT SERVICE"
+	case DescribeChangeDataCaptureService:
+		return "CHANGE DATA CAPTURE SERVICE"
 	case DescribeDatabaseConnection:
 		return "DATABASE CONNECTION"
 	case DescribeSettings:
@@ -482,10 +505,16 @@ func (t DescribeObjectType) String() string {
 		return "JAR DEPENDENCY"
 	case DescribeBuildingBlock:
 		return "BUILDING BLOCK"
+	case DescribePageTemplate:
+		return "PAGE TEMPLATE"
 	case DescribeMenu:
 		return "MENU"
 	case DescribeAuto:
 		return "AUTO"
+	case DescribeTestflow:
+		return "TESTFLOW"
+	case DescribeAuthentication:
+		return "AUTHENTICATION"
 	default:
 		return "UNKNOWN"
 	}

@@ -29,6 +29,10 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 	if vs := ValidateAssociationModules(s); len(vs) > 0 {
 		return mdlerrors.NewValidationf("%s\n    %s", vs[0].Message, vs[0].Suggestion)
 	}
+	// A changed FROM or TO end is refused, not ignored (ako/mxcli#3045).
+	if err := associationEndsMoved(ctx, s); err != nil {
+		return err
+	}
 
 	// The association's name becomes a member of its FROM entity (and of its
 	// TO entity under owner Both), which must be unique along that entity's
@@ -139,7 +143,12 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 					if s.Storage != ast.StorageDefault {
 						assoc.StorageFormat = storageFormat
 					}
-					assoc.ChildDeleteBehavior = &domainmodel.DeleteBehavior{Type: deleteBehavior, ErrorMessage: deleteMessage, ErrorMessageLanguage: deleteLang}
+					// Unstated keeps the stored behaviour and its message: a
+					// statement written to set documentation reset a restrict
+					// to keep-references and dropped the message (#2713).
+					if s.DeleteBehaviorSet {
+						assoc.ChildDeleteBehavior = &domainmodel.DeleteBehavior{Type: deleteBehavior, ErrorMessage: deleteMessage, ErrorMessageLanguage: deleteLang}
+					}
 					assoc.Documentation = carriedDocumentation(
 						associationDocumentationStated(s), associationDocumentation(s), assoc.Documentation)
 					if s.ExportLevel != nil { // absent keeps the stored level (#1498)
@@ -154,7 +163,7 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 					}
 					invalidateHierarchy(ctx)
 					invalidateDomainModelsCache(ctx)
-					ctx.trackModifiedDomainModel(module.ID, module.Name)
+					ctx.trackModifiedDomainModel(module)
 					ctx.ReportMutation("Modified", "association: %s", s.Name)
 					return nil
 				}
@@ -170,7 +179,9 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 					if s.Storage != ast.StorageDefault { // as above (#704)
 						ca.StorageFormat = storageFormat
 					}
-					ca.ChildDeleteBehavior = &domainmodel.DeleteBehavior{Type: deleteBehavior, ErrorMessage: deleteMessage, ErrorMessageLanguage: deleteLang}
+					if s.DeleteBehaviorSet { // as above (#2713)
+						ca.ChildDeleteBehavior = &domainmodel.DeleteBehavior{Type: deleteBehavior, ErrorMessage: deleteMessage, ErrorMessageLanguage: deleteLang}
+					}
 					ca.ChildRef = childRef
 					ca.Documentation = carriedDocumentation(
 						associationDocumentationStated(s), associationDocumentation(s), ca.Documentation)
@@ -182,7 +193,7 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 					}
 					invalidateHierarchy(ctx)
 					invalidateDomainModelsCache(ctx)
-					ctx.trackModifiedDomainModel(module.ID, module.Name)
+					ctx.trackModifiedDomainModel(module)
 					ctx.ReportMutation("Modified", "association: %s", s.Name)
 					// Under OWNER Both the TO entity holds a member entry, in its own
 					// module. Only the declaring module was reconciled (at the end of
@@ -297,7 +308,7 @@ func execCreateAssociation(ctx *ExecContext, s *ast.CreateAssociationStmt) error
 		}
 	}
 
-	ctx.trackModifiedDomainModel(module.ID, module.Name)
+	ctx.trackModifiedDomainModel(module)
 	fmt.Fprintf(ctx.Output, "Created association: %s\n", s.Name)
 	return nil
 }
@@ -336,6 +347,16 @@ func execAlterAssociation(ctx *ExecContext, s *ast.AlterAssociationStmt) error {
 		}
 	}
 
+	// On Mendix 11.18 an app module stores every element API, whatever a
+	// statement says: the writer rewrites Hidden to API there (ako/mxcli#3222,
+	// modelsdk/mpr writer_app_module_export_level.go). Ask for what will be
+	// stored, or the read-back below refuses the write the writer meant to make
+	// — "storage holds API where the statement set Hidden".
+	exportLevel := s.ExportLevel
+	if s.Operation == ast.AlterAssociationSetExportLevel && moduleStoresOnlyAPI(ctx, module.ID) {
+		exportLevel = "API"
+	}
+
 	// Try intra-module associations first
 	for _, assoc := range dm.Associations {
 		if assoc.Name == s.Name.Name {
@@ -355,7 +376,7 @@ func execAlterAssociation(ctx *ExecContext, s *ast.AlterAssociationStmt) error {
 			case ast.AlterAssociationSetAnchor:
 				applyAnchors(assoc, s.FromAnchor, s.ToAnchor)
 			case ast.AlterAssociationSetExportLevel:
-				assoc.ExportLevel = s.ExportLevel
+				assoc.ExportLevel = exportLevel
 			}
 			want := alteredAssociationValue(s.Operation, assocAlterView{
 				del: assoc.ChildDeleteBehavior, owner: string(assoc.Owner), storage: string(assoc.StorageFormat),
@@ -393,7 +414,7 @@ func execAlterAssociation(ctx *ExecContext, s *ast.AlterAssociationStmt) error {
 			case ast.AlterAssociationSetComment:
 				ca.Documentation = s.Comment
 			case ast.AlterAssociationSetExportLevel:
-				ca.ExportLevel = s.ExportLevel
+				ca.ExportLevel = exportLevel
 			case ast.AlterAssociationSetAnchor:
 				// DomainModels$CrossAssociation has no connection properties at
 				// all, and writing them there crashes Studio Pro (#50) — so this
@@ -492,7 +513,7 @@ func reconcileModuleAccess(ctx *ExecContext, moduleName, why string) error {
 	if count > 0 {
 		fmt.Fprintf(ctx.Output, "Reconciled %d access rule(s) in module %s %s\n", count, mod.Name, why)
 	}
-	ctx.trackModifiedDomainModel(mod.ID, mod.Name)
+	ctx.trackModifiedDomainModel(mod)
 	return nil
 }
 
@@ -837,7 +858,7 @@ func describeAssociation(ctx *ExecContext, name ast.QualifiedName) error {
 		if del := describeDeleteClause(ctx, childDeleteBehavior); del != defaultDeleteClause {
 			clauses = append(clauses, del)
 		}
-		if c := exportLevelClause(exportLevel); c != "" { // mendixlabs/mxcli#1498
+		if c := exportLevelClauseIn(ctx, module.ID, exportLevel); c != "" { // mendixlabs/mxcli#1498
 			clauses = append(clauses, c)
 		}
 		for _, c := range clauses {

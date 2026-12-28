@@ -7,7 +7,9 @@ package executor
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
@@ -49,6 +51,55 @@ type flowLayoutKeep struct {
 	anchor   map[model.ID]bool // @anchor on an object
 	curve    map[model.ID]bool // @curve on an object
 	start    bool              // @start
+	// mergeEntry holds the flows from a branch's last statement into its
+	// split's closing merge whose side the description states, as that
+	// branch's `merge:` (ako/mxcli#2851). Keyed by the stored flow.
+	mergeEntry map[model.ID]bool
+	// implicitEnd is the end event a description leaves implicit: the end a
+	// body falls through to, which the builder draws half a step away from
+	// where it draws an explicit `return` — so printed as one it needed an @position,
+	// and `layout flows`, rebuilding from the description, moved it. The
+	// derivation tries it on a misplaced end and keeps it only when the
+	// rebuild then reproduces that end; explicitEnd holds the ends it was
+	// tried on and did not.
+	implicitEnd model.ID
+	explicitEnd map[model.ID]bool
+	// all keeps every annotation, as a nil set does, and states every
+	// branch's `merge:` too — the full-layout description create or modify
+	// diffs a script against (describedFlowStmt), which must hold whatever a
+	// canonical one can state.
+	all bool
+	// explicit is `describe … with layout` (ako/mxcli#2591): on top of all,
+	// @start and every @anchor side are stated where they equal the
+	// builder's default too.
+	explicit bool
+}
+
+// fullFlowLayout is the keep set of a full-layout description.
+var fullFlowLayout = &flowLayoutKeep{all: true}
+
+// explicitFlowLayout is the keep set of `describe … with layout`.
+var explicitFlowLayout = &flowLayoutKeep{all: true, explicit: true}
+
+// statesDefaults reports whether a description states layout annotations that
+// equal the builder's default (`with layout`).
+func (k *flowLayoutKeep) statesDefaults() bool { return k != nil && k.explicit }
+
+// withExplicitFlowLayout makes the flow description rendered next a
+// `with layout` one, and returns the function that restores the context.
+func withExplicitFlowLayout(ctx *ExecContext) func() {
+	prevFull, prevExplicit := ctx.describeFullLayout, ctx.describeExplicitLayout
+	ctx.describeFullLayout, ctx.describeExplicitLayout = true, true
+	return func() { ctx.describeFullLayout, ctx.describeExplicitLayout = prevFull, prevExplicit }
+}
+
+func (k *flowLayoutKeep) keepsAll() bool { return k == nil || k.all }
+
+// statesMergeEntry reports whether a description states the side the stored
+// flow id enters its merge by. A nil set does not: the builder's default
+// there depends on the split's layout, which no geometry rule reproduces.
+func (k *flowLayoutKeep) statesMergeEntry(id model.ID) bool {
+	return k != nil && (k.all || k.mergeEntry[id])
 }
 
 func newFlowLayoutKeep() *flowLayoutKeep {
@@ -56,21 +107,31 @@ func newFlowLayoutKeep() *flowLayoutKeep {
 		position: map[model.ID]bool{},
 		anchor:   map[model.ID]bool{},
 		curve:    map[model.ID]bool{},
+
+		mergeEntry:  map[model.ID]bool{},
+		explicitEnd: map[model.ID]bool{},
 	}
 }
 
-func (k *flowLayoutKeep) keepsPosition(id model.ID) bool { return k == nil || k.position[id] }
-func (k *flowLayoutKeep) keepsAnchor(id model.ID) bool   { return k == nil || k.anchor[id] }
-func (k *flowLayoutKeep) keepsCurve(id model.ID) bool    { return k == nil || k.curve[id] }
+// leavesImplicit reports whether a description leaves the end event id out,
+// as the end its body falls through to. A full-layout description never does:
+// it states every node, and its diff against a script reads the end it prints.
+func (k *flowLayoutKeep) leavesImplicit(id model.ID) bool {
+	return k != nil && !k.all && id != "" && k.implicitEnd == id
+}
+
+func (k *flowLayoutKeep) keepsPosition(id model.ID) bool { return k.keepsAll() || k.position[id] }
+func (k *flowLayoutKeep) keepsAnchor(id model.ID) bool   { return k.keepsAll() || k.anchor[id] }
+func (k *flowLayoutKeep) keepsCurve(id model.ID) bool    { return k.keepsAll() || k.curve[id] }
 
 // startLines returns the @start line a description needs. With no keep set it
 // is the stored-geometry rule of startAnnotationLines; with one, the start is
 // emitted exactly when the rebuild would put it elsewhere.
 func (k *flowLayoutKeep) startLines(oc *microflows.MicroflowObjectCollection) []string {
-	if k == nil {
+	if k.keepsAll() && !k.statesDefaults() {
 		return startAnnotationLines(oc)
 	}
-	if !k.start || oc == nil {
+	if !k.statesDefaults() && !k.start || oc == nil {
 		return nil
 	}
 	for _, o := range oc.Objects {
@@ -94,6 +155,12 @@ func (e *annotationEmitter) layoutKeep() *flowLayoutKeep {
 func describeLayoutOf(ctx *ExecContext) *flowLayoutKeep {
 	if ctx == nil {
 		return nil
+	}
+	if ctx.describeExplicitLayout && ctx.describeLayout == nil {
+		return explicitFlowLayout
+	}
+	if ctx.describeFullLayout && ctx.describeLayout == nil {
+		return fullFlowLayout
 	}
 	return ctx.describeLayout
 }
@@ -146,15 +213,8 @@ func derivedFlowLayout(ctx *ExecContext, flowType string, mf *microflows.Microfl
 	stored := indexFlowGraph(mf.ObjectCollection)
 	successors := layoutSuccessors(stored)
 	keep := newFlowLayoutKeep()
-	// A note standing on the canvas is told apart from a note on the first
-	// statement only by an activity annotation after it (the visitor's
-	// hasLaterActivityAnnotation). Without one, a free note comes back attached
-	// — so the statement the start flows into keeps its @position.
-	if len(collectFreeAnnotations(mf.ObjectCollection)) > 0 {
-		for _, f := range stored.outgoing[stored.start] {
-			keep.position[f.DestinationID] = true
-		}
-	}
+	// A free note is described `free: true`, so the statement after it needs
+	// no @position to keep it free (ako/mxcli#2826; before, it was pinned).
 
 	// Every round that does not return pins at least one more annotation, and
 	// there are at most three per object plus @start.
@@ -164,22 +224,35 @@ func derivedFlowLayout(ctx *ExecContext, flowType string, mf *microflows.Microfl
 		ctx.describeLayout = keep
 		src := renderMicroflowMDL(ctx, flowType, mf, name, entityNames, microflowNames, nil)
 		rebuilt, err := rebuildDescribedFlow(ctx, flowType, src)
+		var p *flowPairing
+		if err == nil {
+			p = &flowPairing{
+				stored:  stored,
+				rebuilt: indexFlowGraph(rebuilt),
+				objects: map[model.ID]model.ID{},
+				flows:   map[model.ID]model.ID{},
+			}
+			err = p.walk()
+		}
+		// An end left implicit that does not rebuild as the stored one is
+		// printed after all; that is a choice of the derivation's, so it is
+		// undone rather than taken for a flow it cannot describe.
+		if keep.implicitEnd != "" && (err != nil || !implicitEndReproduced(p, keep.implicitEnd)) {
+			keep.explicitEnd[keep.implicitEnd] = true
+			keep.implicitEnd = ""
+			continue
+		}
 		if err != nil {
-			return nil
-		}
-		p := &flowPairing{
-			stored:  stored,
-			rebuilt: indexFlowGraph(rebuilt),
-			objects: map[model.ID]model.ID{},
-			flows:   map[model.ID]model.ID{},
-		}
-		if err := p.walk(); err != nil {
 			return nil
 		}
 
 		// Positions first: an anchor or the start is judged against settled
 		// positions, since both are placed relative to their neighbours.
 		if misplaced := misplacedObjects(p, keep); len(misplaced) > 0 {
+			if end := fallThroughEndCandidate(p, keep, misplaced); end != "" {
+				keep.implicitEnd = end
+				continue
+			}
 			pin := misplaced
 			if round < gatedLayoutRounds {
 				if first := firstOfRuns(misplaced, successors); len(first) > 0 {
@@ -196,6 +269,43 @@ func derivedFlowLayout(ctx *ExecContext, flowType string, mf *microflows.Microfl
 		}
 	}
 	return nil
+}
+
+// fallThroughEndCandidate is a misplaced end event the derivation has not yet
+// tried leaving implicit, when none is being tried. Only one end can be the
+// end a body falls through to, and a wrong guess does not rebuild as stored,
+// so the guess is checked by the next round rather than here.
+func fallThroughEndCandidate(p *flowPairing, keep *flowLayoutKeep, misplaced []model.ID) model.ID {
+	if keep.implicitEnd != "" {
+		return ""
+	}
+	for _, id := range misplaced {
+		if _, ok := p.stored.object[id].(*microflows.EndEvent); ok && !keep.explicitEnd[id] {
+			return id
+		}
+	}
+	return ""
+}
+
+// implicitEndReproduced reports whether the rebuild of a description that
+// leaves end implicit has the stored end: the same node where it was, returning
+// the same value. Leaving it out of a `returns T as $V` flow returns $V, which
+// only the end that already returned $V may do.
+func implicitEndReproduced(p *flowPairing, end model.ID) bool {
+	bid, ok := p.objects[end]
+	if !ok {
+		return false
+	}
+	stored, ok := p.stored.object[end].(*microflows.EndEvent)
+	if !ok {
+		return false
+	}
+	rebuilt, ok := p.rebuilt.object[bid].(*microflows.EndEvent)
+	if !ok {
+		return false
+	}
+	return stored.GetPosition() == rebuilt.GetPosition() &&
+		strings.TrimPrefix(stored.ReturnValue, "$") == strings.TrimPrefix(rebuilt.ReturnValue, "$")
 }
 
 // derivedLayoutRounds counts the derivation's rounds, and splitMergeAnalyses
@@ -440,10 +550,25 @@ func pinMisroutedFlows(p *flowPairing, keep *flowLayoutKeep) bool {
 			pin(keep.anchor, sf.OriginID)
 			pin(keep.anchor, sf.DestinationID)
 		}
+		// Only the split can say which side a branch enters its merge by.
+		if sf.DestinationConnectionIndex != bf.DestinationConnectionIndex {
+			if _, ok := p.stored.object[sf.DestinationID].(*microflows.ExclusiveMerge); ok {
+				pin(keep.mergeEntry, sid)
+			}
+		}
 		if orZeroVector(sf.OriginControlVector) != orZeroVector(bf.OriginControlVector) ||
-			orZeroVector(sf.DestinationControlVector) != orZeroVector(bf.DestinationControlVector) {
+			orZeroVector(sf.DestinationControlVector) != orZeroVector(bf.DestinationControlVector) ||
+			!sameLineStyle(sf, bf) {
 			pin(keep.curve, sf.OriginID)
 		}
 	}
 	return grew
+}
+
+// sameLineStyle reports whether two flows are drawn alike: both bezier curves,
+// or both orthogonal with the same segment offsets. The rebuild draws a curve
+// unless @curve(orthogonal) says otherwise, so a stored orthogonal line keeps
+// its annotation (ako/mxcli#3310).
+func sameLineStyle(a, b *microflows.SequenceFlow) bool {
+	return a.Orthogonal == b.Orthogonal && slices.Equal(a.SegmentPositions, b.SegmentPositions)
 }

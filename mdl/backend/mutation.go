@@ -20,6 +20,9 @@ type PageParameterSpec struct {
 	Name          string
 	PrimitiveType string
 	EntityName    string
+	// EnumerationName is the enumeration a PrimitiveType of
+	// DataTypes$EnumerationType names (Module.Enum).
+	EnumerationName string
 	// Optional writes a page parameter with IsRequired false (11.5+,
 	// mendixlabs/mxcli#1640). A snippet parameter has no such flag.
 	Optional bool
@@ -107,7 +110,10 @@ type PageMutator interface {
 
 	// SetWidgetNamedAction writes an action into a pluggable widget's action
 	// slot addressed by the widget's own property key (e.g. the File Uploader's
-	// createFileAction). Refuses a key that is not an action-typed property.
+	// createFileAction), or into one of a built-in input's event actions
+	// (OnChange, OnEnter, OnLeave, OnEnterKeyPress — by that name or the stored
+	// one) where the stored widget has it (ako/mxcli#2602). Refuses a key that
+	// is neither.
 	SetWidgetNamedAction(widgetRef string, propertyKey string, action pages.ClientAction) error
 
 	// SetColumnProperty sets a property on a column within a grid widget.
@@ -430,7 +436,11 @@ type WidgetObjectBuilder interface {
 	// empty parameter list, which mxbuild rejects with CE0720 (#928).
 	SetTextTemplateWithClientParams(propertyKey string, text string, params []*pages.ClientTemplateParameter)
 	SetAction(propertyKey string, action pages.ClientAction)
-	SetAttributeObjects(propertyKey string, attributePaths []string)
+	// SetAttributeObjects writes one attribute object per path. steps, when
+	// non-nil, runs parallel to attributePaths: the association hops of each
+	// path (nil for an own-entity attribute), stored as its AttributeRef's
+	// IndirectEntityRef (ako/mxcli#2234).
+	SetAttributeObjects(propertyKey string, attributePaths []string, steps [][]pages.AttributeRefStep)
 
 	// SetObjectList sets a list of structured items on an object-list property
 	// (e.g. Accordion `groups`, PopupMenu `basicItems`, DataGrid `columns` —
@@ -502,6 +512,21 @@ type WidgetEnumerationDeclarer interface {
 	EnumerationKeys(propertyKey string) []string
 }
 
+// WidgetActionVariableDeclarer is implemented by a WidgetObjectBuilder that
+// holds the widget's property schema, and so can name the action variables an
+// action property offers (a Combo box's filterInput). An argument naming one is
+// bound to it rather than to the widget's selection (ako/mxcli#2923).
+// Optional, like WidgetEnumerationDeclarer.
+type WidgetActionVariableDeclarer interface {
+	ActionVariableKeys(propertyKey string) []string
+}
+
+// StoredActionVariableDeclarer is the same for a PageMutator: the action
+// variables the stored widget widgetRef's action property offers.
+type StoredActionVariableDeclarer interface {
+	ActionVariableKeys(widgetRef, propertyKey string) []string
+}
+
 // ColumnHiddenPropertyResetter is implemented by a PageMutator that can bring a
 // Data grid 2 column back in line with its widget's visibility rules after a
 // SET: every primitive property a rule now hides goes back to the default the
@@ -512,6 +537,12 @@ type WidgetEnumerationDeclarer interface {
 // sets to Studio Pro, which applies the widget's rules itself.
 type ColumnHiddenPropertyResetter interface {
 	ResetHiddenColumnProperties(gridRef, columnRef string, rules []types.WidgetVisibilityRule, setProps []string) ([]string, error)
+}
+
+// WidgetHiddenPropertyResetter is ColumnHiddenPropertyResetter for a pluggable
+// widget's own properties (ako/mxcli#3158). Optional, like that one.
+type WidgetHiddenPropertyResetter interface {
+	ResetHiddenWidgetProperties(widgetRef string, rules []types.WidgetVisibilityRule, setProps []string) ([]string, error)
 }
 
 // SourceScope is what one data source hands to the widgets it governs: the
@@ -613,6 +644,7 @@ type DataGridColumnSpec struct {
 	Attribute         string                           // Fully qualified attribute path (empty for action/custom-content columns)
 	AttributeRefSteps []pages.AttributeRefStep         // association hops when Attribute navigates associations (AttributeRef.EntityRef)
 	Caption           string                           // Column header caption (may be a template like "{1}")
+	CaptionStated     bool                             // Caption was written in the script, so an empty one is an empty header, not the attribute's name (ako/mxcli#3191)
 	CaptionParams     []*pages.ClientTemplateParameter // Header TextTemplate parameters (populated when Caption uses placeholders)
 	ShowContentAs     string                           // "", "attribute" (default), "dynamicText", or "customContent" (auto-inferred when ChildWidgets is non-empty)
 	Content           string                           // Cell body template for ShowContentAs: dynamicText

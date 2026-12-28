@@ -263,8 +263,10 @@ func TestFlowModify_UnspliceableChange(t *testing.T) {
 	// description means under mdl 1 what it means under mdl 0; see
 	// UnchangedIsByteIdentical.)
 	described := h.mustDescribeMdl0(t, sendToServer)
-	const oldV1 = "@position(-730, -50)\n  @curve(from: (30, 0), to: (-15, 0))"
-	edited := strings.Replace(described, oldV1, "@position(-730, -50)\n  @curve(from: (30, 0), to: (-15, 10))", 1)
+	// The activity is resized in Studio Pro, so its @size sits between the two
+	// (ako/mxcli#2589).
+	const oldV1 = "@position(-730, -50)\n  @size(130, 60)\n  @curve(from: (30, 0), to: (-15, 0))"
+	edited := strings.Replace(described, oldV1, "@position(-730, -50)\n  @size(130, 60)\n  @curve(from: (30, 0), to: (-15, 10))", 1)
 	if edited == described {
 		t.Fatalf("describe output has no %q:\n%s", oldV1, described)
 	}
@@ -344,6 +346,11 @@ end;`
 		"log node 'X' 'in the loop';\n    if $It/Subject = empty then\n      log node 'X' 'grown';\n    end if;", 1)
 	if inLoop == described {
 		t.Fatalf("describe output has no 'in the loop':\n%s", described)
+	}
+	// Moved by hand: a flow still in mxcli's own layout is rebuilt instead
+	// (ako/mxcli#1399).
+	if err := h.exec("mdl 1;\n" + drawnByHand(t, described)); err != nil {
+		t.Fatalf("move the return: %v", err)
 	}
 	before := h.flowUnit(t, "LoopFlow")
 

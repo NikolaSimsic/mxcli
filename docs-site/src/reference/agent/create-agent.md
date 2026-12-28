@@ -4,7 +4,7 @@
 
 ```sql
 CREATE [ OR MODIFY ] AGENT module.Name (
-    UsageType: { Task | Conversational },
+    UsageType: { Task | Chat },
     model: module.ModelName,
     SelectedModel: 'model id',
     SystemPrompt: 'prompt' | $$ multi-line prompt $$,
@@ -46,8 +46,10 @@ At startup Agent Editor copies each agent into Agent Commons entities with fixed
 
 | Value | Description |
 |-------|-------------|
-| `Task` | Single-turn task completion |
-| `Conversational` | Multi-turn conversational agent |
+| `Task` | Single-turn task completion (Agent Commons' `Single_Call`) |
+| `Chat` | Multi-turn conversational agent (Agent Commons' `Conversational`) |
+
+Agent Editor's import reads the value case-insensitively and accepts only these two: `Conversational`, the Agent Commons name, is refused ("Usage Type is not valid for the Agent"), and so is an agent with none ("Usage Type is missing for the Agent"). The build does not read it, so `mxcli check` warns on either (MDL-AGENT05).
 
 ### Prompts
 
@@ -82,13 +84,13 @@ If `OR MODIFY` is specified and the agent already exists, its properties and bod
 :   The qualified name of the agent document.
 
 `UsageType`
-:   Whether the agent is `Task` (single-turn) or `Conversational` (multi-turn).
+:   Whether the agent is `Task` (single-turn) or `Chat` (multi-turn). Any other value, or none, fails Agent Editor's import at startup (MDL-AGENT05).
 
 `model: module.ModelName`
 :   Qualified reference to the model document the agent uses.
 
 `SelectedModel`
-:   The id of the model the agent uses, one the Model document's resource offers (e.g. `'eu.anthropic.claude-sonnet-5'`). Required in practice from Agent Editor 2.2: its import refuses an agent without one ("Model with name  is referenced but could not be found for the Agent"), and that refusal stops the import of every agent document at startup. Studio Pro reports an agent with a `Model` and no selected model as AE018 ("Model version is required for an agent"), so for such an agent MDL-AGENT02 is an error and `exec` refuses it: `mxcli check` on a `create agent` without it, `check --references` and `exec` on a `create or modify` that leaves the agent without one. With no `Model` it is a warning. `mxcli lint` reports a stored agent without one (MPR014). Only the id is read at runtime; it is matched against `GenAICommons.DeployedModel.Model`. To list the ids, with the app running: `mxcli oql "select Model from MxGenAIConnector.MxCloudDeployedModel"` (reported to work in ako/mxcli#2031). `''` clears it.
+:   The id of the model the agent uses, one the Model document's resource offers (e.g. `'eu.anthropic.claude-sonnet-5'`). Required in practice from Agent Editor 2.2: its import refuses an agent without one ("Model with name  is referenced but could not be found for the Agent"), and that refusal stops the import of every agent document at startup. Studio Pro reports an agent with a `Model` and no selected model as AE018 ("Model version is required for an agent"), so for such an agent MDL-AGENT02 is an error and `exec` refuses it: `mxcli check` on a `create agent` without it, `check --references` and `exec` on a `create or modify` that leaves the agent without one. With no `Model` it is a warning. With a project, the verdict follows its AgentEditorCommons version (ako/mxcli#2294): before 1.3 nothing is reported (neither AE018 nor the import reads it), from 1.3 to 2.1 only the AE018 error for an agent with a `Model`, from 2.2 both. `mxcli lint` reports a stored agent without one (MPR014). Only the id is read at runtime; it is matched against `GenAICommons.DeployedModel.Model`. To list the ids, with the app running: `mxcli oql "select Model from MxGenAIConnector.MxCloudDeployedModel"` (reported to work in ako/mxcli#2031). `''` clears it.
 
 `SelectedModelName`
 :   Optional. The display name Studio Pro stores next to the id (e.g. `'Anthropic Claude Sonnet 5'`); nothing at runtime reads it. Defaults to the id, or keeps the stored name while the id is unchanged.
@@ -211,7 +213,7 @@ Provide specific, actionable feedback.$$,
 
 ```sql
 CREATE AGENT MyModule."ResearchAssistant" (
-    UsageType: Conversational,
+    UsageType: Chat,
     description: 'Research assistant with web search and documentation',
     model: MyModule.GPT4Model,
     SelectedModel: 'eu.anthropic.claude-sonnet-5',

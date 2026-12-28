@@ -5,6 +5,7 @@ package visitor
 import (
 	"strings"
 
+	"github.com/antlr4-go/antlr/v4"
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/grammar/parser"
 )
@@ -71,6 +72,24 @@ func buildGetWorkflowDataStatement(ctx parser.IGetWorkflowDataStatementContext) 
 	return stmt
 }
 
+func buildGetAuthenticationDataStatement(ctx parser.IGetAuthenticationDataStatementContext) *ast.GetAuthenticationDataStmt {
+	c, ok := ctx.(*parser.GetAuthenticationDataStatementContext)
+	if !ok || c == nil {
+		return nil
+	}
+	stmt := &ast.GetAuthenticationDataStmt{}
+	if v := c.VARIABLE(); v != nil {
+		stmt.OutputVariable = strings.TrimPrefix(v.GetText(), "$")
+	}
+	if qn := c.QualifiedName(); qn != nil {
+		stmt.Authentication = buildQualifiedName(qn)
+	}
+	if errClause := c.OnErrorClause(); errClause != nil {
+		stmt.ErrorHandling = buildOnErrorClause(errClause)
+	}
+	return stmt
+}
+
 func buildGetWorkflowsStatement(ctx parser.IGetWorkflowsStatementContext) *ast.GetWorkflowsStmt {
 	if ctx == nil {
 		return nil
@@ -111,6 +130,45 @@ func buildGetWorkflowActivityRecordsStatement(ctx parser.IGetWorkflowActivityRec
 	return stmt
 }
 
+// outputAndInputVariable splits `[$Out =] … $In`: with an EQUALS the first
+// variable is the output and the second the input, else the only one is the
+// input.
+func outputAndInputVariable(hasEquals bool, vars []antlr.TerminalNode) (out, in string) {
+	if hasEquals && len(vars) >= 2 {
+		return strings.TrimPrefix(vars[0].GetText(), "$"), strings.TrimPrefix(vars[1].GetText(), "$")
+	}
+	if len(vars) >= 1 {
+		return "", strings.TrimPrefix(vars[0].GetText(), "$")
+	}
+	return "", ""
+}
+
+func buildGenerateJumpToOptionsStatement(ctx parser.IGenerateJumpToOptionsStatementContext) *ast.GenerateJumpToOptionsStmt {
+	if ctx == nil {
+		return nil
+	}
+	c := ctx.(*parser.GenerateJumpToOptionsStatementContext)
+	stmt := &ast.GenerateJumpToOptionsStmt{}
+	stmt.OutputVariable, stmt.WorkflowVariable = outputAndInputVariable(c.EQUALS() != nil, c.AllVARIABLE())
+	if errClause := c.OnErrorClause(); errClause != nil {
+		stmt.ErrorHandling = buildOnErrorClause(errClause)
+	}
+	return stmt
+}
+
+func buildApplyJumpToOptionStatement(ctx parser.IApplyJumpToOptionStatementContext) *ast.ApplyJumpToOptionStmt {
+	if ctx == nil {
+		return nil
+	}
+	c := ctx.(*parser.ApplyJumpToOptionStatementContext)
+	stmt := &ast.ApplyJumpToOptionStmt{}
+	stmt.OutputVariable, stmt.JumpToDetailsVariable = outputAndInputVariable(c.EQUALS() != nil, c.AllVARIABLE())
+	if errClause := c.OnErrorClause(); errClause != nil {
+		stmt.ErrorHandling = buildOnErrorClause(errClause)
+	}
+	return stmt
+}
+
 func buildWorkflowOperationStatement(ctx parser.IWorkflowOperationStatementContext) *ast.WorkflowOperationStmt {
 	if ctx == nil {
 		return nil
@@ -129,6 +187,9 @@ func buildWorkflowOperationStatement(ctx parser.IWorkflowOperationStatementConte
 			stmt.OperationType = "abort"
 			if expr := ot.Expression(); expr != nil {
 				stmt.Reason = buildExpression(expr)
+			}
+			if tp := ot.TemplateParams(); tp != nil {
+				stmt.ReasonParams = buildTemplateParams(tp)
 			}
 		} else if ot.CONTINUE() != nil {
 			stmt.OperationType = "continue"

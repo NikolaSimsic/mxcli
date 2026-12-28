@@ -197,6 +197,11 @@ func appendAppearanceProps(ctx *ExecContext, props []string, w rawWidget) []stri
 	if w.Style != "" {
 		props = append(props, fmt.Sprintf("Style: %s", mdlQuote(ctx, w.Style)))
 	}
+	// Only when set: 0 is what Studio Pro stores on every widget nobody gave
+	// a tab index (ako/mxcli#3168).
+	if w.TabIndex != 0 {
+		props = append(props, fmt.Sprintf("TabIndex: %d", w.TabIndex))
+	}
 	if w.DynamicClasses != "" {
 		props = append(props, fmt.Sprintf("DynamicClasses: %s", w.DynamicClasses)) // an expression, printed as-is
 	}
@@ -642,11 +647,10 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 
 	case "Forms$Title", "Pages$Title":
 		header := fmt.Sprintf("title %s", mdlIdent(w.Name))
-		props := []string{}
-		if w.Caption != "" {
-			props = append(props, fmt.Sprintf("Content: %s", mdlQuote(ctx, w.Caption)))
-		}
-		props = appendAppearanceProps(ctx, props, w)
+		// No Content: a caption a stored title still carries (an older mxcli
+		// wrote one) is ignored by Studio Pro, which shows the page's Title;
+		// printed, it re-executed into a refusal (ako/mxcli#2768).
+		props := appendAppearanceProps(ctx, []string{}, w)
 		formatWidgetProps(ctx.Output, prefix, header, props, "\n")
 
 	case "Forms$DataView", "Pages$DataView":
@@ -693,6 +697,7 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 			props = append(props, fmt.Sprintf("Placeholder: %s", mdlQuote(ctx, w.Placeholder)))
 		}
 		props = describeKeyboardType(props, w)
+		props = describeInputAccessibility(props, w, true)
 		if w.OnChange != "" {
 			props = append(props, actionProp("OnChange", w.OnChange))
 		}
@@ -732,6 +737,7 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 		if w.Autocomplete != nil && !*w.Autocomplete {
 			props = append(props, "Autocomplete: false")
 		}
+		props = describeInputAccessibility(props, w, false)
 		props = appendAppearanceProps(ctx, props, w)
 		formatWidgetProps(ctx.Output, prefix, header, props, "\n")
 
@@ -762,6 +768,7 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 			props = append(props, actionProp("OnChange", w.OnChange))
 		}
 		props = appendFocusEventProps(props, w)
+		props = describeInputAccessibility(props, w, false)
 		props = appendAppearanceProps(ctx, props, w)
 		formatWidgetProps(ctx.Output, prefix, header, props, "\n")
 
@@ -782,6 +789,7 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 			props = append(props, actionProp("OnChange", w.OnChange))
 		}
 		props = appendFocusEventProps(props, w)
+		props = describeInputAccessibility(props, w, false)
 		props = appendAppearanceProps(ctx, props, w)
 		formatWidgetProps(ctx.Output, prefix, header, props, "\n")
 
@@ -930,7 +938,14 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 			// conditional settings appended a second time before it printed each
 			// twice (#721 C).
 			props = appendAppearanceProps(ctx, props, w)
-			formatWidgetProps(ctx.Output, prefix, header, props, "\n")
+			if len(w.ChildSlots) == 0 {
+				formatWidgetProps(ctx.Output, prefix, header, props, "\n")
+			} else {
+				// A background image's content slot (ako/mxcli#3143).
+				formatWidgetProps(ctx.Output, prefix, header, props, " {\n")
+				outputChildSlots(ctx, w.ChildSlots, prefix+"  ", indent+1)
+				fmt.Fprintf(ctx.Output, "%s}\n", prefix)
+			}
 		} else if ((len(w.ExplicitProperties) > 0 && !isKnownCustomWidgetType(widgetType)) || len(w.ObjectLists) > 0 || w.OnClick != "" ||
 			(w.OnChange != "" && !isKnownCustomWidgetType(widgetType)) ||
 			(len(w.NamedActions) > 0 && !isKnownCustomWidgetType(widgetType)) ||
@@ -1033,12 +1048,26 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 			}
 		} else {
 			header := fmt.Sprintf("%s %s", widgetType, mdlIdent(w.Name))
+			// A widget with no branch of its own is named the way the
+			// generic branch names it — its definition's keyword where that
+			// round-trips, else the id form. widgetType is the id's last
+			// segment, which names the web widget for a native one
+			// (`badge`) or no widget at all (`activityindicator`), so a
+			// native widget left at its defaults re-ran as the web widget
+			// or was refused.
+			if !isKnownCustomWidgetType(widgetType) && w.WidgetID != "" {
+				header = pluggableWidgetHeader(ctx.GetWidgetRegistry(), w.WidgetID, w.Name)
+			}
 			props := []string{}
 			if w.Caption != "" {
 				props = append(props, fmt.Sprintf("Label: %s", mdlQuote(ctx, w.Caption)))
 			}
 			if w.Content != "" {
-				props = append(props, fmt.Sprintf("Attribute: %s", w.Content))
+				key := "Attribute"
+				if w.ContentIsAssociation {
+					key = "Association" // ako/mxcli#2709
+				}
+				props = append(props, fmt.Sprintf("%s: %s", key, w.Content))
 			}
 			// Show DataSource and CaptionAttribute for the association modes.
 			// The drop-down filter's ref mode has the same three parts as the
@@ -1302,26 +1331,83 @@ func outputWidgetMDLV3(ctx *ExecContext, w rawWidget, indent int) {
 	case "Forms$DataGrid":
 		outputLegacyGridV3(ctx, prefix, w)
 
+	case "Forms$Table":
+		if w.Table != nil {
+			outputTableV3(ctx, prefix, indent, w)
+		} else {
+			outputUnauthorableWidget(ctx, prefix, w)
+		}
+
 	default:
-		// A widget MDL cannot spell. Emitted as a comment naming it, and
-		// labelled with what that costs: describe output is re-executable, so a
-		// commented widget is one the round trip drops. Measured on
-		// Atlas_Core.Atlas_SideBar, whose two Forms$SidebarToggleButton widgets
-		// do not survive describe -> exec — silent without this note, because a
-		// bare `-- Forms$X (name)` line reads as informational.
-		describeDroppedWidget(ctx, w)
-		fmt.Fprintf(ctx.Output, "%s-- %s", prefix, w.Type)
-		if w.Name != "" {
-			fmt.Fprintf(ctx.Output, " (%s)", w.Name)
-		}
-		fmt.Fprint(ctx.Output, "  -- NOT re-executable: mxcli cannot author this widget, so re-running this script would drop it\n")
-		for _, c := range w.TableCells {
-			contents := "(empty)"
-			if len(c.Widgets) > 0 {
-				contents = strings.Join(c.Widgets, ", ")
+		outputUnauthorableWidget(ctx, prefix, w)
+	}
+}
+
+// outputTableV3 prints a classic table (ako/mxcli#2622). The column weights
+// are always printed — they fix the column count — and a cell's address is a
+// trailing comment, since ALTER PAGE addresses a cell by position
+// (`table1 cell(row, column)`) and a span above moves where a cell lands.
+func outputTableV3(ctx *ExecContext, prefix string, indent int, w rawWidget) {
+	header := "table"
+	if w.Name != "" {
+		header += " " + mdlIdent(w.Name)
+	}
+	widths := make([]string, len(w.Table.ColumnWidths))
+	for i, n := range w.Table.ColumnWidths {
+		widths[i] = fmt.Sprint(n)
+	}
+	props := []string{"ColumnWidths: [" + strings.Join(widths, ", ") + "]"}
+	if u := w.Table.WidthUnit; u != "" && u != "Weight" {
+		props = append(props, "WidthUnit: "+u)
+	}
+	props = appendAppearanceProps(ctx, props, w)
+	formatWidgetProps(ctx.Output, prefix, header, props, " {\n")
+	for _, row := range w.Table.Rows {
+		formatWidgetProps(ctx.Output, prefix+"  ", "row", appendAppearanceProps(ctx, nil, row.Appearance), " {\n")
+		for _, c := range row.Cells {
+			var cellProps []string
+			if c.IsHeader {
+				cellProps = append(cellProps, "Header: true")
 			}
-			fmt.Fprintf(ctx.Output, "%s--   cell(%d,%d): %s\n", prefix, c.Row, c.Column, contents)
+			if c.RowSpan > 1 {
+				cellProps = append(cellProps, fmt.Sprintf("RowSpan: %d", c.RowSpan))
+			}
+			if c.ColSpan > 1 {
+				cellProps = append(cellProps, fmt.Sprintf("ColSpan: %d", c.ColSpan))
+			}
+			cellProps = appendAppearanceProps(ctx, cellProps, c.Appearance)
+			formatWidgetProps(ctx.Output, prefix+"    ", "cell", cellProps,
+				fmt.Sprintf(" {  -- cell(%d,%d)\n", c.Row, c.Column))
+			for _, cw := range c.Widgets {
+				outputWidgetMDLV3(ctx, cw, indent+3)
+			}
+			fmt.Fprintf(ctx.Output, "%s    }\n", prefix)
 		}
+		fmt.Fprintf(ctx.Output, "%s  }\n", prefix)
+	}
+	fmt.Fprintf(ctx.Output, "%s}\n", prefix)
+}
+
+// outputUnauthorableWidget prints a widget MDL cannot spell.
+func outputUnauthorableWidget(ctx *ExecContext, prefix string, w rawWidget) {
+	// A widget MDL cannot spell. Emitted as a comment naming it, and
+	// labelled with what that costs: describe output is re-executable, so a
+	// commented widget is one the round trip drops. Measured on
+	// Atlas_Core.Atlas_SideBar, whose two Forms$SidebarToggleButton widgets
+	// do not survive describe -> exec — silent without this note, because a
+	// bare `-- Forms$X (name)` line reads as informational.
+	describeDroppedWidget(ctx, w)
+	fmt.Fprintf(ctx.Output, "%s-- %s", prefix, w.Type)
+	if w.Name != "" {
+		fmt.Fprintf(ctx.Output, " (%s)", w.Name)
+	}
+	fmt.Fprint(ctx.Output, "  -- NOT re-executable: mxcli cannot author this widget, so re-running this script would drop it\n")
+	for _, c := range w.TableCells {
+		contents := "(empty)"
+		if len(c.Widgets) > 0 {
+			contents = strings.Join(c.Widgets, ", ")
+		}
+		fmt.Fprintf(ctx.Output, "%s--   cell(%d,%d): %s\n", prefix, c.Row, c.Column, contents)
 	}
 }
 
@@ -1334,11 +1420,13 @@ func outputDataGrid2ColumnV3(ctx *ExecContext, prefix string, col rawDataGridCol
 	}
 	if col.Caption != "" {
 		props = append(props, fmt.Sprintf("Caption: %s", mdlQuote(ctx, col.Caption)))
-	} else if col.Attribute == "" {
-		// An untitled actions column (mendixlabs/mxcli#1520): say the empty
-		// header outright rather than leave the column with no identifying
-		// property. The writer stores `Caption: ''` as the empty template
-		// Studio Pro writes — the shape that was read here.
+	} else if len(col.CaptionParams) == 0 {
+		// An empty header is said outright: on an untitled actions column
+		// (mendixlabs/mxcli#1520) it is the column's only identifying property,
+		// and on an attribute column leaving it out would read back as "no
+		// Caption" and refill the attribute's name (ako/mxcli#3191). The writer
+		// stores `Caption: ''` as the empty template Studio Pro writes — the
+		// shape that was read here.
 		props = append(props, "Caption: ''")
 	}
 	if len(col.CaptionParams) > 0 {
@@ -1403,6 +1491,9 @@ func outputDataGrid2ColumnV3(ctx *ExecContext, prefix string, col rawDataGridCol
 	}
 	if col.Tooltip != "" {
 		props = append(props, fmt.Sprintf("Tooltip: %s", mdlQuote(ctx, col.Tooltip)))
+	}
+	if col.Tooltip != "" && len(col.TooltipParams) > 0 {
+		props = append(props, fmt.Sprintf("TooltipParams: (%s)", strings.Join(formatParametersV3(col.TooltipParams), ", ")))
 	}
 	// Any other column setting that differs from its default, by its own key.
 	props = appendExplicitProps(ctx, props, col.ExtraProps)
@@ -2327,8 +2418,16 @@ func describeImageWidgetProps(ctx *ExecContext, w rawWidget) []string {
 	if w.Responsive != "" && w.Responsive != "true" {
 		props = append(props, fmt.Sprintf("Responsive: %s", w.Responsive))
 	}
+	// Shown by Studio Pro for an icon image only; a copy made from describe
+	// had the default 14 (ako/mxcli#3010).
+	if w.ImageType == "icon" && w.IconSize != "" && w.IconSize != "14" {
+		props = append(props, fmt.Sprintf("IconSize: %s", w.IconSize))
+	}
 	if w.OnClickType == "enlarge" {
 		props = append(props, "OnClickType: enlarge")
+	}
+	if w.IsBackgroundImage == "true" {
+		props = append(props, "isBackgroundImage: true")
 	}
 	if w.Action != "" {
 		props = append(props, actionProp("OnClick", w.Action))

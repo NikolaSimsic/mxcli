@@ -128,6 +128,9 @@ func execCreateEnumeration(ctx *ExecContext, s *ast.CreateEnumerationStmt) error
 		// Excluded is model state, not script state: MDL cannot express it for
 		// an enumeration, so the stored value is the one that survives (#914).
 		enum.Excluded = existingEnum.Excluded
+		// So is an OData contract's source: a rebuild without it turns every
+		// external entity attribute of this type into CE4597 (ako/mxcli#2477).
+		carryRemoteEnumeration(enum, existingEnum)
 		// Absent doc comment preserves, explicitly empty clears (#1018).
 		if !s.DocumentationSet {
 			enum.Documentation = existingEnum.Documentation
@@ -470,7 +473,7 @@ func describeEnumeration(ctx *ExecContext, name ast.QualifiedName) error {
 			if fp := h.BuildFolderPath(enum.ContainerID); fp != "" && fp != modName {
 				folderClause = " folder " + mdlQuote(ctx, fp)
 			}
-			if c := exportLevelClause(enum.ExportLevel); c != "" { // mendixlabs/mxcli#1498
+			if c := exportLevelClauseIn(ctx, enum.ContainerID, enum.ExportLevel); c != "" { // mendixlabs/mxcli#1498
 				folderClause += " " + c
 			}
 			fmt.Fprintf(ctx.Output, ")%s;\n", folderClause)
@@ -559,6 +562,8 @@ func ValidateEntity(stmt *ast.CreateEntityStmt) []linter.Violation {
 	violations = append(violations, validateBareGeneralization(stmt)...)
 	// MDL071: the entity's own name reads as an OQL keyword in `from Module.X`.
 	violations = append(violations, ValidateOQLReservedEntityName(stmt)...)
+	// MDL021 for the entity's own name (ako/mxcli#2531).
+	violations = append(violations, validateReservedEntityName(stmt)...)
 	for _, attr := range stmt.Attributes {
 		violations = append(violations, validateEntityAttribute(attr, kind, entityName)...)
 		if !persistent {
@@ -708,6 +713,19 @@ func validateEntityAttribute(attr ast.Attribute, kind entityPersistence, entityN
 		})
 		return violations
 	}
+	if attr.Type.Kind == ast.TypeAutoNumber && attr.HasDefault {
+		if msg := autoNumberSeedProblem(attr.DefaultValue); msg != "" {
+			violations = append(violations, linter.Violation{
+				RuleID:   autoNumberSeedRule,
+				Severity: linter.SeverityError,
+				Message: fmt.Sprintf("autonumber attribute '%s' starts at %v — mxbuild reports CE7247 \"%s\"",
+					attr.Name, attr.DefaultValue, msg),
+				Location:   linter.Location{DocumentType: "entity", DocumentName: entityName},
+				Suggestion: fmt.Sprintf("Give it a whole start value of 1 or higher: '%s: autonumber default 1'", attr.Name),
+			})
+			return violations
+		}
+	}
 	lower := strings.ToLower(attr.Name)
 	// MDL020: system-attribute conflict — only meaningful on persistent entities,
 	// where the suggested fix is to use the AutoX pseudo-type.
@@ -767,4 +785,19 @@ func validateIdempotencyGuard(createOrModify, ifNotExists bool, kind, name strin
 			"or 'create %s if not exists %s' to leave an existing one alone.", kind, name, kind, name),
 		Location: linter.Location{DocumentType: kind, DocumentName: name},
 	}}
+}
+
+// carryRemoteEnumeration keeps a stored enumeration's OData source, and each
+// value's remote member by value name, on a rebuild from a statement that
+// cannot say them (ako/mxcli#2477). A value the statement adds has no member.
+func carryRemoteEnumeration(enum, stored *model.Enumeration) {
+	enum.RemoteService = stored.RemoteService
+	enum.RemoteName = stored.RemoteName
+	members := map[string]string{}
+	for _, v := range stored.Values {
+		members[v.Name] = v.RemoteName
+	}
+	for i := range enum.Values {
+		enum.Values[i].RemoteName = members[enum.Values[i].Name]
+	}
 }

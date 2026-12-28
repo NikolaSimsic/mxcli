@@ -82,6 +82,18 @@ func (fb *flowBuilder) addGetWorkflowDataAction(s *ast.GetWorkflowDataStmt) mode
 	return fb.wrapAction(action, s.ErrorHandling)
 }
 
+// addGetAuthenticationDataAction writes `$x = get authentication data M.Doc`
+// (Authentication$GetAuthenticationDataAction, Mendix 11.18; ako/mxcli#3230).
+func (fb *flowBuilder) addGetAuthenticationDataAction(s *ast.GetAuthenticationDataStmt) model.ID {
+	action := &microflows.GetAuthenticationDataAction{
+		BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+		Authentication:    s.Authentication.String(),
+		OutputVariable:    s.OutputVariable,
+		ErrorHandlingType: convertErrorHandlingType(s.ErrorHandling),
+	}
+	return fb.wrapAction(action, s.ErrorHandling)
+}
+
 func (fb *flowBuilder) addGetWorkflowsAction(s *ast.GetWorkflowsStmt) model.ID {
 	action := &microflows.GetWorkflowsAction{
 		BaseElement:                 model.BaseElement{ID: model.ID(types.GenerateID())},
@@ -102,30 +114,53 @@ func (fb *flowBuilder) addGetWorkflowActivityRecordsAction(s *ast.GetWorkflowAct
 	return fb.wrapAction(action, s.ErrorHandling)
 }
 
+// addGenerateJumpToOptionsAction writes `generate jump to options $Workflow`
+// (ako/mxcli#2703): its output is a System.WorkflowJumpToDetails object.
+func (fb *flowBuilder) addGenerateJumpToOptionsAction(s *ast.GenerateJumpToOptionsStmt) model.ID {
+	action := &microflows.GenerateJumpToOptionsAction{
+		BaseElement:        model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType:  convertErrorHandlingType(s.ErrorHandling),
+		OutputVariableName: s.OutputVariable,
+		WorkflowVariable:   s.WorkflowVariable,
+	}
+	return fb.wrapAction(action, s.ErrorHandling)
+}
+
+// addApplyJumpToOptionAction writes `apply jump to option $Details`
+// (ako/mxcli#2703).
+func (fb *flowBuilder) addApplyJumpToOptionAction(s *ast.ApplyJumpToOptionStmt) model.ID {
+	action := &microflows.ApplyJumpToOptionAction{
+		BaseElement:                   model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType:             convertErrorHandlingType(s.ErrorHandling),
+		OutputVariableName:            s.OutputVariable,
+		WorkflowJumpToDetailsVariable: s.JumpToDetailsVariable,
+	}
+	return fb.wrapAction(action, s.ErrorHandling)
+}
+
 func (fb *flowBuilder) addWorkflowOperationAction(s *ast.WorkflowOperationStmt) model.ID {
 	var op microflows.WorkflowOperation
 	switch s.OperationType {
 	case "abort":
-		// The reason lands in a Microflows$StringTemplate's Text, which holds
-		// LITERAL text rather than an MDL expression. Dumping the expression
-		// string put the surrounding quotes into the model, so Mendix rendered
-		// them at runtime and DESCRIBE re-quoted what it read back: each round
-		// trip doubled the quoting, without bound. Unwrap a plain string literal
-		// to its value; any other expression goes through unchanged.
-		reason := ""
+		// The reason is a Microflows$StringTemplate: LITERAL text with {n}
+		// placeholders plus one parameter expression per placeholder — the
+		// same rule as a send email subject (emailTemplate). A string literal
+		// is the text; any other expression is the whole reason, stored as
+		// '{1}' with the expression as its parameter. Storing the expression's
+		// source as the text made the workflow abort with the reason
+		// "trim($Reason)" while check, exec and mx check all passed
+		// (ako/mxcli#3188). An expression that also states parameters is
+		// refused (MDL-TEMPLATE01), as are unfilled placeholders (MDL-TEMPLATE02).
+		fb.refuseMessageTemplates(s)
+		fb.refuseTemplateGrammar(s)
+		var tmpl microflows.EmailTemplate
 		if s.Reason != nil {
-			if lit, ok := s.Reason.(*ast.LiteralExpr); ok && lit.Kind == ast.LiteralString {
-				if v, ok := lit.Value.(string); ok {
-					reason = v
-				}
-			}
-			if reason == "" {
-				reason = fb.exprToString(s.Reason)
-			}
+			tmpl = fb.emailTemplate(&ast.EmailTemplateClause{Text: s.Reason, Params: s.ReasonParams})
 		}
 		op = &microflows.AbortOperation{
 			BaseElement:      model.BaseElement{ID: model.ID(types.GenerateID())},
-			Reason:           reason,
+			Reason:           tmpl.Text,
+			ReasonParameters: tmpl.Parameters,
 			WorkflowVariable: s.WorkflowVariable,
 		}
 	case "continue":

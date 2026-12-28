@@ -13,10 +13,10 @@ description: "Author Mendix AI agent documents in MDL — Model, Knowledge Base,
 | 24-50 | Overview |
 | 51-195 | Syntax |
 | 196-222 | Altering existing documents |
-| 223-284 | Gotchas |
-| 285-307 | Common Patterns |
-| 308-375 | Calling Agents from Microflows |
-| 376-378 | AI agent documents |
+| 223-296 | Gotchas |
+| 297-319 | Common Patterns |
+| 320-387 | Calling Agents from Microflows |
+| 388-390 | AI agent documents |
 
 <!-- /skill-index -->
 # Agents
@@ -148,7 +148,7 @@ create published mcp service Module.CustomerMCP (
 ```sql
 mdl 1;
 create agent Module.MyAgent (
-  UsageType: task,              -- Task | Conversational
+  UsageType: Task,              -- Task | Chat (MDL-AGENT05 warns on anything else)
   model: Module.MyModel,        -- must exist
   SelectedModel: 'eu.anthropic.claude-sonnet-5',
   description: 'Agent description',
@@ -233,7 +233,9 @@ an **error** and `exec` refuses the statement: on a `create agent` without it
 (`mxcli check`), and on a `create or modify agent` that leaves a new or stored
 agent without one (`check --references` and `exec`). A `create or modify` that
 leaves the key out keeps a stored selected model and is not flagged. With no
-`Model` at all it is a warning. `mxcli lint` reports a stored agent without
+`Model` at all it is a warning. With `-p` the verdict follows the
+project's AgentEditorCommons: nothing before 1.3, only the AE018 error from 1.3
+to 2.1. `mxcli lint` reports a stored agent without
 one (MPR014). Agent Editor 1.x does not read it, so the project check is
 silent there.
 
@@ -264,6 +266,16 @@ Single-quoted strings cannot span lines. Use `$$...$$` for any SystemPrompt or U
 ### documentId vs qualifiedName
 Each reference stores a `qualifiedName` (e.g. `Module.MyModel`) and a `documentId`. A document reference's id is that document's unit id; an agent's `Entity` holds the entity element's `$ID`, which mxcli resolves and writes as Studio Pro does. For a **System** entity the id comes from a measured table (`modelsdk/meta/system_entity_ids.go`): System.User, System.Language and the other System entities have a fixed `$ID` that is the same in 10.24 and 11.16 builds. A dozen — System.Thumbnail, PrivateFileDocument, BackgroundJob, ChangeHash, WorkflowVersion and others — get an `$ID` minted each time the model loads, so there is none to write: those are stored by name with an empty `documentId`, and a rewrite keeps whatever id is already stored.
 
+### Rename and move keep the references in step
+`rename` and `move` of a microflow, constant, entity, model, knowledge base or
+MCP service (and `rename module`) rewrite the `qualifiedName` inside every agent
+document that names it, keep its `documentId`, and list the agent in `dry run`.
+Studio Pro does this itself through its agent-editor extension; `mx` and
+mxbuild never load that extension, so a reference left stale by an edit made
+without Studio Pro passes `mx check` and the build. `mxcli lint` reports one
+(MPR022, needs the full catalog) before Studio Pro does. A prompt that mentions
+a name is the user's text and is not rewritten.
+
 ### Drop order
 Agents reference Model, Knowledge Base, and MCP Service documents. Always drop Agents before dropping their dependencies:
 ```sql
@@ -289,7 +301,7 @@ The feature uses `CustomBlobDocument` BSON type with a `Contents` field holding 
 mdl 1;
 create ai model Module.M (Provider: MxCloudGenAI, key: @Module.K);
 create agent Module.A (
-  UsageType: task,
+  UsageType: Task,
   model: Module.M,
   SelectedModel: 'eu.anthropic.claude-sonnet-5',
   SystemPrompt: 'You are a helpful assistant.',

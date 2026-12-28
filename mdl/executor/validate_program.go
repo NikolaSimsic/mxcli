@@ -48,10 +48,29 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	voids := newVoidCodeActions(prog, project)
 	// owner Both between an entity and itself or its generalization (CE0002).
 	violations = append(violations, ValidateAssociationOwnerBoth(prog)...)
+	// a snippet that reaches itself through snippet calls (CE0534).
+	violations = append(violations, ValidateSnippetCycles(prog, project)...)
 	// A mapping element whose association does not connect it to its parent (CE0295).
 	violations = append(violations, ValidateMappingAssociations(prog, project)...)
 	// An alter that leaves a published OData attribute published as the wrong type (CE5016).
 	violations = append(violations, ValidatePublishedAttributeTypes(prog, project)...)
+	// A mapping value of the wrong type (CE5015) or naming no attribute (CE1613),
+	// and an import from mapping fed something that is not text (CE0239).
+	violations = append(violations, ValidateMappingValues(prog, project)...)
+	// A JSON member or root step the structure does not have (exec refuses it).
+	violations = append(violations, ValidateMappingSchemaPaths(prog, project)...)
+	violations = append(violations, ValidateImportFromMappingInputs(prog, project)...)
+	// A published REST service path, resource or operation the build rejects
+	// (CE3471, CE0357, CE0331, CE0358).
+	violations = append(violations, ValidatePublishedRestShape(prog)...)
+	// A list item, second list or download of the wrong entity, or a change of a
+	// list (CE0117, CE0024, CE0480, CE1613).
+	violations = append(violations, ValidateMicroflowOperandEntities(prog, project)...)
+	// A calculated attribute exec refuses, or an index on one (CE0083).
+	violations = append(violations, ValidateCalculatedAttributes(prog, project)...)
+	// An entity-type action parameter given an expression: a project that
+	// cannot be loaded (MDL-JA04, ako/mxcli#3055).
+	violations = append(violations, ValidateEntityTypeArguments(prog)...)
 	for _, stmt := range prog.Statements {
 		// Check enumeration values for reserved words
 		if enumStmt, ok := stmt.(*ast.CreateEnumerationStmt); ok {
@@ -60,6 +79,12 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 		// Check entity attributes for reserved system names
 		if entityStmt, ok := stmt.(*ast.CreateEntityStmt); ok {
 			violations = append(violations, ValidateEntity(entityStmt)...)
+		}
+		// A view entity or a rename lands on a reserved entity name (CE7247);
+		// a created entity reports it through ValidateEntity above.
+		switch stmt.(type) {
+		case *ast.CreateViewEntityStmt, *ast.RenameStmt:
+			violations = append(violations, validateReservedEntityName(stmt)...)
 		}
 		// Apply the same per-attribute checks to ALTER ENTITY ADD ATTRIBUTE
 		if alterStmt, ok := stmt.(*ast.AlterEntityStmt); ok {
@@ -94,6 +119,9 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 		violations = append(violations, validateIndexNames(stmt)...)
 		violations = append(violations, validateEnumValueDocs(stmt)...)
 		violations = append(violations, validateMenuItemIcons(stmt)...)
+		// A NativePhone bottom bar is flat, page-only and glyph-iconed; exec
+		// refuses the rest, one at a time (MDL-NATIVEBAR01, ako/mxcli#2561).
+		violations = append(violations, validateNativeBottomBar(stmt)...)
 		violations = append(violations, validateGlyphCodes(stmt)...)
 		// A `[%Token%]` whose name Mendix does not have where it is written:
 		// lexed whatever the name, so a typo passed check and exec and the build
@@ -105,22 +133,38 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 		// script passed check AND exec and failed a build later
 		// (mendixlabs/mxcli#1063).
 		violations = append(violations, validateLayoutPlaceholders(stmt)...)
-		// A snippet parameter must be an entity; mxbuild rejects a primitive one
-		// with CE0046 (MDL087). The documented spelling used the primitive form,
-		// so this was reachable straight from `mxcli syntax snippet.create`
-		// (mendixlabs/mxcli#1028).
+		// A data view in a layout (CE6086), a toggling region with no sidebar
+		// toggle (CE0611), a toggle the layout's outermost scroll container does
+		// not hold (CE0628), a toggle on a page or snippet (CE6086): each passed
+		// check and exec and failed the build (MDL-LAYOUT01..04, ako/mxcli#2461).
+		violations = append(violations, validateLayoutWidgets(stmt)...)
+		// `optional` on a snippet parameter, which no version stores (MDL087). A
+		// primitive one is a version gate, 11.17+ (mendixlabs/mxcli#1028).
 		violations = append(violations, validateSnippetParameters(stmt)...)
 		// A page, snippet, Java action or JavaScript action parameter named with
 		// a platform-reserved word (`Context`, `Type`, `Id`, …): CE7247 at build
 		// time, after exec wrote the document and its callers (MDL-PARAM01,
 		// ako/mxcli#1651). The list attributes and enumeration values use.
 		violations = append(violations, validateReservedParameterNames(stmt)...)
+		// A name outside Mendix's grammar (`"1abc"`, `"a-b"`, `"café"`): CE7247
+		// on every element kind measured (MDL145, check-gap f260).
+		violations = append(violations, validateElementNames(stmt)...)
+		// A business event message attribute named with a platform-reserved
+		// word (`id`, `Type`, …): no entity can declare it, so mxbuild reports
+		// it "not present on the entity" (MDL-BE08, ako/mxcli#1407).
+		violations = append(violations, validateBusinessEventReservedAttributes(stmt)...)
+		// A stated business event channel that makes no Kafka topic, or two
+		// messages of one service on one channel: mx check passes both, the
+		// broker or the deployment does not (MDL-BE09/BE10, ako/mxcli#1407).
+		violations = append(violations, validateBusinessEventChannels(stmt)...)
 		// A microflow's URL / export level / concurrency clauses, against the
 		// same rules the writer applies (MDL-MF01..MF04).
 		violations = append(violations, validateMicroflowDocumentProperties(stmt)...)
 		// A page with parameters and a Url must name each parameter in it (CE5601).
 		if pageStmt, ok := stmt.(*ast.CreatePageStmtV3); ok {
 			violations = append(violations, ValidatePageURLParameters(pageStmt)...)
+			// …and every `{…}` segment must name a parameter (CE5606/CE5603).
+			violations = append(violations, ValidatePageURLSegments(pageStmt)...)
 		}
 		// A Java action parameter typed by an unqualified name that is no
 		// declared type parameter is written as the entity `.Name` — CE1613
@@ -143,7 +187,7 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 		// An alter fragment is a body too: an annotation its builder drops was
 		// refused in create and passed here (mendixlabs/mxcli#1597).
 		if afStmt, ok := stmt.(*ast.AlterFlowStmt); ok {
-			violations = append(violations, ValidateAlterFlow(afStmt)...)
+			violations = append(violations, validateAlterFlowWith(afStmt, voids)...)
 		}
 		// Parameter annotations for the two flow flavours that do not go through
 		// ValidateMicroflow but share the parameter grammar.
@@ -152,6 +196,11 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 			violations = append(violations, validateNanoflowWith(nfStmt, voids)...)
 			violations = append(violations,
 				ValidateFlowParameterAnnotations("nanoflow '"+nfStmt.Name.String()+"'", nfStmt.Parameters)...)
+		}
+		// An assert outside a testflow: CE0009 at build time (MDL-ASSERT01).
+		violations = append(violations, assertOutsideTestflowViolations(stmt)...)
+		if tfStmt, ok := stmt.(*ast.CreateTestflowStmt); ok {
+			violations = append(violations, validateMicroflowWith(testflowAsMicroflow(tfStmt), voids)...)
 		}
 		if ruleStmt, ok := stmt.(*ast.CreateRuleStmt); ok {
 			violations = append(violations,
@@ -164,6 +213,8 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 			// …and its templates' braces (MDL-TEMPLATE02, ako/mxcli#1397).
 			violations = append(violations,
 				templateGrammarViolations("rule", ruleStmt.Name.String(), ruleStmt.Body)...)
+			// $currentObject outside an iterator expression (CE0109).
+			violations = append(violations, ruleCurrentObjectViolations(ruleStmt)...)
 		}
 		// Check workflow for constructs MxBuild rejects (missing page,
 		// single-outcome-with-activities, invalid decision outcome names)
@@ -183,6 +234,9 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 		// Check GRANT for member rights Mendix cannot store
 		if grantStmt, ok := stmt.(*ast.GrantEntityAccessStmt); ok {
 			violations = append(violations, ValidateGrantEntityAccess(grantStmt)...)
+		}
+		if revokeStmt, ok := stmt.(*ast.RevokeEntityAccessStmt); ok {
+			violations = append(violations, ValidateRevokeEntityAccess(revokeStmt)...)
 		}
 		// Check typed ALTER SETTINGS / CREATE CONFIGURATION property values
 		if setStmt, ok := stmt.(*ast.AlterSettingsStmt); ok {
@@ -251,7 +305,7 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	// catches typos in property keys before MxBuild does. Uses built-in
 	// definitions alone when no project is given; with --project, also
 	// loads project-installed .def.json files for full coverage.
-	violations = append(violations, ValidateWidgetProperties(prog, projectPath)...)
+	violations = append(violations, withoutWebOnlyNotesOnNativePages(ValidateWidgetProperties(prog, projectPath), prog, project)...)
 
 	// Warn (MPR010) when an edit/new form (a parameter-bound DataView) is not
 	// wrapped in a layout grid — its label/input widths only render correctly
@@ -260,6 +314,15 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	// A page on a native layout is exempt (ako/mxcli#962); only the project
 	// can say which layouts are native.
 	violations = append(violations, ValidatePageLayoutGrid(prog, projectNativeLayouts(project))...)
+
+	// A pluggable widget whose package declares the other platform than its
+	// page's — a web combobox on a native page, a native slider on a web one
+	// (MDL-WIDGET55). Judged only where both platforms are known.
+	violations = append(violations, ValidateWidgetPlatforms(prog, projectPath, project)...)
+
+	// A layout-grid row whose desktop widths do not add up to 12, in a project
+	// whose mxbuild still requires it (MDL-GRID01, CE0535).
+	violations = append(violations, ValidateLayoutGridRowWeights(prog, project)...)
 
 	// A widget data source constraint whose one-hop comparand is the wrong type
 	// (MDL-XPATH02) or names its association unqualified (MDL-XPATH01) —
@@ -272,6 +335,11 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	// needs no project (ako/mxcli#1685).
 	violations = append(violations, validateXPathConstants(prog)...)
 
+	// A function XPath does not have in a data source, access rule, targeting
+	// or offline sync constraint (MDL091) — CE0161; the retrieve slot is the
+	// microflow validator's.
+	violations = append(violations, validateXPathFunctionNames(prog)...)
+
 	// An association between a persistable and a non-persistable entity must
 	// start in the non-persistable one and have owner Default — CE0001
 	// (MDL-ASSOC01, ako/mxcli#819). The script's declarations answer first.
@@ -282,7 +350,7 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	// rejects those with CE6206 on any page an offline profile can reach, and
 	// the error appears far from the statement that caused it — adding the
 	// PROFILE is what invalidates pages written earlier.
-	violations = append(violations, ValidateOfflineAttributePaths(prog, projectPath)...)
+	violations = append(violations, ValidateOfflineAttributePaths(prog, project)...)
 
 	// Warn (MDL-WORKFLOW10) when a microflow completes a user task it never
 	// assigned. TARGETING decides who may SEE a task; it does not assign it, and
@@ -368,7 +436,15 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	// been seen to hold. mxbuild never reads it, so a typo builds and only
 	// shows in Studio Pro (ako/mxcli#2023).
 	violations = append(violations, ValidateAgentProviders(prog)...)
-	violations = append(violations, ValidateAgentSelectedModel(prog)...)
+	violations = append(violations, ValidateAgentUsageTypes(prog)...)
+	// MDL-AGENT02 depends on the project's Agent Editor version; without a
+	// project it judges as the current releases (ako/mxcli#2294).
+	violations = append(violations, ValidateAgentSelectedModel(prog, func() string {
+		if b := project(); b != nil {
+			return agentEditorCommonsVersion(b)
+		}
+		return ""
+	})...)
 	violations = append(violations, ValidateConsumedMCPEndpoint(prog)...)
 	// An agent value longer than the Agent Commons attribute it is copied
 	// into fails the startup import and leaves the old agent in use (#2211).
@@ -423,11 +499,55 @@ func ValidateProgram(prog *ast.Program, projectPath string) []linter.Violation {
 	violations = append(violations, ValidateImportMappingRange(prog, projectPath)...)
 	// A REST call declared to return a list from a mapping that returns one object (CE0243).
 	violations = append(violations, ValidateRestMappingResult(prog, projectPath)...)
+	// A custom object handler naming a parameter its microflow does not declare (CE1613).
+	violations = append(violations, ValidateMappingHandlerParams(prog, project)...)
+	// A custom handler feeding a JSON member to a microflow parameter of another type (CE0282).
+	violations = append(violations, ValidateMappingHandlerTypes(prog, project)...)
+	// A `split type` without its subject's own entity, with a duplicate, or with an entity that is not a specialization (CE0090/CE0771/CE0774).
+	violations = append(violations, ValidateInheritanceSplits(prog, project)...)
+	// `show page` passing a value the page parameter cannot take (CE0117).
+	violations = append(violations, ValidateShowPageArgumentTypes(prog, project)...)
+	// A data source or text-template parameter naming a parameter it cannot take (MDL-PAGE22).
+	violations = append(violations, ValidatePageParameterBindings(prog)...)
+	// `create object … then show page` to a page that cannot take the new object (CE7410/CE7411/CE1620).
+	violations = append(violations, ValidateCreateObjectShowPage(prog, project)...)
+	// A decision calling a rule with arguments that do not match its parameters (CE0117/CE0115/CE1613).
+	violations = append(violations, ValidateRuleCalls(prog, project)...)
+	// A range validation rule whose bound the attribute's type cannot hold (CE7247).
+	violations = append(violations, ValidateValidationRuleBounds(prog, project)...)
+	// Gaps the check-gap parity sweep found: a constant default that does not parse
+	// (CE0047), an index on an unlimited String, HashedString or Binary attribute
+	// (CE0085/CE0084), a change or create that sets an AutoNumber (CE0852), and a
+	// document named with a reserved word (CE7247).
+	violations = append(violations, ValidateConstantDefaults(prog)...)
+	violations = append(violations, ValidateIndexAttributeTypes(prog, project)...)
+	violations = append(violations, ValidateEntityIndexes(prog, project)...)
+	violations = append(violations, ValidateAutoNumberAssignments(prog, project)...)
+	violations = append(violations, ValidateReservedDocumentNames(prog)...)
+	// A page URL that is duplicated or starts with a slash (CE5600/CE0899), and
+	// a home page that takes a parameter (CE0529).
+	violations = append(violations, ValidatePageURLs(prog, project)...)
+	violations = append(violations, ValidateHomePageParameters(prog, project)...)
+	// An entity event handler whose microflow has the wrong parameter or return
+	// type (CE7247), and an attribute default the build rejects (CE7247/CE1613).
+	violations = append(violations, ValidateEntityEventHandlerSignatures(prog, project)...)
+	violations = append(violations, ValidateAttributeDefaults(prog, project)...)
+	// A scheduled event whose microflow takes a parameter (CE7247), and a
+	// constant of type Binary (CE0046).
+	violations = append(violations, ValidateScheduledEventMicroflows(prog, project)...)
+	violations = append(violations, ValidateConstantTypes(prog)...)
+	// `modify attribute` on an external entity away from the type the service publishes (CE6616/CE6621).
+	violations = append(violations, ValidateExternalModifyAttribute(prog, project)...)
+	// `call external action` naming an action the consumed service's contract does not have (CE7251).
+	violations = append(violations, ValidateExternalActionNames(prog, project)...)
+	// A published OData service that exposes a Binary attribute (CE5013).
+	violations = append(violations, ValidatePublishedBinary(prog, project)...)
 
 	// Flag a REST client operation whose Body/Response mapping clause has no
 	// `{ ... }` body — Mendix cannot reference a mapping document from an
 	// operation, so the mapping would be dropped in silence (#843).
 	violations = append(violations, ValidateRestClientMappings(prog)...)
+	violations = append(violations, ValidateRestClientShape(prog)...)
 
 	// Flag a published REST operation whose commit option is not one Mendix
 	// has; it used to parse and be thrown away (ako/mxcli#571).

@@ -112,6 +112,12 @@ func registerMicroflowAndNanoflowHandlers(r *Registry) {
 	r.Register(&ast.CreateRuleStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return execCreateRule(ctx, stmt.(*ast.CreateRuleStmt))
 	})
+	r.Register(&ast.CreateTestflowStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execCreateTestflow(ctx, stmt.(*ast.CreateTestflowStmt))
+	})
+	r.Register(&ast.DropTestflowStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execDropTestflow(ctx, stmt.(*ast.DropTestflowStmt))
+	})
 	r.Register(&ast.DropRuleStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return execDropRule(ctx, stmt.(*ast.DropRuleStmt))
 	})
@@ -135,6 +141,18 @@ func registerPageHandlers(r *Registry) {
 	})
 	r.Register(&ast.DropSnippetStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return execDropSnippet(ctx, stmt.(*ast.DropSnippetStmt))
+	})
+	r.Register(&ast.CreateBuildingBlockStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execCreateBuildingBlock(ctx, stmt.(*ast.CreateBuildingBlockStmt))
+	})
+	r.Register(&ast.DropBuildingBlockStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execDropBuildingBlock(ctx, stmt.(*ast.DropBuildingBlockStmt))
+	})
+	r.Register(&ast.CreatePageTemplateStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execCreatePageTemplate(ctx, stmt.(*ast.CreatePageTemplateStmt))
+	})
+	r.Register(&ast.DropPageTemplateStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execDropPageTemplate(ctx, stmt.(*ast.DropPageTemplateStmt))
 	})
 	r.Register(&ast.DropJavaActionStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return execDropJavaAction(ctx, stmt.(*ast.DropJavaActionStmt))
@@ -297,6 +315,15 @@ func registerRegularExpressionHandlers(r *Registry) {
 	})
 }
 
+func registerAuthenticationHandlers(r *Registry) {
+	r.Register(&ast.CreateAuthenticationStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execCreateAuthentication(ctx, stmt.(*ast.CreateAuthenticationStmt))
+	})
+	r.Register(&ast.DropAuthenticationStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return execDropAuthentication(ctx, stmt.(*ast.DropAuthenticationStmt))
+	})
+}
+
 func registerImageHandlers(r *Registry) {
 	r.Register(&ast.CreateAnnotationStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return execCreateAnnotation(ctx, stmt.(*ast.CreateAnnotationStmt))
@@ -327,6 +354,12 @@ func registerWorkflowHandlers(r *Registry) {
 func registerBusinessEventHandlers(r *Registry) {
 	r.Register(&ast.CreateBusinessEventServiceStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return createBusinessEventService(ctx, stmt.(*ast.CreateBusinessEventServiceStmt))
+	})
+	r.Register(&ast.CreateChangeDataCaptureServiceStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return createChangeDataCaptureService(ctx, stmt.(*ast.CreateChangeDataCaptureServiceStmt))
+	})
+	r.Register(&ast.DropChangeDataCaptureServiceStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
+		return dropChangeDataCaptureService(ctx, stmt.(*ast.DropChangeDataCaptureServiceStmt))
 	})
 	r.Register(&ast.DropBusinessEventServiceStmt{}, func(ctx *ExecContext, stmt ast.Statement) error {
 		return dropBusinessEventService(ctx, stmt.(*ast.DropBusinessEventServiceStmt))

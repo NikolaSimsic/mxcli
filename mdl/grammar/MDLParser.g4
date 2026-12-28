@@ -60,6 +60,54 @@ func IsPrivateWord(word string) bool {
 	}
 	return true
 }
+
+// OpensSettingsList reports whether the tokens ahead are a name, whitespace, and
+// `( Word :` — an activity's ADR-0013 settings list after an operand that ends
+// in a name (`assert Order/IsPaid ( FailureMessage: … )`, after a variable), not a call of that
+// name. Without it the name and the list parsed as one function call, because
+// a space may separate a function from its `(` and `:` is OQL division inside
+// an expression: the operand became a division by `IsPaid(FailureMessage : …)` and
+// the settings were silently lost. A real call is not affected unless it has a
+// space before `(` AND its first argument is a bare word divided with `:`.
+func OpensSettingsList(ts antlr.TokenStream) bool {
+	k := 1
+	prev := ts.LT(k)
+	if prev == nil || !isSettingsWord(prev.GetText()) {
+		return false
+	}
+	for {
+		next := ts.LT(k + 1)
+		if next == nil {
+			return false
+		}
+		if next.GetTokenType() == MDLParserDOT {
+			k += 2
+			prev = ts.LT(k)
+			if prev == nil || !isSettingsWord(prev.GetText()) {
+				return false
+			}
+			continue
+		}
+		if next.GetTokenType() != MDLParserLPAREN || next.GetStart() <= prev.GetStop()+1 {
+			return false
+		}
+		key, colon := ts.LT(k+2), ts.LT(k+3)
+		return key != nil && colon != nil && isSettingsWord(key.GetText()) && colon.GetTokenType() == MDLParserCOLON
+	}
+}
+
+func isSettingsWord(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, c := range []byte(s) {
+		letter := c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if !letter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
 }
 
 import
@@ -196,9 +244,13 @@ createStatement
       | createMicroflowStatement
       | createJavaActionStatement
       | createJavaScriptActionStatement
+      // Before createPageStatement: `create page template M.N` is a template,
+      // `create page template (…)` a page named template (ako/mxcli#2579).
+      | createPageTemplateStatement
       | createPageStatement
       | createLayoutStatement
       | createSnippetStatement
+      | createBuildingBlockStatement
       | createEnumerationStatement
       | createValidationRuleStatement
       | createDatabaseConnectionStatement
@@ -211,6 +263,7 @@ createStatement
       | createExternalEntitiesStatement
       | createNavigationStatement
       | createBusinessEventServiceStatement
+      | createChangeDataCaptureServiceStatement
       | createWorkflowStatement
       | createUserRoleStatement
       | createDemoUserStatement
@@ -219,6 +272,7 @@ createStatement
       | createQueueStatement
       | createScheduledEventStatement
       | createRegularExpressionStatement
+      | createAuthenticationStatement
       | createJsonStructureStatement
       | createMessageDefinitionCollectionStatement
       | createMessageDefinitionStatement
@@ -234,6 +288,7 @@ createStatement
       | createAgentStatement
       | createNanoflowStatement
       | createRuleStatement
+      | createTestflowStatement
       | createMenuStatement
       | createTranslationsStatement
       )
@@ -304,6 +359,10 @@ alterPublishedRestServiceAction
     | SET publishedRestAlterAssignment (COMMA publishedRestAlterAssignment)*
     | ADD publishedRestResource
     | DROP RESOURCE STRING_LITERAL
+    // One operation of a stored resource, written as create writes it; the
+    // others are written back as stored (ako/mxcli#2449).
+    | ADD OPERATION IN RESOURCE STRING_LITERAL LBRACE publishedRestOperation+ RBRACE
+    | DROP OPERATION restHttpMethod publishedRestOpPath? IN RESOURCE STRING_LITERAL
     ;
 
 publishedRestAlterAssignment
@@ -524,8 +583,21 @@ alterFlowFragment
 // BEGIN ends a target as `{` does. describe's handles never contain it: a loop
 // prints `begin` on a line of its own, and an error handler's `begin` is
 // stripped from its activity's handle.
+//
+// A WITH followed by `(` is part of the target: describe prints an activity's
+// template parameters as `with ({1} = …)` in its handle (ako/mxcli#3162). The
+// WITH of `replace <target> with` is followed by `begin` or `{`, never `(`.
 alterFlowTarget
-    : ~(LBRACE | RBRACE | SEMICOLON | WITH | BEGIN)+
+    : (alterFlowTargetWithGroup | ~(LBRACE | RBRACE | SEMICOLON | WITH | BEGIN))+
+    ;
+
+alterFlowTargetWithGroup
+    : WITH alterFlowTargetParens
+    ;
+
+// Balanced parentheses; a template's `{1}` lexes as braces, so they are allowed.
+alterFlowTargetParens
+    : LPAREN (alterFlowTargetParens | ~(LPAREN | RPAREN | SEMICOLON))* RPAREN
     ;
 
 // ALTER PAGES [IN <module>] SET LAYOUT = Module.Layout [MAP (...)] [WHERE LAYOUT = Module.Old]
@@ -587,6 +659,11 @@ alterPageAssignment
     // R5 (ako/mxcli#753): the condition is a bare expression; the bracketed
     // form is the deprecated alias. The plain value keeps its reading, ahead of
     // the expression, as in widgetPropertyV3.
+    // "Based on attribute value", in the spelling CREATE PAGE takes and DESCRIBE
+    // prints (ako/mxcli#3011): without it the text fell to the expression
+    // alternative and was stored as the invalid expression `Status in (…)`
+    // (CE0117). Ahead of the expression alternatives, as in widgetPropertyV3.
+    | (VISIBLE | EDITABLE) alterAssignOp (qualifiedName | widgetAttributeRefV3) IN LPAREN visibleValueV3 (COMMA visibleValueV3)* RPAREN  // Visible: Status in (Running, empty)
     | VISIBLE alterAssignOp xpathConstraint /* @alias MDL-DEPR081 */  // Visible: [Name != ''] (conditional visibility)
     | EDITABLE alterAssignOp xpathConstraint /* @alias MDL-DEPR081 */ // Editable: [Status = 'Open'] (conditional editability)
     | (VISIBLE | EDITABLE) alterAssignOp propertyValueV3      // Visible: false, Editable: Never
@@ -610,6 +687,10 @@ alterPageAssignment
     // input's (ako/mxcli#1644): `Assoc/Attr` parsed as a division and was
     // refused as an expression.
     | ATTRIBUTE alterAssignOp attributePathHopV3 SLASH attributePathV3   // Attribute: Order_Customer/City
+    // A built-in widget's icon, in every form CREATE PAGE takes, or `none` to
+    // remove it (mendixlabs/mxcli#2231). Without this `image …` and `glyph n`
+    // did not parse and `none` was read as an icon name.
+    | ICON alterAssignOp (NONE | widgetIconV3)                 // Icon: 'Atlas_Core.Atlas_Filled.pencil' | image M.Imgs.x | glyph 57377 | none
     | identifierOrKeyword alterAssignOp actionExprV3           // createFileAction: microflow Module.MF
     | identifierOrKeyword alterAssignOp propertyValueV3       // Caption: 'Save'
     | STRING_LITERAL alterAssignOp propertyValueV3             // 'showLabel': false
@@ -714,6 +795,7 @@ navigationClause
  *   drop home page for Administrator;
  *   set login page Shop.Login;      drop login page;
  *   set not found page Shop.Oops;   drop not found page;
+ *   set sync Shop.OrderLine never;  drop sync Shop.Legacy;
  * }
  * ```
  *
@@ -730,6 +812,11 @@ alterNavigationOperation
     | DROP LOGIN PAGE SEMICOLON?
     | SET NOT FOUND PAGE qualifiedName SEMICOLON?
     | DROP NOT FOUND PAGE SEMICOLON?
+    // One line of the profile's SYNC ( … ) block, in place (ako/mxcli#2620):
+    // `set` is the line `create navigation` takes, so describe output pastes
+    // after it; it changes a stored entity's mode or appends a new one.
+    | SET navSyncDef
+    | DROP SYNC qualifiedName SEMICOLON?
     ;
 
 alterMenuOperation
@@ -910,20 +997,25 @@ dropStatement
     | DROP MICROFLOW ifExists? qualifiedName
     | DROP NANOFLOW ifExists? qualifiedName
     | DROP RULE ifExists? qualifiedName
+    | DROP TESTFLOW ifExists? qualifiedName
     | DROP PAGE ifExists? qualifiedName
     | DROP LAYOUT ifExists? qualifiedName
     | DROP SNIPPET ifExists? qualifiedName
+    | DROP BUILDING BLOCK ifExists? qualifiedName
+    | DROP PAGE TEMPLATE ifExists? qualifiedName
     | DROP MENU_KW ifExists? qualifiedName
     | DROP MODULE ifExists? qualifiedName
     | DROP taskQueueKw ifExists? qualifiedName
     | DROP SCHEDULED EVENT ifExists? qualifiedName
     | DROP REGULAR EXPRESSION ifExists? qualifiedName
+    | DROP AUTHENTICATION ifExists? qualifiedName
     | DROP JAVA ACTION ifExists? qualifiedName
     | DROP JAVASCRIPT ACTION ifExists? qualifiedName
     | DROP INDEX qualifiedName ON qualifiedName
     | DROP consumedODataServiceKw ifExists? qualifiedName
     | DROP publishedODataServiceKw ifExists? qualifiedName
     | DROP BUSINESS EVENT SERVICE ifExists? qualifiedName
+    | DROP CHANGE DATA CAPTURE SERVICE ifExists? qualifiedName
     | DROP WORKFLOW ifExists? qualifiedName
     | DROP IMAGE COLLECTION ifExists? qualifiedName
     | DROP ANNOTATION STRING_LITERAL IN identifierOrKeyword
@@ -952,6 +1044,7 @@ renameStatement
 
 renameTarget
     : ENTITY | MICROFLOW | NANOFLOW | PAGE | SNIPPET | ENUMERATION | ASSOCIATION | CONSTANT | JAVA ACTION | WORKFLOW
+    | IMPORT MAPPING | EXPORT MAPPING | JSON STRUCTURE
     ;
 
 /**
@@ -1040,6 +1133,7 @@ moveDocumentType
     | consumedODataServiceKw
     | publishedODataServiceKw
     | BUSINESS EVENT SERVICE
+    | CHANGE DATA CAPTURE SERVICE
     | aiModelKw
     | AGENT
     | KNOWLEDGE BASE

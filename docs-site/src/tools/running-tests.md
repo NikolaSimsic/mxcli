@@ -193,8 +193,11 @@ the run ends. A hold whose run died is ignored.
 A run that builds (`--local`, or a built test under `--attach`) writes the
 `deployment/` folder the dev loop serves from too — mxbuild cannot put it
 elsewhere. When it did, the dev loop builds its own back once the run ends, so a
-later `--attach` finds the app's build; that one build can be a restart (measured:
-after `--local`, a restart; after a mixed `--attach`, a reload). A `--test-endpoint`
+later `--attach` finds the app's build. That build is applied as a reload, never a
+restart: the app already runs that model, so browser sessions survive. (mxbuild asks
+for a restart there because the deployment is not the one it last wrote; before
+ako/mxcli#2724 that cost 17-26 s and a fresh login after every `--local` run.) A
+change made while the run was going is built as usual. A `--test-endpoint`
 dev loop's endpoint is left in place by `--local`, which chains to the project's
 own after-startup microflow rather than to the endpoint (ako/mxcli#2119). For a
 gate in the middle of such a loop, `--attach` costs nothing to the running app.
@@ -460,15 +463,15 @@ system context, which entity access does not restrict, so what a test reads and
 writes is the same either way.
 
 An applying microflow may not read the attributes of `System.Error`
-(CE0150), so the runner's own error handlers pass `$latestError` to a generated
-helper, `MxTest.Test_ErrorMessage`, which does not apply entity access and
-returns the message. A test whose **own** error handler reads `$latestError/…`
-keeps a test microflow that does not apply entity access, so it builds as it
-did; if that test also calls a microflow that applies entity access, no setting
-serves both, and the handler has to pass `$latestError` to a microflow of yours
-that does not apply it, as CE0150's own text says. Under `--legacy-runner` the
-whole suite shares one microflow, so one such test keeps all of them
-non-applying.
+(CE0150). The runner's test microflows do not need to: an error leaves the test
+microflow and the endpoint reports its message. A test whose **own** error
+handler reads `$latestError/…` keeps a test microflow that does not apply entity
+access, so it builds as it did; if that test also calls a microflow that applies
+entity access, no setting serves both, and the handler has to pass `$latestError`
+to a microflow of yours that does not apply it, as CE0150's own text says. Under
+`--legacy-runner` the whole suite shares one microflow — and its handlers still
+read the message through a generated helper, `MxTest.Test_ErrorMessage` — so one
+such test keeps all of them non-applying.
 
 A build error located in `MxTest.RegisterEndpoint`,
 `MxTest.RegisterTestEndpoint` or `MxTest.Test_ErrorMessage` is reported as
@@ -517,6 +520,61 @@ parsed out of its log. `--legacy-runner` selects this on a local run too.
 
 Both paths restore the project when they finish, and both report loudly if that
 restore fails — a modified project must never read as a clean pass.
+
+## Native Mendix testflows (11.18+)
+
+Mendix 11.18 lets you write tests in Studio Pro as **testflows**: microflow-like
+documents built around **Assert** activities. The runtime finds them in the model
+and runs them itself. `--testflows` runs them headless:
+
+```bash
+# Every testflow in the project that is not excluded
+mxcli test --testflows -p app.mpr
+
+# One module's testflows, or one testflow, with a JUnit report for CI
+mxcli test --testflows Sales Billing.TF_Invoice -p app.mpr --junit results.xml
+
+# List them without booting
+mxcli test --testflows --list -p app.mpr
+```
+
+The run boots the app the way `--local` does: the same ports, the same scratch
+database, and `--skip-build` and `--db-type` apply. It then calls the runtime's
+development endpoint `/dev/tests_run` and stops the app afterwards. **Nothing is
+injected into the project**, so there is nothing to clean up. A name that matches
+no testflow is refused before the build, with the list of testflows. A testflow
+the runtime does not report on is an ERROR, never a pass.
+
+A failing testflow shows its Assert's failure message. The runtime reports only
+the assertions that *fail*, so a testflow result carries no assertion count, and
+none is shown or exported.
+
+`--testflows` does not combine with `--attach`, `--watch`, `--legacy-runner`,
+`--reuse-build` or `--require-assertions`, and it takes testflow names, not test
+files. `.test.mdl` suites run as before.
+
+### Writing testflows in MDL
+
+A testflow can also be written in MDL. Its body is a microflow body plus
+`assert`:
+
+```sql
+create or modify testflow Sales.TF_OrderTotal
+folder 'Tests'
+begin
+  $Total = call microflow Sales.SUB_Total(Quantity = 3, Price = 2);
+  assert $Total = 6 (FailureMessage: 'Expected 6, got {1}' with ({1} = toString($Total)));
+end;
+```
+
+`list testflows [in Module]`, `describe testflow` and `drop testflow` work as
+they do for microflows. A testflow takes no parameters and returns nothing.
+`assert` is allowed only in a testflow: mxbuild reports CE0009 for an assert in a
+microflow, and `mxcli check` refuses it first (MDL-ASSERT01). Both need Mendix
+11.18+. `create or modify testflow` rebuilds the body as `create or modify rule`
+does, so the first run over a testflow made in Studio Pro reports it replaced, and
+later runs report it unchanged. Run `mxcli syntax microflow.testflow` for the
+full syntax.
 
 ## Isolated Testing Pattern
 

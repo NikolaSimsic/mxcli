@@ -43,7 +43,7 @@ Built-in rules check for:
 Bundled Starlark rules (in .claude/lint-rules/):
   Security:
   - Guest access enabled (SEC004) - review anonymous user entity access
-  - Strict mode disabled (SEC005) - XPath constraint enforcement off
+  - Strict mode disabled (SEC005) - the client API can reach any object the role can access
   - PII attributes exposed (SEC006) - PII-sounding attributes need access rules
   - Anonymous unconstrained READ (SEC007) - DIVD-2022-00019 pattern detection
   - PII unconstrained READ (SEC008) - PII entities readable without row scoping
@@ -52,6 +52,11 @@ Bundled Starlark rules (in .claude/lint-rules/):
   - Cross-module data access (ARCH001) - pages should use same-module entities
   - Data changes through microflows (ARCH002) - enforce microflow-based writes
   - Entity business key (ARCH003) - persistent entities need a unique key
+  - Multi-context module (ARCH004) - a module spread over several clusters of
+      the reference graph, as in report architecture; builds the communities
+      catalog, and says when it could not run
+  - Marketplace internal use (ARCH005) - an app document using a Marketplace
+      module's Private folder, or what lies outside its USE_ME/Public folder
   Quality:
   - McCabe complexity (QUAL001) - microflow cyclomatic complexity threshold
   - Missing documentation (QUAL002) - every document type (modules, entities,
@@ -77,11 +82,30 @@ Bundled Starlark rules (in .claude/lint-rules/):
   - Exclusive split caption (CONV012) - exclusive splits need captions
   - Error handling on calls (CONV013) - external calls need custom error handling
   - No continue error handling (CONV014) - avoid silently swallowing errors
-  - No validation rules (CONV015) - use microflows instead of entity validation rules
+  - Validation in both places (CONV015) - keep unique/required rules on the entity, other rule kinds in VAL_ microflows
   - No event handlers (CONV016) - avoid entity event handlers
-  - No calculated attributes (CONV017) - avoid calculated attributes
+  - Calculated attributes (CONV017) - a warning when the calculation queries the database (a query per object retrieved), info otherwise
   - Created object never persisted (CONV020) - a created object that is never committed, returned or passed on
   - Create/change then commit (CONV021) - a create/change directly followed by a commit of the same object; set Commit on it instead
+  - Commit skips before-commit (CONV022) - a commit without events of an entity with a before-commit event handler, which then does not run
+  - Partial commit on error (CONV023) - a step that stores data, with error handling that keeps earlier changes, after a commit on the same path
+  - Commit before validation (CONV024) - a VAL_ call or validation feedback after a commit on the same path
+  - Scattered commits (CONV025, off by default) - an entry point whose call tree commits the same entity in several microflows
+  - Unused variable (QUAL007, off by default) - a variable or parameter its flow never reads, Studio Pro's CW0094
+  - Validation stops at first failure (CONV026) - a check that shows its feedback and returns while later checks remain
+  - Literal endpoint (CONV027) - a REST call location or consumed REST service base URL written as a literal instead of a constant
+  - Duplicate page data source (CONV028) - two data widgets on one page or snippet retrieving the same data,
+      or a nested data view whose microflow only re-fetches over an association
+  - Unused Marketplace module (CONV029) - a Marketplace module nothing in the app references or styles with
+  - Commit without refresh from a page (CONV030) - a page action's microflow commits an entity the page
+      lists from the database without refresh in client, so the list stays stale
+  Performance:
+  - Query per iteration (PERF002) - a database retrieve, a delete, or a REST, web service, OData or
+      database connector call inside a loop: one round trip per item
+  - In-memory aggregation (PERF003) - an aggregate over a database retrieve inside a loop, or a loop over a
+      database retrieve that only adds values up
+  - Nested loop join (PERF004) - a loop over a list inside a loop over another, matching the two items
+      with a decision (N×M); FIND or FILTER does the lookup
 
 Custom Starlark rules in .claude/lint-rules/*.star are loaded automatically.
 
@@ -109,6 +133,18 @@ new. A run scoped with --modules, --documents or --rules sees only part of the
 project: it reports new findings but not how many were fixed, and cannot update
 the baseline.
 
+A baseline also records which rules ran and a fingerprint of the lint
+configuration. A later run in which a rule the baseline holds findings for did not
+run (the project's .claude/lint-rules/ is missing, the rule is disabled, or it
+failed) reports those findings as "not checked", never as fixed, and says which
+rules; a changed configuration is reported too. Run lint where the rules and the
+config are installed, or re-record with --update-baseline if the change is
+intended. mxcli verify turns either into an error (exit 2) instead of a pass.
+--update-baseline refuses (exit 2) while a rule cannot run: the baseline would hold
+none of its findings. It also refuses when the run has errors the baseline does not
+already hold, since recording them turns a failing gate into a passing one without
+fixing anything; --accept-errors records them on purpose.
+
 --documents scopes a run to named documents, so a structural question about one
 microflow costs a fraction of a project-wide lint and needs no baseline diff to
 see what is new. It narrows the document iterators and implies the documents'
@@ -125,6 +161,7 @@ modules, and findings that are not about those documents are not reported.
 		documentFilter, _ := cmd.Flags().GetStringSlice("documents")
 		baselinePath, _ := cmd.Flags().GetString("baseline")
 		updateBaseline, _ := cmd.Flags().GetBool("update-baseline")
+		acceptErrors, _ := cmd.Flags().GetBool("accept-errors")
 		scoped := len(onlyRules) > 0 || len(moduleFilter) > 0 || len(documentFilter) > 0
 		if updateBaseline && baselinePath == "" {
 			fmt.Fprintln(os.Stderr, "Error: --update-baseline needs --baseline <file> to write to")
@@ -235,7 +272,8 @@ modules, and findings that are not about those documents are not reported.
 
 		// Load lint config file and apply (excludedModules, rule severity/enabled overrides).
 		// Config ExcludeModules merges with --exclude flag values.
-		if cfg, configPath := applyLintConfig(lint, projectDir, os.Stderr); cfg != nil {
+		cfg, configPath := applyLintConfig(lint, projectDir, os.Stderr)
+		if cfg != nil {
 			if len(cfg.ExcludeModules) > 0 {
 				merged := append(excludeModules, cfg.ExcludeModules...)
 				ctx.SetExcludedModules(merged)
@@ -285,6 +323,9 @@ modules, and findings that are not about those documents are not reported.
 				}
 				if !allowed {
 					lint.ConfigureRule(rule.ID(), linter.RuleConfig{Enabled: false})
+				} else if !lint.RuleEnabled(rule.ID()) && lint.IsOffByDefault(rule.ID()) {
+					// Naming an off-by-default rule with --rules asks for it.
+					lint.ConfigureRule(rule.ID(), linter.RuleConfig{Enabled: true, Severity: rule.DefaultSeverity()})
 				}
 			}
 		}
@@ -294,7 +335,11 @@ modules, and findings that are not about those documents are not reported.
 			fmt.Println("Available lint rules:")
 			fmt.Println()
 			for _, rule := range lint.Rules() {
-				fmt.Printf("  %s (%s) - %s\n", rule.ID(), rule.Name(), rule.Description())
+				off := ""
+				if lint.IsOffByDefault(rule.ID()) {
+					off = " [off by default: enable in lint-config.yaml or name it with --rules]"
+				}
+				fmt.Printf("  %s (%s) - %s%s\n", rule.ID(), rule.Name(), rule.Description(), off)
 				fmt.Printf("      Category: %s, Severity: %s\n", rule.Category(), rule.DefaultSeverity())
 				fmt.Println()
 			}
@@ -326,27 +371,106 @@ modules, and findings that are not about those documents are not reported.
 
 		// Baseline: record the findings, or keep only the new ones. On stderr,
 		// so the summary cannot corrupt --format json/sarif.
+		// Which rules ran, and under which configuration: a baseline records
+		// both, because a finding whose rule did not run is "not checked", not
+		// "fixed" (ako/mxcli#2454, #2455).
+		ranRules, failedRules := lint.RulesRun()
+		configFingerprint := cfg.Fingerprint(excludeModules)
+		var baselineReport *linter.BaselineReport
 		if updateBaseline {
-			if err := linter.WriteBaseline(baselinePath, violations); err != nil {
+			// A rule that ran into an error reports nothing, so recording now would
+			// replace the baseline with one that holds none of its findings and does
+			// not list it as a rule that ran: the next run that can run it would
+			// report every one as new, and a re-record is what the failing run's own
+			// message suggests. Refuse instead of writing a worse baseline.
+			if len(failedRules) > 0 {
+				fmt.Fprintf(os.Stderr, "Error: the baseline was not recorded: %s could not run, so it would hold none of their findings.\n", shortList(failedRules, 8))
+				for _, v := range violations {
+					if v.RuleFailure {
+						fmt.Fprintf(os.Stderr, "  %s\n", v.Message)
+					}
+				}
+				fmt.Fprintln(os.Stderr, "  A rule that ran into an error usually runs on a second attempt; run the command again, and report the rule if it keeps failing.")
+				os.Exit(2)
+			}
+			// Re-recording is how a failing gate becomes a passing one without fixing
+			// anything, and an agent that wants green will do it. Errors the baseline
+			// does not already hold are accepted only on request.
+			existing, _ := linter.LoadBaseline(baselinePath) // none, or one that cannot be read: a first record
+			toAccept := existing.ErrorsToAccept(violations, linter.RunInfo{Known: true, Ran: ranRules, Failed: failedRules, Config: configFingerprint})
+			if len(toAccept) > 0 && !acceptErrors {
+				fmt.Fprintf(os.Stderr, "Error: the baseline was not recorded: it would accept %d error(s) it does not hold.\n", len(toAccept))
+				for i, v := range toAccept {
+					if i == 5 {
+						fmt.Fprintf(os.Stderr, "  ... and %d more\n", len(toAccept)-5)
+						break
+					}
+					fmt.Fprintf(os.Stderr, "  %s %s: %s\n", v.RuleID, v.Location.QualifiedName(), v.Message)
+				}
+				fmt.Fprintln(os.Stderr, "  Fix them, or record them on purpose with --accept-errors.")
+				os.Exit(2)
+			}
+			if len(toAccept) > 0 {
+				fmt.Fprintf(os.Stderr, "Accepted %d error(s) into the baseline (--accept-errors); they will not fail the gate again.\n", len(toAccept))
+			}
+			if err := linter.WriteBaselineWith(baselinePath, violations, linter.BaselineMeta{Rules: ranRules, Config: configFingerprint}); err != nil {
 				fmt.Fprintf(os.Stderr, "Error writing lint baseline: %v\n", err)
 				os.Exit(1)
 			}
-			fmt.Fprintf(os.Stderr, "Recorded %d finding(s) in the lint baseline %s\n", len(violations), baselinePath)
+			recorded := 0
+			for _, v := range violations {
+				if !v.RuleFailure {
+					recorded++
+				}
+			}
+			fmt.Fprintf(os.Stderr, "Recorded %d finding(s) from %d rule(s) in the lint baseline %s\n", recorded, len(ranRules), baselinePath)
 		} else if baseline != nil {
-			cmp := baseline.Compare(violations)
+			allBySeverity := severityCounts(violations)
+			cmp := baseline.CompareRun(violations, linter.RunInfo{Known: true, Ran: ranRules, Failed: failedRules, Config: configFingerprint, Scoped: scoped})
 			violations = cmp.New
-			if scoped {
+			newFindings := 0
+			for _, v := range cmp.New {
+				if !v.RuleFailure {
+					newFindings++
+				}
+			}
+			switch {
+			case scoped:
 				fmt.Fprintf(os.Stderr, "Lint baseline %s: %d new, %d already known (a scoped run: fixed findings are not counted)\n",
-					baselinePath, len(cmp.New), cmp.Unchanged)
-			} else {
+					baselinePath, newFindings, cmp.Unchanged)
+			case cmp.NotChecked > 0:
+				fmt.Fprintf(os.Stderr, "Lint baseline %s: %d new, %d already known, %d fixed, %d not checked\n",
+					baselinePath, newFindings, cmp.Unchanged, cmp.Fixed, cmp.NotChecked)
+			default:
 				fmt.Fprintf(os.Stderr, "Lint baseline %s: %d new, %d already known, %d fixed\n",
-					baselinePath, len(cmp.New), cmp.Unchanged, cmp.Fixed)
+					baselinePath, newFindings, cmp.Unchanged, cmp.Fixed)
+			}
+			if !scoped {
+				if len(cmp.RulesNotRun) > 0 {
+					fmt.Fprintf(os.Stderr, "Warning: %d finding(s) of %s are NOT checked: the baseline holds them but the rule(s) did not run (not installed, disabled, or failed). They are not fixed.\n",
+						cmp.NotChecked, shortList(cmp.RulesNotRun, 8))
+				}
+				if cmp.ConfigChanged {
+					fmt.Fprintln(os.Stderr, "Warning: the lint configuration differs from the one the baseline was recorded under, so what the rules report may differ; re-record with --update-baseline if the change is intended.")
+				}
+				if len(cmp.NewRules) > 0 {
+					fmt.Fprintf(os.Stderr, "Note: %s ran and are not in the baseline's recorded rules; all their findings are reported as new.\n", shortList(cmp.NewRules, 8))
+				}
+			}
+			baselineReport = &linter.BaselineReport{
+				Path: baselinePath, New: newFindings, Unchanged: cmp.Unchanged, Fixed: cmp.Fixed, NotChecked: cmp.NotChecked,
+				UnchangedBySeverity: knownBySeverity(allBySeverity, severityCounts(cmp.New)),
+				RulesNotRun:         cmp.RulesNotRun, RuleFailures: cmp.RuleFailures, NewRules: cmp.NewRules, ConfigChanged: cmp.ConfigChanged,
+				Scoped: scoped,
 			}
 		}
 
 		// Output results
 		outputFormat := linter.OutputFormat(format)
 		formatter := linter.GetFormatter(outputFormat, useColor)
+		if jf, ok := formatter.(*linter.JSONFormatter); ok {
+			jf.Baseline = baselineReport
+		}
 		if err := formatter.Format(violations, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "Error formatting output: %v\n", err)
 			os.Exit(1)
@@ -399,6 +523,39 @@ modules, and findings that are not about those documents are not reported.
 			os.Exit(1)
 		}
 	},
+}
+
+// severityCounts counts findings about the project by severity name; a rule
+// failure is about the rule and is not counted.
+func severityCounts(vs []linter.Violation) map[string]int {
+	out := map[string]int{}
+	for _, v := range vs {
+		if !v.RuleFailure {
+			out[v.Severity.String()]++
+		}
+	}
+	return out
+}
+
+// knownBySeverity is what the run found minus what is new: the findings the
+// baseline already had, by severity.
+func knownBySeverity(all, fresh map[string]int) map[string]int {
+	out := map[string]int{}
+	for sev, n := range all {
+		if k := n - fresh[sev]; k > 0 {
+			out[sev] = k
+		}
+	}
+	return out
+}
+
+// shortList joins ids, keeping the first n: a baseline can miss dozens of rules
+// (a checkout without the project's custom rules), and the JSON output has them all.
+func shortList(ids []string, n int) string {
+	if len(ids) <= n {
+		return strings.Join(ids, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(ids[:n], ", "), len(ids)-n)
 }
 
 // catalogRefreshCommand maps the required catalog depth to the MDL refresh
@@ -504,6 +661,7 @@ func builtinLintRules() []linter.Rule {
 		rules.NewSnippetCallAppearanceRule(),
 		rules.NewAgentWithoutSelectedModelRule(),
 		rules.NewConsumedMCPServiceWithoutEndpointRule(),
+		rules.NewAgentDocumentDanglingReferenceRule(),
 		rules.NewEmptyContainerRule(),
 		rules.NewGallerySelectionListenerRule(),
 		rules.NewDataViewLayoutGridRule(),
@@ -518,13 +676,34 @@ func builtinLintRules() []linter.Rule {
 		rules.NewSecurityLevelIgnoresRulesRule(), // SEC013 - security level Off/Prototype ignores the project's rules
 		rules.NewOverlappingActivitiesRule(),     // MPR008 - requires BSON inspection
 		rules.NewLoopChildContainmentRule(),      // MPR011 - requires BSON inspection
+		rules.NewOverlappingEntitiesRule(),       // MPR016 - reads entity geometry from the domain model
+		rules.NewFixedGuardAttributeRule(),       // MPR017 - a Boolean guard with one reachable value
+		rules.NewModelNameInLiteralRule(),        // MPR018 - a model element named in a string literal
+		rules.NewUnindexedConstraintRule(),       // MPR019 - an XPath-filtered attribute with no leading index
+		rules.NewDomainModelNotLaidOutRule(),     // MPR020 - linked entities still on the auto-placement grid
+		rules.NewAssociationCrossesEntityRule(),  // MPR021 - a diagram line through an entity it does not connect
 		rules.NewNoCommitInLoopRule(),            // CONV011-CONV014 - require BSON inspection
 		rules.NewExclusiveSplitCaptionRule(),
 		rules.NewErrorHandlingOnCallsRule(),
 		rules.NewNoContinueErrorHandlingRule(),
-		rules.NewCreatedObjectNeverPersistedRule(), // CONV020 - create without commit, never persisted or passed on
-		rules.NewCreateChangeThenCommitRule(),      // CONV021 - create/change then a commit of the same object
-		rules.NewIrreducibleFlowGraphRule(),        // MDL-FLOW01 - graph structure vs MDL nesting
-		rules.NewImportRangeObjectMappingRule(),    // MDL-MAP04 - First over an object-rooted mapping in the model
+		rules.NewCreatedObjectNeverPersistedRule(),   // CONV020 - create without commit, never persisted or passed on
+		rules.NewCreateChangeThenCommitRule(),        // CONV021 - create/change then a commit of the same object
+		rules.NewCommitSkipsBeforeCommitRule(),       // CONV022 - commit without events skips a before-commit handler
+		rules.NewPartialCommitOnErrorRule(),          // CONV023 - a step that keeps earlier commits on error, after a commit
+		rules.NewCommitBeforeValidationRule(),        // CONV024 - validation after a commit on the same path
+		rules.NewScatteredCommitsRule(),              // CONV025 - an entry point committing an entity in several microflows (off by default)
+		rules.NewUnusedVariableRule(),                // QUAL007 - a variable or parameter its flow never reads (off by default)
+		rules.NewValidationStopsAtFirstFailureRule(), // CONV026 - validation that returns after the first failed check
+		rules.NewLiteralEndpointRule(),               // CONV027 - a REST location or base URL written as a literal
+		rules.NewDuplicatePageDataSourceRule(),       // CONV028 - the same data source twice on one page or snippet
+		rules.NewUnusedMarketplaceModuleRule(),       // CONV029 - a Marketplace module the app never uses
+		rules.NewCommitWithoutRefreshFromPageRule(),  // CONV030 - a page action commits what the page lists, without refresh
+		rules.NewQueryPerIterationRule(),             // PERF002 - a round trip per loop item (N+1)
+		rules.NewInMemoryAggregationRule(),           // PERF003 - aggregation in the microflow instead of the database
+		rules.NewNestedLoopJoinRule(),                // PERF004 - two lists matched with nested loops
+		rules.NewMultiContextModuleRule(),            // ARCH004 - a module spread over several reference-graph clusters
+		rules.NewMarketplaceInternalUseRule(),        // ARCH005 - an app document using a Marketplace module's internals
+		rules.NewIrreducibleFlowGraphRule(),          // MDL-FLOW01 - graph structure vs MDL nesting
+		rules.NewImportRangeObjectMappingRule(),      // MDL-MAP04 - First over an object-rooted mapping in the model
 	}
 }

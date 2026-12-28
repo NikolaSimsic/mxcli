@@ -711,6 +711,31 @@ func buildCallExternalActionStatement(ctx parser.ICallExternalActionStatementCon
 	return stmt
 }
 
+// buildCallMLModelStatement converts CALL ML MODEL to CallMLModelStmt
+// (ako/mxcli#2623). The first VARIABLE is the output when `$X =` is written.
+func buildCallMLModelStatement(ctx parser.ICallMlModelStatementContext) *ast.CallMLModelStmt {
+	callCtx, ok := ctx.(*parser.CallMlModelStatementContext)
+	if !ok || callCtx == nil {
+		return nil
+	}
+	stmt := &ast.CallMLModelStmt{}
+	vars := callCtx.AllVARIABLE()
+	if callCtx.EQUALS() != nil && len(vars) > 0 {
+		stmt.OutputVariable = strings.TrimPrefix(vars[0].GetText(), "$")
+		vars = vars[1:]
+	}
+	if len(vars) > 0 {
+		stmt.InputVariable = strings.TrimPrefix(vars[0].GetText(), "$")
+	}
+	if qn := callCtx.QualifiedName(); qn != nil {
+		stmt.Mapping = buildQualifiedName(qn)
+	}
+	if errClause := callCtx.OnErrorClause(); errClause != nil {
+		stmt.ErrorHandling = buildOnErrorClause(errClause)
+	}
+	return stmt
+}
+
 // buildCallArgumentList converts callArgumentList context to CallArgument slice.
 func buildCallArgumentList(ctx parser.ICallArgumentListContext) []ast.CallArgument {
 	if ctx == nil {
@@ -1772,6 +1797,9 @@ func buildRestCallStatement(ctx parser.IRestCallStatementContext) *ast.RestCallS
 			result.ResultEntity = buildQualifiedName(qns[0])
 		}
 
+		// The settings list already read the mapping's Commit and Parameter
+		// (ako/mxcli#3019); keep them.
+		result.Commit, result.Parameter = stmt.Result.Commit, stmt.Result.Parameter
 		stmt.Result = result
 	}
 

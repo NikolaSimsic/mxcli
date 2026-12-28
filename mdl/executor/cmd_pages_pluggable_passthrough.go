@@ -67,6 +67,18 @@ type storedPluggable struct {
 // pluggablePassthrough indexes a stored document's pluggable widgets by name.
 type pluggablePassthrough struct {
 	byName map[string]*storedPluggable
+	// packages brings a stored widget up to its installed package (current).
+	packages *staleWidgetReconciler
+}
+
+// current is the stored widget brought up to its installed package
+// (staleWidgetReconciler). Only a widget the statement changes is reconciled
+// (patchStoredPluggable); a restatement is passed through untouched.
+func (pt *pluggablePassthrough) current(sp *storedPluggable) (bson.D, bson.D) {
+	if typ, obj, ok := pt.packages.reconcile(sp.widgetID, sp.typ, sp.obj); ok {
+		return typ, obj
+	}
+	return sp.typ, sp.obj
 }
 
 // loadPluggablePassthrough reads the stored unit's pluggable widgets and pairs
@@ -88,7 +100,7 @@ func loadPluggablePassthrough(ctx *ExecContext, unitID model.ID, describe func()
 	if err := bson.Unmarshal(raw, &doc); err != nil {
 		return nil
 	}
-	pt := &pluggablePassthrough{byName: map[string]*storedPluggable{}}
+	pt := &pluggablePassthrough{byName: map[string]*storedPluggable{}, packages: newStaleWidgetReconciler(ctx.MprPath)}
 	ambiguous := map[string]bool{}
 	collectWidgets(doc, func(w *types.CustomWidgetInstance) {
 		typ, _ := w.RawType.(bson.D)
@@ -198,6 +210,15 @@ func describedWidgets(ctx *ExecContext, describe func() error) (map[string]*ast.
 			}
 		case *ast.CreateSnippetStmtV3:
 			walk(s.Widgets)
+		case *ast.CreateBuildingBlockStmt:
+			walk(s.Widgets)
+		case *ast.CreatePageTemplateStmt:
+			walk(s.Widgets)
+			for _, ph := range s.Placeholders {
+				if ph != nil {
+					walk(ph.Widgets)
+				}
+			}
 		case *ast.CreateLayoutStmt:
 			walk(s.AllWidgets())
 		}
@@ -212,7 +233,12 @@ func describedWidgets(ctx *ExecContext, describe func() error) (map[string]*ast.
 // the stored ones when the statement did not change the widget: same widget
 // package, same subtree as describe prints for the stored widget, and nothing
 // named that the stored widget does not name. It reports whether it did.
-func (pt *pluggablePassthrough) passStoredThrough(def *WidgetDefinition, w *ast.WidgetV3, cw *pages.CustomWidget) bool {
+//
+// A stored widget holding a template with text in a property the editorConfig hides
+// (hidden, from pb.hiddenTemplates) is not passed through either: it is
+// CE0463, and keeping it whole made the error one no script could repair
+// (ako/mxcli#2767). The patch writes those properties from the rebuild.
+func (pt *pluggablePassthrough) passStoredThrough(def *WidgetDefinition, w *ast.WidgetV3, cw *pages.CustomWidget, hidden map[string]bool) bool {
 	if pt == nil || def == nil || w == nil || cw == nil {
 		return false
 	}
@@ -220,7 +246,7 @@ func (pt *pluggablePassthrough) passStoredThrough(def *WidgetDefinition, w *ast.
 	if !ok || sp.declared == nil || sp.widgetID != def.WidgetID {
 		return false
 	}
-	if !declaredMatches(w, sp.declared) {
+	if !declaredMatches(w, sp.declared) || holdsHiddenTemplate(sp.typ, sp.obj, hidden) {
 		return false
 	}
 	for ref := range modelRefs(cw.RawObject) {
@@ -234,6 +260,48 @@ func (pt *pluggablePassthrough) passStoredThrough(def *WidgetDefinition, w *ast.
 	cw.PropertyTypeIDMap = nil
 	cw.ObjectTypeID = ""
 	return true
+}
+
+// holdsHiddenTemplate reports whether a stored widget holds a template in one
+// of the hidden properties.
+func holdsHiddenTemplate(typ, obj bson.D, hidden map[string]bool) bool {
+	if len(hidden) == 0 {
+		return false
+	}
+	keys := propertyKeysByTypeID(bson.D{{Key: "ObjectType", Value: bsonDocField(typ, "ObjectType")}})
+	for _, prop := range bsonDocs(bsonValue(obj, "Properties")) {
+		if hidden[keys[bsonIDKey(bsonValue(prop, "TypePointer"))]] &&
+			templateHasText(bsonValue(bsonDocField(prop, "Value"), "TextTemplate")) {
+			return true
+		}
+	}
+	return false
+}
+
+// templateHasText reports whether a stored Forms$ClientTemplate holds any
+// text. Only that is wrong in a hidden property: Studio Pro itself stores an
+// EMPTY template there (ako/TestApp's Image widgets keep one in `imageUrl`,
+// hidden while the data source is a static image, and mx accepts it), so an
+// empty one is kept like any other stored value.
+func templateHasText(v any) bool {
+	switch t := v.(type) {
+	case bson.D:
+		for _, e := range t {
+			if s, ok := e.Value.(string); ok && e.Key == "Text" && s != "" {
+				return true
+			}
+			if templateHasText(e.Value) {
+				return true
+			}
+		}
+	case bson.A:
+		for _, e := range t {
+			if templateHasText(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // modelRefKeys are the keys under which a widget Object names a model element

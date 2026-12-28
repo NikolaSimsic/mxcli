@@ -323,7 +323,7 @@ Container Runtime:
 				}
 
 				// Generate content
-				content := file.Content(projectName, mprFile)
+				content := file.render(absDir, projectName, mprFile)
 
 				// Write file. CLAUDE.md goes through the mxcli markers so a
 				// later sync can refresh it without touching project notes.
@@ -418,7 +418,7 @@ Container Runtime:
 		fmt.Println("\nCreating universal documentation:")
 		for _, file := range UniversalFiles {
 			filePath := filepath.Join(absDir, file.Path)
-			content := file.Content(projectName, mprFile)
+			content := file.render(absDir, projectName, mprFile)
 
 			if _, err := writeOwnedDoc(filePath, content, true); err != nil {
 				fmt.Fprintf(os.Stderr, "  Error writing %s: %v\n", file.Path, err)
@@ -654,7 +654,7 @@ func init() {
 	initCmd.Flags().BoolVar(&initAllTools, "all-tools", false, "Initialize for all supported AI tools")
 	initCmd.Flags().BoolVar(&initListTools, "list-tools", false, "List supported AI tools and exit")
 	initCmd.Flags().StringVar(&initContainerRuntime, "container-runtime", "docker", "Container runtime for devcontainer (docker or podman)")
-	initCmd.Flags().BoolVar(&initSyncSkills, "sync-skills", false, "Refresh the project's mxcli tooling from this binary and exit: skills, bundled lint rules, the mxcli section of CLAUDE.md/AGENTS.md, and the version stamp (quiet when already current; refuses when this binary is older than the stamp)")
+	initCmd.Flags().BoolVar(&initSyncSkills, "sync-skills", false, "Refresh the project's mxcli tooling from this binary and exit: skills, bundled lint rules and commands (an edited one is kept), the mxcli section of CLAUDE.md/AGENTS.md, and the version stamp (quiet when already current; refuses when this binary is older than the stamp)")
 	initCmd.Flags().BoolVar(&initSync, "sync", false, "Same as --sync-skills")
 }
 

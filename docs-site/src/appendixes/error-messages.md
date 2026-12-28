@@ -222,6 +222,18 @@ CE4899 "Empty caption" [MDL-I18N01]
 
 **Solution:** Use the suggested spelling, or the right token for the context: a length or role token only in an XPath, the flow's variable instead of `[%CurrentObject%]`. A role token's role name is checked separately, against the project's user roles (CE1613).
 
+### MDL-LOOP01: A loop body in canvas coordinates
+
+```
+⚠ the body of `loop $Item in $Items` looks positioned in canvas coordinates: its box would be 1310x380
+  with 1140px empty before the body, and the box is centred on the loop, so it covers the activities around it [MDL-LOOP01]
+  → … Subtract (990, 220) from every body @position: @position(1200, 300) becomes @position(210, 80).
+```
+
+**Cause:** Inside a `loop` or `while` body, `@position` is measured from the loop box's top-left corner, not from the canvas. Mendix stores body nodes that way, and `describe` prints them that way. Without `@size`, mxcli sizes the box to reach the body: from the box's own edge to the body's right and bottom edges, plus 50px. A body written in canvas coordinates therefore makes a box that grows with the loop's position on the canvas. Measured on Mendix 11.12: a loop at x = 1200 with its body at x = 1200 stored a `1310;380` box. The box is centred on the loop, so it covers its neighbours, and lint later reports MPR008 or MPR011 there. The warning fires when more than half of the box, and more than 300px, would lie empty to the left of or above the body.
+
+**Solution:** Shift the body by the amount the suggestion gives, so its first node sits near (210, 80). Alternatively, leave the body's `@position` out and let mxcli place it, or state the box with `@size(w, h)`. A loop that already has a box that is too large is repaired by `mxcli layout flows`.
+
 ### MDL-DUPDEF: Element defined twice in one script
 
 ```
@@ -244,17 +256,20 @@ whatever their folder, and names compare case-insensitively (Mendix CE0122)
 (statement 3) [MDL-DUPNAME]
 ```
 
-**Cause:** The statement gives an element a name Mendix will not let it share. Measured with `mx check`, three groups of kinds each share one name space per module:
+**Cause:** The statement gives an element a name Mendix will not let it share. Measured with `mx check`, four groups of kinds each share one name space per module:
 
 | Kinds | Mendix error |
 |-------|--------------|
 | microflows, nanoflows, rules | CE0122 "Duplicate document name" |
 | pages, snippets, layouts | CE0122 "Duplicate document name" |
 | entities (incl. view and external), associations, enumerations | CE0065 "Entities, associations and enumerations cannot share names" |
+| AI models, knowledge bases, consumed MCP services, published MCP services, agents | CE0122 "Duplicate document name" |
 
 Every other kind is a name space of its own. A microflow may share its name with a page, constant, enumeration, java action or workflow. Folders do not separate names, and names compare **case-insensitively**: `Sales.act_submit` next to microflow `Sales.ACT_Submit` is a duplicate of the same kind (ako/mxcli#806).
 
-`check` reports the clash between two statements of one script. `check --references` and `exec`'s pre-flight also report a statement that clashes with what the project already holds — a `create`, a `rename … to` or a cross-module `move … to Module`. `exec` refuses it before writing anything. The model it would write does not build, so this holds under every language version, `create or modify` included. `create or modify` of the element that already has the name, spelled as it is stored, still modifies it.
+A case-only duplicate of the same kind is also checked for JSON structures, image collections, and import and export mappings (CE0122, measured on 11.17, ako/mxcli#933). A data transformer is not: its `create` already finds the stored one in any casing.
+
+`check` reports the clash between two statements of one script, including a `rename … to` or cross-module `move … to Module` onto a name an earlier statement created. `check --references` and `exec`'s pre-flight also report a statement that clashes with what the project already holds — a `create`, a `rename … to` or a cross-module `move … to Module`. `exec` refuses it before writing anything. The model it would write does not build, so this holds under every language version, `create or modify` included. `create or modify` of the element that already has the name, spelled as it is stored, still modifies it.
 
 **Solution:** Pick another name, or rename the other element first. To change an existing element, spell its name as it is stored. A different folder does not help.
 
@@ -276,6 +291,75 @@ line 1: `create or replace …` (enumeration) is deprecated; write `create or mo
 `mxcli help <code>` prints the entry for any `MDL-DEPRnnn` or `MDL-V1-*` code, `mxcli syntax <topic> --deprecated` lists a topic's old spellings, and [Language Versions and Migration](../language/versions.md) tabulates them all.
 
 The registry of deprecated spellings is `mdl/deprecation/deprecation.go`. It holds the code, old form, canonical form, rewrite and removal version of each entry. A spelling is only registered where it means exactly the same as its canonical form. `create or replace view entity`, for example, drops and recreates the view entity, so it is not reported. Likewise `show` is reported as `MDL-DEPR002` only where its canonical form is `list` (plurals, relationship queries and the summary tables), and as `MDL-DEPR090` where it is `describe` with the same output. `show entity X` and `show version` are neither: the first has no mdl 1 statement (`MDL-V1-SHOWSUMMARY`), the second is a session command (`MDL-V1-SESSION`).
+
+### MDL-LAYOUT01..04: A widget the layout cannot hold there
+
+```
+✗ layout 'M.Shell': data view 'dvUser' is not allowed in a layout, so mxbuild fails it with
+CE6086 ("Data views are not allowed on web layouts.") [MDL-LAYOUT01]
+```
+
+**Cause:** A placement mxbuild rejects in a layout. Each one used to pass `check` and `exec`, and the build failed. Measured with mx check 11.12.6:
+
+| Rule | Shape | mxbuild |
+|---|---|---|
+| MDL-LAYOUT01 | a `dataview` anywhere in a layout, web or native | CE6086 |
+| MDL-LAYOUT02 | a scroll container region with a `ToggleMode` other than `'None'`, and no `sidebartoggle` in the layout (one in a called snippet does not count) | CE0611 |
+| MDL-LAYOUT03 | a `sidebartoggle` in a layout whose only top-level widget is not a scroll container with a toggling region | CE0628 |
+| MDL-LAYOUT04 | a `sidebartoggle` on a page or snippet | CE6086 |
+
+**Solution:** Put the data view on the page, inside `placeholder Main { … }`. For a toggling sidebar, make the `scrollcontainer` the layout's one top-level widget and put the toggle in one of its regions, for example `region top { sidebartoggle tg (Caption: 'Menu') }`. A layout built on another one (`Layout:`) is checked only for data views.
+
+### MDL-REST06: `create or modify` removes stored operations
+
+```
+⚠ create or modify published rest service Shop.BookingApi removes 1 stored operation(s) it does not list:
+GET bookings/{id} [MDL-REST06]
+```
+
+**Cause:** `create or modify published rest service` describes the whole service. An operation of the stored service that the statement does not list is deleted. That is right when the script means to remove it. It is a loss when the statement was written to add one operation and lists only that. exec used to report only "Modified published rest service".
+
+**Solution:** List every operation the service keeps; `describe published rest service` prints them. To add or remove one operation, leave the rest of the service alone with `alter published rest service … add operation in resource '<name>' { <operation>; }` and `drop operation <method> ['<path>'] in resource '<name>'`. `check` refuses `add resource` with the name of a stored resource, and `add operation` with an operation the resource already has, as exec does.
+
+### MDL-REST07, MDL-REST08: A consumed REST operation path or base URL the build rejects
+
+```
+✗ consumed rest service Shop.Api: operation GetOne has {id} in its path '/items/{id}', and declares no path parameter $id — mxbuild reports CE7056 "Undefined parameter 'id'." [MDL-REST07]
+```
+
+**Cause:** Each `{param}` in a consumed REST operation's path needs a path parameter of that name. A `Query:` parameter with the same name does not count (MDL-REST07, CE7056). A literal base URL must start with `http://` or `https://`, in any letter case (MDL-REST08, CE7247). Both used to pass `check -p` and then fail the build (measured with MxBuild 11.16.1). A dynamic base URL is set by each call and is not judged.
+
+**Solution:** Declare the parameter, `Parameters: ($id: String)`, and write the scheme in the base URL.
+
+### MDL-JSON04: A JSON structure sample that is not valid JSON
+
+```
+✗ json structure Shop.Pet: the sample cannot be read (invalid JSON snippet), so no element tree can be built from it [MDL-JSON04]
+```
+
+**Cause:** `exec` builds the structure's elements from the sample and refuses one it cannot read. `check` used to pass it.
+
+**Solution:** Write the sample as valid JSON: an object or an array, with every value present.
+
+### MDL-NATIVEBAR01: A native bottom bar item exec cannot write
+
+```
+✗ navigation NativePhone: bottom bar item "Menu" has a collection or image icon — the native bottom bar is flat, opens a page, and shows a glyph icon [MDL-NATIVEBAR01]
+```
+
+**Cause:** A `NativePhone` profile's `{ }` block is its bottom bar. It is flat, each item opens a page by name, and its icon is a glyph code. A nested `menu`, a collection or image icon, and an `OnClick` other than `show page` without arguments are refused by exec. Before this check existed, exec named them one at a time, and `check` only warned that items had no icon for a web sidebar (MDL077), which a native profile does not have (ako/mxcli#2561).
+
+**Solution:** List each page as a bottom bar item of its own, write `Icon: glyph <code>` or leave the icon out, and use `OnClick: show page Module.Page`.
+
+### MDL-NATIVEBAR02: A bottom bar item no user role may see
+
+```
+⚠ navigation NativePhone: no user role may view the page of any bottom bar item ("Menu" (NativeApp.Home_Native)), so every item is hidden and the bottom bar is not shown [MDL-NATIVEBAR02]
+```
+
+**Cause:** mxbuild gives each native bottom bar item the roles that may view its page. The native client keeps an item only when the user has one of them, and shows no bottom bar when none is left. Pages just created in a new module have no `grant view`, so the app opened its home page with no bar while `check`, `exec` and `mx check` all passed (ako/mxcli#2565). Reported at security Prototype or Production only, from page access and user roles as the project stores them and the script changes them.
+
+**Solution:** `grant view on page <page> to <Module.Role>`, with that module role in a user role: `alter user role <Role> add module roles (<Module.Role>)`.
 
 ## mxcli Parser Errors
 
@@ -309,7 +393,7 @@ import of every agent; Studio Pro reports AE018 "Model version is required for a
 ```
 
 **Severity:** an error, refusing `exec`, when the agent names a `Model` — Studio Pro's AE018
-(ako/mxcli#2289). A warning when it has no `Model` at all.
+(ako/mxcli#2289). A warning when it has no `Model` at all. With a project, the verdict follows its AgentEditorCommons version (ako/mxcli#2294): before 1.3 nothing is reported (neither AE018 nor the import reads it), from 1.3 to 2.1 only the AE018 error for an agent with a `Model`, from 2.2 both.
 
 **Cause:** Agent Editor 2.2+ (AgentEditorCommons `AgentFromModel_Validate`) requires the
 agent's `selectedModel` id and retrieves the deployed model by it. mxbuild does not read agent
@@ -360,6 +444,169 @@ mxbuild does not read agent documents, so the build is green.
 **Solution:** Shorten the value. Lengths are counted in characters, not bytes. It is a warning,
 like MDL-AGENT01..03, because the lengths belong to the installed AgentCommons version.
 
+### MDL-AGENT05: An agent UsageType Agent Editor does not import
+
+```
+agent Helpdesk.HelpdeskAgent: UsageType "Conversational" is not one Agent Editor imports
+(Task or Chat): at startup the import refuses the agent [MDL-AGENT05]
+```
+
+**Cause:** At startup `AgentEditorCommons.AgentFromModel_Validate` reads the usage type through
+`UsageType_StringToENUM`, which accepts `task` and `chat` in any case and nothing else (Agent
+Editor 2.7.0). Any other value fails with "Usage Type is not valid for the Agent", and an agent
+with none with "Usage Type is missing for the Agent"; the agent is not imported. mxbuild does not
+read agent documents, so the build is green.
+
+**Solution:** Write `UsageType: Task` or `UsageType: Chat`. `Conversational` is Agent Commons'
+name for Chat and is refused. It is a warning, like MDL-AGENT01, because a newer Agent Editor
+may add usage types.
+
+### MDL-CDC01: A tracked association mxbuild cannot capture
+
+```
+change data capture service Shop.OrdersCdc tracks association Shop.Order_Primary (owner Both)
+from Shop.Order only: both sides own it, and mxbuild refuses it until Shop.Tag tracks it too
+(CE1583) [MDL-CDC01]
+```
+
+**Cause:** mxbuild requires the entity at the other end of a tracked association to be a
+source of the service, and an association both sides own (`owner Both`) to be tracked from
+both: Studio Pro's CDC editor offers it on both entities. Either gap is CE1583, "For an
+association to function correctly in data to capture, the associated entity … must also be
+included". `check` and `exec` passed both before (measured on 11.17.0).
+
+**Solution:** Add the other entity to the service, and for an `owner Both` association name it
+in that entity's member list too, or make the association `owner Default`.
+
+### MDL-BE01..BE07: A consumed business event service that cannot work
+
+```
+statement 1: business event service Shop.OrdersEventClient: MDL-BE02: `consume OrderPlacedEvent`
+names a message the contract does not define — it declares OrderPlaceEvent. mxbuild reports
+nothing (measured, #2384 §6): the service builds and subscribes to no such event, so the
+handler never runs. Message names are case-sensitive
+```
+
+**Severity:** BE01-BE05 are errors, refusing `exec`; BE06 and BE07 are warnings.
+
+| Code | Condition | Severity |
+|---|---|---|
+| `MDL-BE01` | the contract is AsyncAPI 2.x YAML with at least one channel | error |
+| `MDL-BE02` | each `consume` names a message in `components.messages` | error |
+| `MDL-BE03` | the consumed entity is persistent and extends `BusinessEvents.ConsumedBusinessEvent` | error |
+| `MDL-BE03` | it declares an attribute per payload property, of a type that encoding holds | warning |
+| `MDL-BE04` | the handler takes exactly one parameter, accepting the consumed object | error |
+| `MDL-BE05` | the `BusinessEvents` marketplace module is in the project (also for a published service, which mxbuild refuses without it) | error |
+| `MDL-BE06` | the app does **not** call `BusinessEvents.StartupBusinessEvents` (Mendix 11.16.1+, where MxBuild starts the module itself) | warning |
+| `MDL-BE07` | `BusinessEvents.ServerUrl` is set, and one of `ChannelName` / `EventBrokerSpace` | warning |
+
+**Cause:** mxbuild validates none of this. Measured on mxbuild 11.16.1 (ako/mxcli#2384 §6), a
+consumer whose `consume` names a message the contract does not contain builds with **0 errors**,
+and the build never looks at the consumed entity, the handler's signature, the marketplace module
+or the broker constants. What fails is the running app: it consumes nothing, silently, or — for
+BE07 — does not boot at all, because `StartupBusinessEvents` throws in the after-startup action
+("Resolved value for constant: BusinessEvents.ServerUrl was not found or blank", then "Constant
+BusinessEvents.ChannelName or BusinessEvents.EventBrokerSpace should be set").
+
+**Solution:** The three-statement recipe — the `CBE_` entity, the handler, then the service — is in
+the `business-events` skill. BE06 is satisfied by **removing** any call to
+`BusinessEvents.StartupBusinessEvents`. Measured on Mendix 11.16.1 with module 3.12.1,
+MxBuild starts the module itself: it writes a microflow `BusinessEvents.ASu_BusinessEvents`
+into the compiled model — present in neither the project nor the module package — and calls
+it from the app's after-startup microflow, which in turn calls `ConsumeBusinessEvent` (the
+consumers) and `StartupBusinessEvents`. An explicit call is a second start, and
+`HeartbeatService.init` replaces its scheduled thread pool without shutting the old one
+down, so it leaks a pool and leaves two heartbeat schedules running. The symptom is the
+start-up pair logged twice. Event flow does not test the call: consumers come from
+`ConsumeBusinessEvent`, so events keep flowing while metrics, the summary log and the
+heartbeat stop. Below 11.16.1 the rule says nothing — which versions started wiring it in
+is not measured, and on one that does not the call is required.
+
+**BE06 previously demanded this call**, on the premise that nothing else started the module.
+It warned on correctly wired apps and then, once the call was removed, asked for it back
+(ako/mxcli#2384 B1/M4). BE07's two values are per-environment, which is why
+an empty **default** only warns: supply them with `mxcli constant set BusinessEvents.ServerUrl
+'<broker>:9092'` or `--constant` for a dev run.
+
+**Why some of it only warns:** BE03's attribute half is a warning because mxbuild does not
+validate the contract-to-entity mapping at all, so a mismatch is a runtime fact rather than a
+build error. The encodings themselves are now known for every type a business event may carry
+(`businessevents.MendixAttributeTypesFor`), and an encoding Mendix never writes is still not
+judged. The check accepts a **set** per encoding rather than one type: an enumeration travels as
+its key, so a `string` property is as well served by an `Enumeration` attribute as by a `String`,
+and demanding the single type Mendix renders would flag correct models. BE06 and BE07 are project configuration a later
+statement or a deployment may legitimately supply, so refusing `exec` over them would block
+authoring a consumer before the app is wired up.
+
+
+### MDL-BE08: A business event message attribute named with a reserved word
+
+```
+business event service Shop.OrderEvents, message OrderCreated: attribute 'id' is a reserved word,
+so no entity can declare it (CE7247) and mxbuild reports "The Business Events attribute 'id' is
+not present on the entity."
+```
+
+**Severity:** error, refusing `exec`.
+
+**Cause:** a message is satisfied only by an attribute of the same name on its entity, and an
+entity cannot declare a platform-reserved name (`id`, `Type`, `GUID`, `Object`, the Java keywords
+— the list MDL021 uses). `id` is the CloudEvent member a payload most often reuses. Measured on
+mx 11.17.0 with BusinessEvents 3.12.1 (ako/mxcli#1407): the other CloudEvent member names
+(`source`, `specversion`, `time`, `data`, `datacontenttype`, `dataschema`) and `EventId` build
+clean. A name the entity *inherits* from `BusinessEvents.PublishedBusinessEvent` (`Subject`,
+`Channel`, `EventName`, …) is a different check, made by `check -p … --references`.
+
+**Solution:** rename the message attribute (e.g. `idValue`) and give the entity an attribute of
+that name. Quoting does not help: the platform checks the bare name.
+
+### MDL-BE09: A business event channel that makes no topic
+
+```
+business event service Shop.OrderEvents, message OrderCreated: Channel 'Orders Placed!' cannot be
+part of a Kafka topic name (businessevents.<channel>.<space>): use letters, digits, '.', '_' and
+'-' only. mx check accepts it; the broker refuses the topic at run time
+```
+
+**Severity:** error, refusing `exec`.
+
+**Cause:** a published message's `Channel:` is embedded verbatim in the Kafka topic the
+BusinessEvents module publishes to, `[<ByokTopicPrefix>.]businessevents.<channel>.<space>`.
+Kafka accepts only letters, digits, `.`, `_` and `-` in a topic name. Measured on mx 11.17.0 with
+BusinessEvents 3.12.1 (ako/mxcli#1407): mx check accepts any string — `Orders Placed!`, `x:y/z`
+and an empty one included — and the deployment carries it into the service's AsyncAPI contract
+unchanged, so nothing before the running broker objects. An empty channel is refused too: it
+names no topic, and every service with one would share it.
+
+**Solution:** state the channel the producing app already uses (`describe business event
+service` prints it), or leave `Channel:` out and a channel is kept or minted. Studio Pro mints 32
+lowercase hex characters.
+
+### MDL-BE10: Two business event messages on one channel
+
+```
+business event service Shop.OrderEvents: messages OrderCreated and OrderShipped both state Channel
+'abc'. mx check accepts it; the deployment fails ("An item with the same key has already been
+added. Key: abc")
+```
+
+**Severity:** error, refusing `exec`.
+
+**Cause:** each channel is one topic. Measured on mxbuild 11.17.0 (ako/mxcli#1407):
+
+- two messages of **one** service on one channel pass mx check and fail
+  `mxbuild --target=deploy` with "Extension BusinessEvents deployment failed!
+  System.ArgumentException: An item with the same key has already been added. Key: <channel>";
+- two **services** on one channel pass mx check and deploy — each contract names the channel —
+  and the runtime then derives one topic for both, so each service's subscribers receive the
+  other's events.
+
+`check` sees the script; `check -p … --references` and `exec` also see every published service
+stored in the project, apart from those the script rewrites or drops.
+
+**Solution:** give each message its own channel, or leave `Channel:` out of one and a fresh one is
+minted.
+
 ### MDL-LISTOP02: A list operation nested inside another one
 
 ```
@@ -390,6 +637,21 @@ $n        = count $Approved;
 ```
 
 The same applies to both operands of `union`/`intersect`/`subtract`.
+
+### MDL-ERRORATTR01: An error object's attribute read where entity access applies
+
+```
+log template {1} reads an attribute of $latestError (System.Error), but MyModule.ACT_Save
+applies entity access, and Mendix does not allow reading System.Error or System.SoapFault
+attributes there (CE0150). [MDL-ERRORATTR01]
+```
+
+**Cause:** a microflow with `@applyentityaccess` reads `$latestError/<attribute>` or
+`$latestSoapFault/<attribute>`, typically to log the error message in an error handler.
+Mendix refuses it at build time with CE0150.
+
+**Solution:** pass `$latestError` (the object, not its attribute) to a microflow that does not
+apply entity access and read it there, or remove `@applyentityaccess` from this microflow.
 
 ### MDL-SET01: `set` on an object variable
 
@@ -540,22 +802,97 @@ A flow already stored with such a member describes with a `-- WARNING` on the ch
 line. `create or modify` will not splice over it: without the header it rebuilds the flow
 (which repairs it), and under `mdl 1;` it refuses with the drop-and-create advice.
 
+### MDL-XPATH05: A list variable in a retrieve's XPath constraint
+
+```
+retrieve '$Found' constraint compares $Items, which is a list — Mendix XPath takes a
+single object or a primitive value there, never a list, and mxbuild rejects the retrieve
+with CE0161 "Error(s) in XPath constraint.". [MDL-XPATH05]
+```
+
+**Cause:** An XPath comparand is one object (`[Mod.Parent_Child = $Child]`) or one value
+(`[Name = $S]`). A `list of` parameter or declare, a `create list`, and the result of
+`tail`, `filter`, `sort`, `union`, `intersect`, `subtract` or `range` are lists. Measured on
+mx check 11.17.0, each compared whole in a retrieve constraint — against an association or
+an attribute, in either operand order, in a microflow or a nanoflow — is CE0161, while an
+object or String parameter, `head($Items)`, and a loop iterator in the same position are
+clean (ako/mxcli#3115). `check` and `exec` both refuse it. A database retrieve's list is
+reported as MDL-RETRIEVE03 instead.
+
+**Solution:** Retrieve once per item, or compare one object:
+
+```mdl
+loop $Item in $Items begin
+  retrieve $Found from Mod.Parent where [Mod.Parent_Child = $Item];
+end loop;
+```
+
 ### MDL-EMAIL02 / 03: A `send email` setting Studio Pro would not allow
 
 ```
-send email: CheckServerIdentity has no effect without SecurityType: ssl (it is TLS) [MDL-EMAIL02]
+send email: CheckServerIdentity has no effect with SecurityType: none [MDL-EMAIL02]
 send email: header name "Bad Name!" may contain only letters, digits and hyphens [MDL-EMAIL03]
 ```
 
-**Cause:** Studio Pro enables *Check Server Identity* only for SSL (MDL-EMAIL02),
-and restricts a custom header to a name of letters, digits and hyphens and a
+**Cause:** *Check Server Identity* checks the mail server's certificate, so with
+`SecurityType: none` there is nothing to check (MDL-EMAIL02). It applies to SSL,
+and from Mendix 11.18 to TLS (STARTTLS) as well, where it is on by default.
+Studio Pro restricts a custom header to a name of letters, digits and hyphens and a
 single-line, non-empty value (MDL-EMAIL03). mxbuild 11.15 accepts both, which is
 why they are warnings: a script is the only way to store them, and the flag is
 ignored or the header fails only when a mail is sent.
 
-**Solution:** `SecurityType: ssl, CheckServerIdentity: true`, or drop
-`CheckServerIdentity`; rename the header, e.g.
+**Solution:** `SecurityType: tls` or `ssl` with `CheckServerIdentity: true`, or
+drop `CheckServerIdentity`; rename the header, e.g.
 `Headers: ('X-Correlation-Id': 'value')`.
+
+### MDL-CAPTION01: A decision with no caption and a long condition (info)
+
+```
+decision `if $Stints != empty and length($Stints/json) >= 2` has no @caption, so Studio Pro shows the whole condition inside the diamond [MDL-CAPTION01]
+```
+
+**Cause:** Studio Pro draws a decision's caption inside its diamond. An `if` (or
+`elsif`) without `@caption` is captioned with its whole condition, which wraps
+mid-token there when it joins tests with `and`/`or` or is longer than 40
+characters, and repeats the decision's Expression field. The model is valid;
+this is about readability. Lint rule CONV012 reports the same on a stored model.
+
+**Solution:** Put a short phrase before the statement:
+`@caption 'Has stints?'`. `@caption ''` stores an empty caption on purpose and is
+not reported.
+
+### MDL-ASSERT01: An assert outside a testflow
+
+```
+assert is a testflow activity: Mendix refuses it in a microflow (CE0009 "This action is not supported in microflows."). Move the check into a `create testflow`, or use `if … then raise error` in a microflow
+```
+
+**Cause:** An `assert` in a microflow or a rule, or added by `alter microflow`.
+Mendix 11.18 runs Assert activities only in testflows; measured on mxbuild 11.18.0,
+an assert in a microflow is CE0009 "This action is not supported in microflows."
+An assert in a nanoflow is refused by the nanoflow check.
+
+**Solution:** Move the check into a testflow: `create testflow Module.TF_Name
+begin … assert …; end;`.
+
+### MDL-METRIC01 / 02: A metric name or counter increment mxbuild or the runtime refuses
+
+```
+increment counter: metric name "mx.orders" must not start with 'mx', which Mendix reserves for its own metrics [MDL-METRIC01]
+increment counter: a counter cannot be incremented by a negative value [MDL-METRIC02]
+```
+
+**Cause:** A metric name written as a string literal must start with a letter,
+hold only letters, digits, dots and underscores, and not start with `mx` in any
+case (MDL-METRIC01) — mxbuild reports the same as CE7040, CE7048 and CE7049. A
+counter only goes up (MDL-METRIC02); mxbuild 11.16.1 accepts `by -1`, so the
+runtime is the first to refuse it. A name given as a constant or another
+expression is not judged.
+
+**Solution:** Use a name like `'acme.orders.placed'`, a prefix for your
+organisation and app followed by dots or underscores. For a value that goes down
+as well as up, use `set gauge … to …`.
 
 ### MDL-TEMPLATE01: A message written as an expression followed by `with (…)`
 
@@ -615,6 +952,47 @@ log info node 'Orders' 'Item {1} not found' with ({1} = $Number);
 $R = call rest service post 'https://example.com/items' (
   Body: template '{{"name": "{1}"}' with ({1} = $Name)
 ) returns String;
+```
+
+### MDL-TEMPLATE03: A message template argument that is not a String
+
+```
+show message template argument {1} is Integer, not a String, which the build refuses with
+CE0117 "Error(s) in expression"; convert it with toString($amount) [MDL-TEMPLATE03]
+```
+
+**Cause:** Each argument of a `show message`, `log` or `validation feedback` template must
+evaluate to a String; Mendix does not convert it. An Integer, Decimal, Boolean or DateTime
+argument fails the build with CE0117 at the activity (measured on 11.12.8 for all three,
+ako/mxcli#1397). `check` refuses an argument whose kind the script states — a literal, a
+parameter, a declared variable, a built-in's result. One it cannot type without a project, such
+as an attribute path, passes. A Java action's text-template argument is not affected: it
+carries its own type.
+
+The same rule applies to a page's text-template parameters (`ContentParams`, `CaptionParams`,
+and a pluggable widget's `<name>Params`) written as an expression, in `create page` and in
+`alter page … set`: `{1} = floor(daysBetween(…))` on a dynamic text is CE0117 at the text
+(ako/mxcli#3189). A parameter bound to an attribute (`{1} = DueDate`) is not an expression and
+may be of any type; the runtime formats it.
+
+A page expression runs in the client, as a nanoflow does, and there `formatDecimal` takes only
+the value and `parseDecimal` only the value and an optional Decimal default: a format or language
+tag is CE0117 (ako/mxcli#3219). `check` reports it as E006 or E005, and a call to a name Mendix
+has no function for, such as `formatInteger`, as MDL044. To show a number with a fixed pattern on
+a page, fill a String attribute in a microflow, where `formatDecimal($d, '#,##0.00')` builds.
+
+**Solution:** Convert the value: `toString(…)`, `formatDecimal(…)` or `formatDateTime(…)`,
+and `getCaption(…)` for an enumeration:
+
+```mdl
+show message 'Count: {1}' type Information with ({1} = toString($Amount));
+```
+
+On a page, inside the widget:
+
+```text
+dynamictext t (Content: '{1} days overdue',
+  ContentParams: ({1} = toString(floor(daysBetween($currentObject/DueDate, [%CurrentDateTime%])))))
 ```
 
 ### MDL-REGEX01: A regular expression that ends in a lone backslash

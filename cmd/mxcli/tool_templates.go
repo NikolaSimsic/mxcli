@@ -18,9 +18,21 @@ type ToolConfig struct {
 
 // ToolFile defines a configuration file to create
 type ToolFile struct {
-	Path     string
-	Content  func(projectName, mprPath string) string
-	Optional bool
+	Path    string
+	Content func(projectName, mprPath string) string
+	// ContentIn, when set, is used instead of Content by callers that know the
+	// project directory (render). The files that publish the gate list need it:
+	// the list follows whether the project has recorded its verify baselines.
+	ContentIn func(projectDir, projectName, mprPath string) string
+	Optional  bool
+}
+
+// render is the file's content for the project in projectDir.
+func (f ToolFile) render(projectDir, projectName, mprPath string) string {
+	if f.ContentIn != nil {
+		return f.ContentIn(projectDir, projectName, mprPath)
+	}
+	return f.Content(projectName, mprPath)
 }
 
 // SupportedTools defines all AI tools that can be initialized
@@ -34,8 +46,9 @@ var SupportedTools = map[string]ToolConfig{
 				Content: generateClaudeSettings,
 			},
 			{
-				Path:    "CLAUDE.md",
-				Content: generateClaudeMD,
+				Path:      "CLAUDE.md",
+				Content:   generateClaudeMD,
+				ContentIn: generateClaudeMDIn,
 			},
 		},
 	},
@@ -119,8 +132,9 @@ var SupportedTools = map[string]ToolConfig{
 // Universal files created for all tools
 var UniversalFiles = []ToolFile{
 	{
-		Path:    "AGENTS.md",
-		Content: generateProjectAIMD,
+		Path:      "AGENTS.md",
+		Content:   generateProjectAIMD,
+		ContentIn: generateProjectAIMDIn,
 	},
 }
 
@@ -358,7 +372,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 	return `FROM mcr.microsoft.com/devcontainers/base:bookworm
 
-# Install Adoptium JDK 21 (required by MxBuild), Node.js 22, and utility tools.
+# Install Adoptium JDK 21 and 25, Node.js 22, and utility tools.
+#
+# mxcli builds and runs a project on the JDK its own Settings > JavaVersion names:
+# 21 up to Mendix 11.13, 25 for a blank app from 11.14 on. Both are installed,
+# because the setting can change after this image is built (an upgrade, an
+# 'alter settings'), and mxcli picks the JDK by release, never from PATH.
 #
 # The postgresql SERVER (not just -client) is required: the standalone runtime
 # 'mxcli run --local' boots needs a real database, and 'mxcli run --local
@@ -373,6 +392,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget apt-transp
     apt-get update && \
     apt-get install -y --no-install-recommends \
        temurin-21-jdk \
+       temurin-25-jdk \
        nodejs \
        postgresql \
        postgresql-client \
@@ -392,7 +412,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget apt-transp
 # CLI's browserName:chromium resolution is unreliable, so we pin the bundled
 # Chromium headless-shell through a stable symlink referenced by
 # .playwright/cli.config.json (executablePath). The symlink keeps the config
-# revision-proof as the headless-shell build number changes.
+# revision-proof as the headless-shell build number changes. Its location is not:
+# on x64 the headless shell is Chrome for Testing's
+# chrome-headless-shell-linux64/chrome-headless-shell, on arm64 Playwright's own
+# chrome-linux/headless_shell. Link whichever exists, and fail the build when
+# neither does — a glob that matches nothing would otherwise leave a dangling
+# link and a passing build (ako/mxcli#2825).
 # @playwright/cli is pinned (not @latest): it is a young package whose CLI
 # surface still shifts between releases, and an unexpected bump has silently
 # broken browser provisioning before. Bump deliberately after re-verifying the
@@ -403,7 +428,10 @@ RUN npm install -g @playwright/cli@0.1.15 && \
     CORE="$(npm root -g)/@playwright/cli/node_modules/playwright-core/cli.js" && \
     node "$CORE" install --with-deps chromium chromium-headless-shell && \
     chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH" && \
-    ln -sf "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-linux/headless_shell /usr/local/bin/mx-headless-shell
+    HS="$(ls -d "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell \
+                "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-linux/headless_shell 2>/dev/null | head -n1)" && \
+    { test -x "$HS" || { echo "no Chromium headless shell under $PLAYWRIGHT_BROWSERS_PATH" >&2; exit 1; }; } && \
+    ln -sf "$HS" /usr/local/bin/mx-headless-shell
 ` + podmanSetup
 }
 
@@ -414,7 +442,8 @@ func generatePlaywrightConfig() string {
     "isolated": true,
     "launchOptions": {
       "headless": true,
-      "executablePath": "/usr/local/bin/mx-headless-shell"
+      "executablePath": "/usr/local/bin/mx-headless-shell",
+      "chromiumSandbox": false
     }
   },
   "timeouts": {
@@ -438,6 +467,10 @@ func generatePlaywrightConfig() string {
 
 func generateProjectAIMD(projectName, mprPath string) string {
 	return generateClaudeMD(projectName, mprPath)
+}
+
+func generateProjectAIMDIn(projectDir, projectName, mprPath string) string {
+	return generateClaudeMDIn(projectDir, projectName, mprPath)
 }
 
 func generateVibeConfig(projectName, mprPath string) string {

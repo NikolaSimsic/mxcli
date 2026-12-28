@@ -14,7 +14,7 @@ WIDGET_TYPE widgetName (Property: value, ...) [{ children }]
 
 | Category | Widgets |
 |----------|---------|
-| Layout | `LAYOUTGRID`, `ROW`, `COLUMN`, `CONTAINER`, `CUSTOMCONTAINER` |
+| Layout | `LAYOUTGRID`, `ROW`, `COLUMN`, `TABLE`, `CELL`, `CONTAINER`, `CUSTOMCONTAINER` |
 | Data | `DATAVIEW`, `LISTVIEW`, `DATAGRID`, `GALLERY` |
 | Input | `TEXTBOX`, `TEXTAREA`, `CHECKBOX`, `RADIOBUTTONS`, `DATEPICKER`, `COMBOBOX`, `FILEMANAGER` |
 | Display | `DYNAMICTEXT`, `IMAGE`, `STATICIMAGE`, `DYNAMICIMAGE` |
@@ -54,6 +54,35 @@ A row within a `LAYOUTGRID`. Contains one or more `COLUMN` children.
 
 A column within a `ROW`. Contains any number of child widgets. Column width is determined by the layout grid system.
 
+### TABLE
+
+The classic layout table (`Forms$Table`): a grid of cells with one width per
+column. It is a layout widget, not a data grid. Rows and cells have no name;
+a cell lands in the next free slot of its row, skipping slots a row span from
+above already covers (as in HTML), and every slot must be covered exactly once.
+
+```sql
+table table1 (ColumnWidths: [20, 30, 50]) {
+  row {
+    cell (Header: true) { label l1 (Content: 'Name') }
+    cell { textbox tbName (Attribute: Name) }
+    cell (RowSpan: 2) { textarea taNotes (Attribute: Notes) }
+  }
+  row (Visible: roles (Shop.Admin)) {
+    cell (ColSpan: 2) { dynamictext t1 (Content: 'Admins only') }
+  }
+}
+```
+
+| Element | Properties |
+|---------|------------|
+| `table` | `ColumnWidths` (one whole number per column; default: equal shares of 100), `WidthUnit` (`Weight` default, `Pixels`), `Class`, `Style`, `DesignProperties`, `Visible` |
+| `row` | `Class`, `Style`, `DynamicClasses`, `DesignProperties`, `Visible` |
+| `cell` | `Header` (`true` for a header cell), `RowSpan`, `ColSpan`, `Class`, `Style`, `DynamicClasses`, `DesignProperties` |
+
+`describe` prints each cell's ALTER PAGE address, `cell(row, column)`, as a
+trailing comment.
+
 ### CONTAINER
 
 A generic div container. Used to group widgets and apply CSS classes or styles:
@@ -72,6 +101,7 @@ CONTAINER cCard (Class: 'card mx-spacing-top-large') {
 | `Class` | CSS class names | `Class: 'card p-3'` |
 | `Style` | Inline CSS styles | `Style: 'padding: 16px;'` |
 | `DynamicClasses` | Runtime-computed CSS classes (expression; stacks on `Class`) | `DynamicClasses: if $currentObject/IsActive then 'is-active' else ''` |
+| `TabIndex` | Keyboard tab order of a built-in widget; `0` (the default) follows document order | `TabIndex: 2` |
 | `DesignProperties` | Design property values | `DesignProperties: ('Spacing top': 'Large')` |
 
 ### CUSTOMCONTAINER
@@ -404,8 +434,16 @@ DATEPICKER dpBirthDate (Label: 'Birth Date', Attribute: BirthDate)
 Dropdown selection for enumeration values or associations. Uses the pluggable ComboBox widget:
 
 ```sql
+-- Enumeration mode: Attribute: names an enumeration attribute
 COMBOBOX cbStatus (Label: 'Status', Attribute: Status)
+
+-- Association mode: a DataSource: selects it, and the association is written Association:
+COMBOBOX cbCustomer (Label: 'Customer', Association: Order_Customer,
+  DataSource: DATABASE MyModule.Customer, CaptionAttribute: Name)
 ```
+
+An association is written `Association:`. `Attribute:` naming it is refused as
+**MDL-WIDGET57** by both `check` and `exec`; `DESCRIBE` prints `Association:`.
 
 ### REFERENCESELECTOR
 
@@ -681,7 +719,9 @@ the id form when the name would be ambiguous.
 ### When a widget is not found
 
 A name that resolves to no installed definition is an error, not a silently
-accepted widget — MDL-WIDGET25, with the nearest known names suggested. A
+accepted widget — MDL-WIDGET25, with the nearest known names suggested. When
+the widget does have a definition in `.mxcli/widgets/` that mxcli refused to
+load, the same error says so and names the file and the reason instead. A
 container keyword the parent widget does not declare is MDL-WIDGET26. Both need
 a project open (`-p`), since without one mxcli knows only its embedded widgets.
 
@@ -744,6 +784,7 @@ These properties are shared across many widget types:
 | `Class` | CSS class names | `Class: 'card p-3'` |
 | `Style` | Inline CSS styles | `Style: 'margin-top: 8px;'` |
 | `DynamicClasses` | Runtime-computed CSS classes (expression; stacks on `Class`) | `DynamicClasses: if $currentObject/IsActive then 'is-active' else ''` |
+| `TabIndex` | Keyboard tab order of a built-in widget; `0` (the default) follows document order | `TabIndex: 2` |
 | `DesignProperties` | Atlas design properties | `DesignProperties: ('Spacing top': 'Large', 'Full width': ON)` |
 | `Visible` | Visibility expression | `Visible: '$showSection'` |
 | `Editable` | Editability: `Always`, `Never`, `true`/`false`, or a condition expression (bare or quoted) | `Editable: Never` |

@@ -4,6 +4,7 @@ package catalog
 
 import (
 	"fmt"
+	"github.com/mendixlabs/mxcli/mdl/backend/mfmutator"
 	"sort"
 	"strings"
 
@@ -24,6 +25,8 @@ const (
 	MicroflowTypeMicroflow = "MICROFLOW"
 	MicroflowTypeNanoflow  = "NANOFLOW"
 	MicroflowTypeRule      = "RULE"
+	// A testflow (Microflows$Testflow, Mendix 11.18, ako/mxcli#3225).
+	MicroflowTypeTestflow = "TESTFLOW"
 )
 
 func (b *Builder) buildMicroflows() error {
@@ -48,11 +51,18 @@ func (b *Builder) buildMicroflows() error {
 		return err
 	}
 
+	// Get all testflows (cached), Mendix 11.18; none before it.
+	testflows, err := b.cachedTestflows()
+	if err != nil {
+		return err
+	}
+
 	mfStmt, err := b.tx.Prepare(`
 		INSERT INTO microflows_data (Id, Name, QualifiedName, ModuleName, Folder, MicroflowType,
 			Description, ReturnType, ParameterCount, ActivityCount, TotalActivityCount,
-			Complexity, Excluded, ApplyEntityAccess, ProjectId, SnapshotId)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			Complexity, Excluded, ApplyEntityAccess, MarkAsUsed, URL, ReturnVariableName,
+			AssertCount, ProjectId, SnapshotId)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -79,9 +89,10 @@ func (b *Builder) buildMicroflows() error {
 				ParentLoopId, LoopDepth,
 				AutoGenerateCaption, ConditionExpression, ConditionRule, ErrorHandlingType,
 				LogLevel, LogNodeExpression, LogMessage, CommitType, WithEvents, RetrieveSource,
-				QueueRef, X, Y, Width, Height, ProjectId, SnapshotId)
+				QueueRef, OutputVariable, UsesReturnValue, InputVariable, BackgroundColor, ReturnValue,
+				X, Y, Width, Height, ProjectId, SnapshotId)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-				?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
@@ -111,6 +122,7 @@ func (b *Builder) buildMicroflows() error {
 	mfCount := 0
 	nfCount := 0
 	ruleCount := 0
+	tfCount := 0
 	paramCount := 0
 
 	// insertParams writes one row per parameter. Microflows and nanoflows share
@@ -181,6 +193,9 @@ func (b *Builder) buildMicroflows() error {
 			complexity,
 			mf.Excluded,
 			mf.ApplyEntityAccess,
+			mf.MarkAsUsed, mf.URL, // ako/mxcli#2241
+			strings.TrimPrefix(mf.ReturnVariableName, "$"),
+			0, // only a testflow holds Assert activities
 			projectID, snapshotID,
 		)
 		if err != nil {
@@ -241,7 +256,10 @@ func (b *Builder) buildMicroflows() error {
 			countFlowActivities(nf.ObjectCollection, true),
 			complexity,
 			nf.Excluded,
-			false, // a nanoflow runs client-side: entity access always applies, there is no setting
+			false,             // a nanoflow runs client-side: entity access always applies, there is no setting
+			nf.MarkAsUsed, "", // a nanoflow has no URL
+			strings.TrimPrefix(nf.ReturnVariableName, "$"),
+			0, // only a testflow holds Assert activities
 			projectID, snapshotID,
 		)
 		if err != nil {
@@ -300,6 +318,9 @@ func (b *Builder) buildMicroflows() error {
 			calculateRuleComplexity(rule),
 			rule.Excluded,
 			rule.ApplyEntityAccess,
+			rule.MarkAsUsed, "",
+			strings.TrimPrefix(rule.ReturnVariableName, "$"),
+			0, // only a testflow holds Assert activities
 			projectID, snapshotID,
 		)
 		if err != nil {
@@ -324,9 +345,60 @@ func (b *Builder) buildMicroflows() error {
 	}
 	b.disown()
 
+	// Process testflows. A testflow has no parameters and returns nothing, and
+	// its body is walked like any other flow's: references out of it are
+	// emitted by builder_references.go (ako/mxcli#3225).
+	for _, tf := range testflows {
+		if !b.own(string(tf.ID)) {
+			continue
+		}
+		moduleID := b.hierarchy.findModuleID(tf.ContainerID)
+		moduleName := b.hierarchy.getModuleName(moduleID)
+		qualifiedName := moduleName + "." + tf.Name
+
+		_, err = mfStmt.Exec(
+			string(tf.ID),
+			tf.Name,
+			qualifiedName,
+			moduleName,
+			b.hierarchy.buildFolderPath(tf.ContainerID),
+			MicroflowTypeTestflow,
+			tf.Documentation,
+			"", // a testflow returns nothing
+			0,  // and takes no parameters
+			countFlowActivities(tf.ObjectCollection, false),
+			countFlowActivities(tf.ObjectCollection, true),
+			collectionComplexity(tf.ObjectCollection),
+			tf.Excluded,
+			tf.ApplyEntityAccess,
+			tf.MarkAsUsed, "",
+			strings.TrimPrefix(tf.ReturnVariableName, "$"),
+			countAsserts(tf.ObjectCollection),
+			projectID, snapshotID,
+		)
+		if err != nil {
+			return err
+		}
+		tfCount++
+
+		if b.fullMode {
+			n, err := insertFlowActivities(actStmt, string(tf.ID), qualifiedName, moduleName, tf.ObjectCollection,
+				buildVarEntityMap(nil, tf.ObjectCollection, assocs, b.probe(siteAssocEnds)), projectID, snapshotID)
+			if err != nil {
+				return err
+			}
+			actCount += n
+			if err := insertSequenceFlows(flowStmt, string(tf.ID), qualifiedName, moduleName, tf.ObjectCollection, projectID, snapshotID); err != nil {
+				return err
+			}
+		}
+	}
+	b.disown()
+
 	b.report("Microflows", mfCount)
 	b.report("Nanoflows", nfCount)
 	b.report("Rules", ruleCount)
+	b.report("Testflows", tfCount)
 	b.report("Flow parameters", paramCount)
 	if b.fullMode {
 		b.report("Activities", actCount)
@@ -534,11 +606,37 @@ func countFlowActivities(oc *microflows.MicroflowObjectCollection, nested bool) 
 
 // calculateRuleComplexity calculates McCabe cyclomatic complexity for a rule.
 func calculateRuleComplexity(rule *microflows.Rule) int {
-	if rule.ObjectCollection == nil {
+	return collectionComplexity(rule.ObjectCollection)
+}
+
+// countAsserts counts the Assert activities of a flow body, loop bodies
+// included: a testflow's AssertCount (ako/mxcli#3225).
+func countAsserts(oc *microflows.MicroflowObjectCollection) int {
+	if oc == nil {
+		return 0
+	}
+	count := 0
+	for _, obj := range oc.Objects {
+		switch o := obj.(type) {
+		case *microflows.ActionActivity:
+			if _, ok := o.Action.(*microflows.AssertAction); ok {
+				count++
+			}
+		case *microflows.LoopedActivity:
+			count += countAsserts(o.ObjectCollection)
+		}
+	}
+	return count
+}
+
+// collectionComplexity is the McCabe complexity of a flow body's top level:
+// one, plus one per decision and loop. A rule and a testflow use it.
+func collectionComplexity(oc *microflows.MicroflowObjectCollection) int {
+	if oc == nil {
 		return 1
 	}
 	complexity := 1
-	for _, obj := range rule.ObjectCollection.Objects {
+	for _, obj := range oc.Objects {
 		switch obj.(type) {
 		case *microflows.ExclusiveSplit, *microflows.InheritanceSplit, *microflows.LoopedActivity:
 			complexity++
@@ -610,6 +708,8 @@ func insertFlowActivities(stmt *Stmt, flowID, qualifiedName, moduleName string,
 				boolInt(r.withEvents),
 				r.retrieveSource,
 				r.queueRef,
+				r.outputVariable, boolInt(r.usesReturnValue), r.inputVariable,
+				r.backgroundColor, r.returnValue,
 				pos.X, pos.Y, size.Width, size.Height,
 				projectID, snapshotID,
 			); err != nil {
@@ -743,6 +843,13 @@ type flowObjectRow struct {
 	// queueRef is the task queue a microflow or Java action call runs in —
 	// asynchronously, outside the caller's transaction and loop.
 	queueRef string
+	// The variable the object defines and the one it works on, without `$`
+	// (ako/mxcli#2666); usesReturnValue is a call's "Use return value".
+	outputVariable, inputVariable string
+	usesReturnValue               bool
+	backgroundColor               string
+	// returnValue is an end event's return value expression.
+	returnValue string
 }
 
 // describeFlowObject derives the catalog columns of one flow object.
@@ -772,24 +879,75 @@ func describeFlowObject(obj microflows.MicroflowObject, varEntity map[string]str
 		r.description = o.Documentation
 	case *microflows.LoopedActivity:
 		r.description = o.Documentation
+		if src, ok := o.LoopSource.(*microflows.IterableList); ok {
+			r.outputVariable = bare(src.VariableName)
+			r.inputVariable = bare(src.ListVariableName)
+		}
+	case *microflows.EndEvent:
+		r.returnValue = o.ReturnValue
 	case *microflows.ActionActivity:
 		r.caption = o.Caption
 		r.autoGenerateCaption = o.AutoGenerateCaption
 		r.description = o.Documentation
+		r.backgroundColor = o.BackgroundColor
 		if o.Action != nil {
 			r.actionType = getMicroflowActionType(o.Action)
 			r.name = r.actionType
 			describeAction(o.Action, varEntity, &r)
+			r.outputVariable = bare(mfmutator.OutputVariable(o.Action))
+			r.usesReturnValue = usesReturnValue(o.Action)
+			r.inputVariable = bare(inputVariable(o.Action))
 		}
 	}
 	return r
+}
+
+// bare drops the `$` some stored variable names carry.
+func bare(name string) string { return strings.TrimPrefix(name, "$") }
+
+// usesReturnValue is a call's "Use return value" — true only when it names a
+// variable too. Studio Pro stores UseReturnVariable=true with an empty name on
+// a call to a microflow that returns nothing (67 such calls in ako/TestApp), so
+// the flag alone would report a result where there is none. False for every
+// action that is no call.
+func usesReturnValue(action microflows.MicroflowAction) bool {
+	switch action.(type) {
+	case *microflows.MicroflowCallAction, *microflows.NanoflowCallAction,
+		*microflows.JavaActionCallAction, *microflows.JavaScriptActionCallAction,
+		*microflows.CallExternalAction, *microflows.WorkflowCallAction:
+		// OutputVariable reads the name only when the flag is set.
+		return mfmutator.OutputVariable(action) != ""
+	}
+	return false
+}
+
+// inputVariable is the variable an action works on, as opposed to one it
+// reads in an expression: the object a change, commit, delete or rollback
+// acts on, the list a change-list edits, the variable a change-variable sets.
+func inputVariable(action microflows.MicroflowAction) string {
+	switch a := action.(type) {
+	case *microflows.ChangeObjectAction:
+		return a.ChangeVariable
+	case *microflows.CommitObjectsAction:
+		return a.CommitVariable
+	case *microflows.DeleteObjectAction:
+		return a.DeleteVariable
+	case *microflows.RollbackObjectAction:
+		return a.RollbackVariable
+	case *microflows.ChangeListAction:
+		return a.ChangeVariable
+	case *microflows.ChangeVariableAction:
+		return a.VariableName
+	}
+	return ""
 }
 
 // describeAction fills the action-specific columns.
 //
 // A call's ActionRef is the document it calls and a delete's EntityRef the
 // entity of the variable it deletes — the targets refs_from() already had,
-// which every call and delete row left empty (mendixlabs/mxcli#1305).
+// which every call and delete row left empty (mendixlabs/mxcli#1305). A change
+// and a commit name a variable too, resolved the same way (ako/mxcli#2782).
 func describeAction(action microflows.MicroflowAction, varEntity map[string]string, r *flowObjectRow) {
 	queue := func(qs *microflows.QueueSettings) string {
 		if qs == nil {
@@ -819,9 +977,11 @@ func describeAction(action microflows.MicroflowAction, varEntity map[string]stri
 		r.commitType = string(a.Commit)
 		r.withEvents = a.Commit == microflows.CommitTypeYes
 	case *microflows.ChangeObjectAction:
+		r.entityRef = varEntity[strings.TrimPrefix(a.ChangeVariable, "$")]
 		r.commitType = string(a.Commit)
 		r.withEvents = a.Commit == microflows.CommitTypeYes
 	case *microflows.CommitObjectsAction:
+		r.entityRef = varEntity[strings.TrimPrefix(a.CommitVariable, "$")]
 		r.withEvents = a.WithEvents
 	case *microflows.RetrieveAction:
 		switch src := a.Source.(type) {
@@ -844,7 +1004,15 @@ func describeAction(action microflows.MicroflowAction, varEntity map[string]stri
 		r.useRequestTimeout = a.UseRequestTimeOut
 		r.timeoutExpression = a.TimeoutExpression
 		r.actionRef = primaryMapping(action)
-	case *microflows.ImportXmlAction, *microflows.ExportXmlAction:
+		if h, ok := a.ResultHandling.(*microflows.ResultHandlingMapping); ok && h != nil {
+			r.setMappingCommit(h)
+		}
+	case *microflows.ImportXmlAction:
+		r.actionRef = primaryMapping(action)
+		if a.ResultHandling != nil {
+			r.setMappingCommit(a.ResultHandling)
+		}
+	case *microflows.ExportXmlAction:
 		r.actionRef = primaryMapping(action)
 	case *microflows.WebServiceCallAction:
 		// ServiceID holds the imported web service's qualified name (a
@@ -854,6 +1022,20 @@ func describeAction(action microflows.MicroflowAction, varEntity map[string]stri
 		r.useRequestTimeout = a.UseRequestTimeOut
 		r.timeoutExpression = a.TimeoutExpression
 	}
+}
+
+// setMappingCommit records an import mapping call's Commit setting, as for a
+// Create or Change object activity (ako/mxcli#3281). Nothing stored reads as
+// Mendix's default, YesWithoutEvents, which is also what the writer stores for
+// an unwritten Commit — and the commit that skips the event handlers, so the
+// one a rule most needs to see.
+func (r *flowObjectRow) setMappingCommit(h *microflows.ResultHandlingMapping) {
+	commit := h.Commit
+	if commit == "" {
+		commit = string(microflows.CommitTypeYesWithoutEvents)
+	}
+	r.commitType = commit
+	r.withEvents = commit == string(microflows.CommitTypeYes)
 }
 
 // primaryMapping is the one mapping ActionRef names for an action that applies

@@ -114,8 +114,23 @@ func (unsupportedBackend) CreateAssociation(_ model.ID, _ *domainmodel.Associati
 	return
 }
 
+func (unsupportedBackend) CreateAuthentication(_ *model.Authentication) (err0 error) {
+	err0 = errUnsupported("CreateAuthentication")
+	return
+}
+
+func (unsupportedBackend) CreateBuildingBlock(_ *pages.BuildingBlock) (err0 error) {
+	err0 = errUnsupported("CreateBuildingBlock")
+	return
+}
+
 func (unsupportedBackend) CreateBusinessEventService(_ *model.BusinessEventService) (err0 error) {
 	err0 = errUnsupported("CreateBusinessEventService")
+	return
+}
+
+func (unsupportedBackend) CreateChangeDataCaptureService(_ *model.ChangeDataCaptureService) (err0 error) {
+	err0 = errUnsupported("CreateChangeDataCaptureService")
 	return
 }
 
@@ -234,6 +249,11 @@ func (unsupportedBackend) CreatePage(_ *pages.Page) (err0 error) {
 	return
 }
 
+func (unsupportedBackend) CreatePageTemplate(_ *pages.PageTemplate) (err0 error) {
+	err0 = errUnsupported("CreatePageTemplate")
+	return
+}
+
 func (unsupportedBackend) CreatePublishedODataService(_ *model.PublishedODataService) (err0 error) {
 	err0 = errUnsupported("CreatePublishedODataService")
 	return
@@ -266,6 +286,11 @@ func (unsupportedBackend) CreateScheduledEvent(_ *model.ScheduledEvent) (err0 er
 
 func (unsupportedBackend) CreateSnippet(_ *pages.Snippet) (err0 error) {
 	err0 = errUnsupported("CreateSnippet")
+	return
+}
+
+func (unsupportedBackend) CreateTestflow(_ *microflows.Testflow) (err0 error) {
+	err0 = errUnsupported("CreateTestflow")
 	return
 }
 
@@ -314,8 +339,23 @@ func (unsupportedBackend) DeleteAttribute(_ model.ID, _ model.ID, _ model.ID) (e
 	return
 }
 
+func (unsupportedBackend) DeleteAuthentication(_ string) (err0 error) {
+	err0 = errUnsupported("DeleteAuthentication")
+	return
+}
+
+func (unsupportedBackend) DeleteBuildingBlock(_ model.ID) (err0 error) {
+	err0 = errUnsupported("DeleteBuildingBlock")
+	return
+}
+
 func (unsupportedBackend) DeleteBusinessEventService(_ model.ID) (err0 error) {
 	err0 = errUnsupported("DeleteBusinessEventService")
+	return
+}
+
+func (unsupportedBackend) DeleteChangeDataCaptureService(_ model.ID) (err0 error) {
+	err0 = errUnsupported("DeleteChangeDataCaptureService")
 	return
 }
 
@@ -449,6 +489,11 @@ func (unsupportedBackend) DeletePage(_ model.ID) (err0 error) {
 	return
 }
 
+func (unsupportedBackend) DeletePageTemplate(_ model.ID) (err0 error) {
+	err0 = errUnsupported("DeletePageTemplate")
+	return
+}
+
 func (unsupportedBackend) DeletePublishedODataService(_ model.ID) (err0 error) {
 	err0 = errUnsupported("DeletePublishedODataService")
 	return
@@ -481,6 +526,11 @@ func (unsupportedBackend) DeleteScheduledEvent(_ string) (err0 error) {
 
 func (unsupportedBackend) DeleteSnippet(_ model.ID) (err0 error) {
 	err0 = errUnsupported("DeleteSnippet")
+	return
+}
+
+func (unsupportedBackend) DeleteTestflow(_ model.ID) (err0 error) {
+	err0 = errUnsupported("DeleteTestflow")
 	return
 }
 
@@ -679,6 +729,11 @@ func (unsupportedBackend) GetScheduledEvent(_ model.ID) (r0 *model.ScheduledEven
 	return
 }
 
+func (unsupportedBackend) GetTestflow(_ model.ID) (r0 *microflows.Testflow, err1 error) {
+	err1 = errUnsupported("GetTestflow")
+	return
+}
+
 func (unsupportedBackend) GetWorkflow(_ model.ID) (r0 *workflows.Workflow, err1 error) {
 	err1 = errUnsupported("GetWorkflow")
 	return
@@ -732,6 +787,11 @@ func (unsupportedBackend) ListAllUnitIDs() (r0 []string, err1 error) {
 	return
 }
 
+func (unsupportedBackend) ListAuthentications() (r0 []*model.Authentication, err1 error) {
+	err1 = errUnsupported("ListAuthentications")
+	return
+}
+
 func (unsupportedBackend) ListBuildingBlocks() (r0 []*pages.BuildingBlock, err1 error) {
 	err1 = errUnsupported("ListBuildingBlocks")
 	return
@@ -739,6 +799,11 @@ func (unsupportedBackend) ListBuildingBlocks() (r0 []*pages.BuildingBlock, err1 
 
 func (unsupportedBackend) ListBusinessEventServices() (r0 []*model.BusinessEventService, err1 error) {
 	err1 = errUnsupported("ListBusinessEventServices")
+	return
+}
+
+func (unsupportedBackend) ListChangeDataCaptureServices() (r0 []*model.ChangeDataCaptureService, err1 error) {
+	err1 = errUnsupported("ListChangeDataCaptureServices")
 	return
 }
 
@@ -929,6 +994,11 @@ func (unsupportedBackend) ListScheduledEvents() (r0 []*model.ScheduledEvent, err
 
 func (unsupportedBackend) ListSnippets() (r0 []*pages.Snippet, err1 error) {
 	err1 = errUnsupported("ListSnippets")
+	return
+}
+
+func (unsupportedBackend) ListTestflows() (r0 []*microflows.Testflow, err1 error) {
+	err1 = errUnsupported("ListTestflows")
 	return
 }
 
@@ -1138,7 +1208,7 @@ func (unsupportedBackend) RemoveDemoUser(_ model.ID, _ string) (err0 error) {
 	return
 }
 
-func (unsupportedBackend) RemoveEntityAccessRule(_ model.ID, _ string, _ []string) (r0 int, err1 error) {
+func (unsupportedBackend) RemoveEntityAccessRule(_ model.ID, _ string, _ []string, _ *string) (r0 int, err1 error) {
 	err1 = errUnsupported("RemoveEntityAccessRule")
 	return
 }
@@ -1296,8 +1366,23 @@ func (unsupportedBackend) UpdateAttribute(_ model.ID, _ model.ID, _ *domainmodel
 	return
 }
 
+func (unsupportedBackend) UpdateAuthentication(_ *model.Authentication) (err0 error) {
+	err0 = errUnsupported("UpdateAuthentication")
+	return
+}
+
+func (unsupportedBackend) UpdateBuildingBlock(_ *pages.BuildingBlock) (err0 error) {
+	err0 = errUnsupported("UpdateBuildingBlock")
+	return
+}
+
 func (unsupportedBackend) UpdateBusinessEventService(_ *model.BusinessEventService) (err0 error) {
 	err0 = errUnsupported("UpdateBusinessEventService")
+	return
+}
+
+func (unsupportedBackend) UpdateChangeDataCaptureService(_ *model.ChangeDataCaptureService) (err0 error) {
+	err0 = errUnsupported("UpdateChangeDataCaptureService")
 	return
 }
 
@@ -1431,6 +1516,11 @@ func (unsupportedBackend) UpdatePage(_ *pages.Page) (err0 error) {
 	return
 }
 
+func (unsupportedBackend) UpdatePageTemplate(_ *pages.PageTemplate) (err0 error) {
+	err0 = errUnsupported("UpdatePageTemplate")
+	return
+}
+
 func (unsupportedBackend) UpdateProjectSettings(_ *model.ProjectSettings) (err0 error) {
 	err0 = errUnsupported("UpdateProjectSettings")
 	return
@@ -1476,6 +1566,11 @@ func (unsupportedBackend) UpdateRawUnitOwningTranslations(_ string, _ []uint8) (
 	return
 }
 
+func (unsupportedBackend) UpdateRawUnitPatch(_ string, _ []uint8) (err0 error) {
+	err0 = errUnsupported("UpdateRawUnitPatch")
+	return
+}
+
 func (unsupportedBackend) UpdateRegularExpression(_ *model.RegularExpression) (err0 error) {
 	err0 = errUnsupported("UpdateRegularExpression")
 	return
@@ -1493,6 +1588,11 @@ func (unsupportedBackend) UpdateScheduledEvent(_ *model.ScheduledEvent) (err0 er
 
 func (unsupportedBackend) UpdateSnippet(_ *pages.Snippet) (err0 error) {
 	err0 = errUnsupported("UpdateSnippet")
+	return
+}
+
+func (unsupportedBackend) UpdateTestflow(_ *microflows.Testflow) (err0 error) {
+	err0 = errUnsupported("UpdateTestflow")
 	return
 }
 

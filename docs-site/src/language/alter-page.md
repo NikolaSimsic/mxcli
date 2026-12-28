@@ -51,6 +51,7 @@ ALTER PAGE Module.EditPage {
 | `Class` | CSS class names | `SET (Class: 'card p-3') ON cMain` |
 | `Style` | Inline CSS | `SET (Style: 'margin: 8px;') ON cBox` |
 | `DynamicClasses` | Runtime-computed CSS classes | `SET (DynamicClasses: if $currentObject/IsActive then 'is-active' else '') ON cMain` |
+| `TabIndex` | Keyboard tab order of a built-in widget | `SET (TabIndex: 2) ON cMain` |
 | `Editable` | Editability: `Always`, `Never`, or a bare condition expression (the quoted form is refused in `SET`) | `SET (Editable: Never) ON txtEmail` |
 | `Visible` | Visibility expression | `SET (Visible: '$showField') ON txtPhone` |
 | `Name` | Widget name | `SET (Name: 'txtFullName') ON txtName` |
@@ -189,8 +190,10 @@ ALTER PAGE Module.EditPage {
 
 Add or remove a page or snippet parameter without rewriting the page. A
 parameter is declared exactly as in `CREATE PAGE`'s `Params:` — an entity or a
-primitive (`String`, `Integer`, `Long`, `Decimal`, `Boolean`, `DateTime`). A
-snippet parameter must be an entity (MDL087; mxbuild reports CE0046).
+primitive (`String`, `Integer`, `Long`, `Decimal`, `Boolean`, `DateTime`), or an
+`Enumeration(Module.Enum)`. A
+snippet parameter may be a primitive from Mendix 11.17; below it, it must be an
+entity (mxbuild reports CE0046, and mxcli refuses it as MDL-VERSION01).
 
 ```sql
 mdl 1;

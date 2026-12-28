@@ -54,7 +54,7 @@ type execProgram struct {
 	// Setups are the @setup microflows, called without arguments before the body.
 	Setups []string   `json:"setups,omitempty"`
 	Steps  []execStep `json:"steps"`
-	// Expects are evaluated in order after the body; the first failure is the verdict.
+	// Expects are all evaluated after the body; every failure is in the verdict (ako/mxcli#2961).
 	Expects []execExpect `json:"expects,omitempty"`
 	// Throws is set for an @throws test; Want is empty for a bare @throws.
 	Throws *execThrows `json:"throws,omitempty"`
@@ -419,6 +419,7 @@ var mdlStatementNames = map[string]string{
 	"RemoveFromList": "remove from", "ClearList": "clear", "Log": "log", "ShowPage": "show page",
 	"ClosePage": "close page", "ShowMessage": "show message", "ValidationFeedback": "validation feedback",
 	"SendEmail": "send email", "DownloadFile": "download file",
+	"Assert": "assert", "IncrementCounter": "increment counter", "SetGauge": "set gauge",
 }
 
 // expressionVariables lists the $variables an expression in Mendix's grammar

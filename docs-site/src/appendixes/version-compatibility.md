@@ -95,8 +95,10 @@ the write refused them part-way through the script
 | Responsive column widths | `TabletWidth: 6, PhoneWidth: 12` | -- | -- | -- | Yes |
 | Page parameters (entity) | `Params: ( $Item: Module.Entity )` | 9.4+ | Yes | Yes | Yes |
 | Page parameters (primitive) | `Params: ( $Qty: Integer )` | -- | -- | -- | 11.6+ |
+| Page parameters (enumeration) | `Params: ( $Status: Enumeration(Module.Status) )` | -- | -- | -- | Yes (measured on 11.16 and 11.17; earlier not measured) |
 | Page variables | `Variables: ( ... )` | -- | 10.20+ | 10.20+ | Yes |
 | Snippet parameters | `CREATE SNIPPET ... (Params: ( ... ))` | 9.21+ | Yes | Yes | Yes |
+| Snippet parameters (primitive, enumeration) | `CREATE SNIPPET ... (Params: ( $Label: String ))` | -- | -- | -- | 11.17+ |
 | Workflow actions on a button | `action: open user task`, `open workflow`, `call workflow ...`; `complete task '...'` | 9.0.2+; 9.19+ | Yes | Yes | Yes |
 | Design properties (Atlas v3) | `DesignProperties: (...)` | -- | -- | -- | Yes |
 
@@ -155,7 +157,7 @@ body on Mendix 10 too, and Studio Pro could not open the project.
 | Parallel splits | `PARALLEL SPLIT` | Yes | Yes |
 | Waiting for a notification | `WAIT FOR NOTIFICATION` | No | Yes |
 | Waiting for a timer | `WAIT FOR TIMER` | No | 10.6+ |
-| A timer boundary event of no kind | `BOUNDARY EVENT TIMER ...` | No | 10.14+ (MDL-WF07 refuses it from 11.0) |
+| A timer boundary event of no kind | `BOUNDARY EVENT TIMER ...` | No | 10.14–10.19 (MDL-WF07 refuses it from 10.20, where the runtime no longer loads it) |
 | Interrupting and non-interrupting timer boundary events | `BOUNDARY EVENT [NON] INTERRUPTING TIMER ...` | No | 10.20+ |
 | Locking and unlocking a workflow | `LOCK WORKFLOW ...`, `UNLOCK WORKFLOW ...` | No | Yes |
 | Starting a workflow, setting a task outcome, opening a user task or a workflow (microflow) | `CALL WORKFLOW`, `SET TASK OUTCOME`, `OPEN USER TASK`, `OPEN WORKFLOW` | 9.0.2+ | Yes |
@@ -163,6 +165,7 @@ body on Mendix 10 too, and Studio Pro could not open the project.
 | Pausing and continuing a workflow (microflow) | `WORKFLOW OPERATION PAUSE ...`, `WORKFLOW OPERATION CONTINUE ...` | 9.3+ | Yes |
 | Getting workflow data (microflow) | `GET WORKFLOW DATA ... AS ...` | 9.10+ | Yes |
 | Retrying and unpausing a workflow (microflow) | `WORKFLOW OPERATION RETRY ...`, `WORKFLOW OPERATION UNPAUSE ...` | 9.12+ | Yes |
+| Jumping a workflow to another activity (microflow) | `GENERATE JUMP TO OPTIONS ...`, `APPLY JUMP TO OPTION ...` | 9.14+ / 9.15+ | Yes |
 | Notifying a workflow (microflow) | `NOTIFY WORKFLOW ... TARGET ...` | No | Yes |
 | Getting an object's workflows, or a workflow's activity records (microflow) | `GET WORKFLOWS FOR ...`, `GET WORKFLOW ACTIVITY RECORDS ...` | No | 10.4+ |
 

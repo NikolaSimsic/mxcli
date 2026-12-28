@@ -127,25 +127,285 @@ func (r *flowMemberRefs) statementMembers(flowQN string, st ast.MicroflowStateme
 		}
 	}
 	seen := map[string]bool{}
+	pathVars := vars
+	if list := currentObjectList(st); list != "" && vars[list] != "" {
+		// A list operation's expression reads the item under test as
+		// $currentObject, an object of the list's entity (ako/mxcli#3080).
+		pathVars = make(map[string]string, len(vars)+1)
+		for k, v := range vars {
+			pathVars[k] = v
+		}
+		pathVars["currentObject"] = vars[list]
+	}
 	for _, p := range statementAttributePaths(st) {
-		if msg := r.expressionPath(p, vars); !seen[msg] {
+		if msg := r.expressionPath(p, pathVars); !seen[msg] {
 			seen[msg] = true
 			report(msg)
 		}
 	}
 	switch s := st.(type) {
+	case *ast.ValidationFeedbackStmt:
+		report(r.feedbackMember(s, vars))
 	case *ast.RetrieveStmt:
 		report(r.bareRetrieveAssociation(s, vars))
+		report(r.retrieveNonPersistent(s))
+		report(r.retrieveAssociationStart(s, vars))
+		for _, msg := range r.retrieveSortMembers(s) {
+			report(msg)
+		}
+	case *ast.CreateObjectStmt:
+		for _, ch := range s.Changes {
+			report(r.associationSetValue(s.EntityType.String(), ch, vars))
+		}
+	case *ast.ChangeObjectStmt:
+		for _, ch := range s.Changes {
+			report(r.associationSetValue(vars[s.Variable], ch, vars))
+		}
 	case *ast.ListOperationStmt:
 		for _, m := range listOperationMembers(s) {
 			report(r.listMember(m.verb, s.InputVariable, vars[s.InputVariable], m.name))
 		}
+		for _, msg := range r.predicateBareMembers(s, vars[s.InputVariable]) {
+			report(msg)
+		}
 	case *ast.AggregateListStmt:
+		if s.IsExpression && s.Expression != nil {
+			report(r.aggregateExpressionType(s, vars))
+		}
 		if !s.IsExpression && s.Attribute != "" {
-			report(r.listMember(strings.ToLower(s.Operation.String()), s.InputVariable, vars[s.InputVariable], s.Attribute))
+			verb := strings.ToLower(s.Operation.String())
+			msg := r.listMember(verb, s.InputVariable, vars[s.InputVariable], s.Attribute)
+			if msg == "" {
+				msg = r.aggregateAttributeType(verb, s.InputVariable, vars[s.InputVariable], s.Attribute)
+			}
+			report(msg)
 		}
 	}
 	return out
+}
+
+// feedbackMember judges a validation feedback's target when it is one bare
+// name — an attribute or an association of the entity or anything it extends,
+// or a system date its root stores (measured clean on 11.16.1); anything else
+// is CE1613. A qualified or multi-step target is not judged here.
+func (r *flowMemberRefs) feedbackMember(s *ast.ValidationFeedbackStmt, vars map[string]string) string {
+	if s.AttributePath == nil {
+		return ""
+	}
+	steps := expressionPathSteps(s.AttributePath)
+	entityQN := vars[strings.TrimPrefix(s.AttributePath.Variable, "$")]
+	if len(steps) != 1 || strings.Contains(steps[0], ".") || entityQN == "" {
+		return ""
+	}
+	if res, _ := r.member(entityQN, steps[0], true); res != memberMissing {
+		return ""
+	}
+	return missingMemberRefusal(feedbackMemberWhere(s.AttributePath.Variable, steps[0]), entityQN, steps[0], r.nearMembers(entityQN))
+}
+
+// retrieveAssociationStart refuses a retrieve over a qualified association
+// from a variable whose entity is not an end of it (check-gap f68). Measured on
+// MxBuild 11.16.1: `retrieve $L from $X/Sp.Item_Other`, $X a Sp.Third, is CE0020
+// "Variable 'X' of type 'Sp.Third' is not connected to association
+// 'Sp.Item_Other'." (with CE0136); from either end it builds. A bare name is
+// bareRetrieveAssociation's.
+func (r *flowMemberRefs) retrieveAssociationStart(s *ast.RetrieveStmt, vars map[string]string) string {
+	if s.StartVariable == "" || s.Source.Module == "" || s.Source.Name == "" {
+		return ""
+	}
+	start := strings.TrimPrefix(s.StartVariable, "$")
+	entity := vars[start]
+	assoc := s.Source.String()
+	if _, ok := builtinSystemMemberAssociation(assoc); ok {
+		return "" // System.owner / System.changedBy: MDL-RETRIEVE02's, not a missing name
+	}
+	missing := fmt.Sprintf("retrieve $%s from $%s/%s: there is no association %s", s.Variable, start, assoc, assoc)
+	if entity == "" {
+		// The start's entity is not known ($currentUser, an untyped value), so
+		// whether it is an end cannot be asked — but whether the association
+		// exists at all can (ako/mxcli#3079).
+		if r.associationAbsent(assoc) {
+			return missing
+		}
+		return ""
+	}
+	switch _, res := r.associationHop(assoc, entity); res {
+	case assocMissing:
+		return missing
+	case assocNotAnEnd:
+	default:
+		return ""
+	}
+	return fmt.Sprintf("retrieve $%s from $%s/%s: $%s is a %s, which is not an end of %s, nor anything it extends — "+
+		"mxbuild reports CE0020 \"Variable '%s' of type '%s' is not connected to association '%s'.\"",
+		s.Variable, start, assoc, start, entity, assoc, start, entity, assoc)
+}
+
+// associationSetValue refuses a create or change item that sets an association
+// to an object of the wrong entity (check-gap f67). Measured on MxBuild 11.16.1,
+// Sp.Item_Other from Sp.Item to Sp.Other, on a Sp.Item: `Item_Other = $X` (a
+// Sp.Third) and `= $I` (a Sp.Item) are CE0117 "Error(s) in expression."; `= $O`
+// (a Sp.Other) and `= $SO` (a specialization of it) build. Only an item on the
+// association's FROM end, set to a variable of a known entity, is judged.
+func (r *flowMemberRefs) associationSetValue(entityQN string, ch ast.ChangeItem, vars map[string]string) string {
+	name := strings.Trim(ch.Attribute, `"`)
+	if entityQN == "" || name == "" {
+		return ""
+	}
+	val := ch.Value
+	if se, ok := val.(*ast.SourceExpr); ok {
+		val = se.Expression
+	}
+	// check-gap sweep 14 f263, measured on MxBuild 11.18.0: a String or an
+	// Integer literal set to a reference association, on create or change, is
+	// CE0117, and so is a String on a reference set; `empty` and an object
+	// build. The literal's kind is enough — no entity to compare.
+	lit, isLit := val.(*ast.LiteralExpr)
+	if isLit {
+		switch lit.Kind {
+		case ast.LiteralString, ast.LiteralInteger, ast.LiteralDecimal, ast.LiteralBoolean:
+		default:
+			return ""
+		}
+	}
+	v, ok := val.(*ast.VariableExpr)
+	if !ok && !isLit {
+		return ""
+	}
+	valueEntity := ""
+	if !isLit {
+		valueEntity = vars[strings.TrimPrefix(v.Name, "$")]
+		if valueEntity == "" {
+			return ""
+		}
+	}
+	chain, complete := r.chain(entityQN)
+	assocQN := ""
+	switch strings.Count(name, ".") {
+	case 0:
+		if res, kind := r.member(entityQN, name, false); res != memberFound || kind != memberIsAssociation {
+			return ""
+		}
+		qn, _, verdict := resolveBareAssociation(name, chain, complete, r.catalog())
+		if verdict != bareAssocResolved {
+			return ""
+		}
+		assocQN = qn
+	case 1:
+		assocQN = name
+	default:
+		return ""
+	}
+	shape, ok := r.catalog().shapes[strings.ToLower(assocQN)]
+	if !ok || shape.from == "" || shape.to == "" {
+		return ""
+	}
+	onFrom := false
+	for _, e := range chain {
+		if strings.EqualFold(e, shape.from) {
+			onFrom = true
+		}
+	}
+	if !onFrom {
+		return ""
+	}
+	if isLit {
+		return fmt.Sprintf("%s: sets %s to %s, %s value — %s leads to %s, so the value must be a %s object (or "+
+			"empty); mxbuild reports CE0117 \"Error(s) in expression.\"",
+			entityQN, name, literalSource(lit), withAn(literalKindName(lit)), assocQN, shape.to, shape.to)
+	}
+	valueChain, valueComplete := r.chain(valueEntity)
+	for _, e := range valueChain {
+		if strings.EqualFold(e, shape.to) {
+			return ""
+		}
+	}
+	if !valueComplete {
+		return ""
+	}
+	return fmt.Sprintf("%s: sets %s to $%s, a %s — %s leads to %s, so the object must be a %s or extend it; "+
+		"mxbuild reports CE0117 \"Error(s) in expression.\"",
+		entityQN, name, strings.TrimPrefix(v.Name, "$"), valueEntity, assocQN, shape.to, shape.to)
+}
+
+// currentObjectList is the list a list operation or aggregate reads, whose
+// item its expression names $currentObject; "" for any other statement.
+func currentObjectList(st ast.MicroflowStatement) string {
+	switch s := st.(type) {
+	case *ast.ListOperationStmt:
+		return s.InputVariable
+	case *ast.AggregateListStmt:
+		return s.InputVariable
+	}
+	return ""
+}
+
+// predicateBareMembers judges the bare names in a find / filter predicate
+// written as an expression. Exec qualifies each against the list's entity
+// (qualifyIteratorAttributes) and refuses one that is no member; check said
+// nothing, so a misspelt `filter $L where Nam = 'x'` passed it
+// (ako/mxcli#3080). The by-member form is listOperationMembers'.
+func (r *flowMemberRefs) predicateBareMembers(s *ast.ListOperationStmt, entityQN string) []string {
+	if entityQN == "" || (s.Operation != ast.ListOpFind && s.Operation != ast.ListOpFilter) {
+		return nil
+	}
+	if !s.ByExpression && ast.IsMemberEquality(s.Condition) {
+		return nil
+	}
+	op := strings.ToLower(s.Operation.String())
+	var out []string
+	seen := map[string]bool{}
+	for _, name := range predicateBareNames(s.Condition) {
+		if seen[name] || isMendixExpressionKeyword(name) || strings.Contains(name, ".") {
+			continue
+		}
+		seen[name] = true
+		if res, _ := r.member(entityQN, name, true); res != memberMissing {
+			continue
+		}
+		out = append(out, iteratorBareMemberRefusal(op, s.InputVariable, name, entityQN))
+	}
+	return out
+}
+
+// predicateBareNames are the bare identifiers of a predicate, in the positions
+// qualifyIteratorAttributes rewrites them.
+func predicateBareNames(expr ast.Expression) []string {
+	var out []string
+	var walk func(ast.Expression)
+	walk = func(e ast.Expression) {
+		switch n := e.(type) {
+		case *ast.IdentifierExpr:
+			out = append(out, n.Name)
+		case *ast.BinaryExpr:
+			walk(n.Left)
+			walk(n.Right)
+		case *ast.UnaryExpr:
+			walk(n.Operand)
+		case *ast.ParenExpr:
+			walk(n.Inner)
+		case *ast.FunctionCallExpr:
+			for _, a := range n.Arguments {
+				walk(a)
+			}
+		case *ast.IfThenElseExpr:
+			walk(n.Condition)
+			walk(n.ThenExpr)
+			walk(n.ElseExpr)
+		case *ast.SourceExpr:
+			walk(n.Expression)
+		}
+	}
+	walk(expr)
+	return out
+}
+
+// iteratorBareMemberRefusal is the refusal check and exec share for a bare
+// name in a find / filter predicate that is no member of the list's entity.
+func iteratorBareMemberRefusal(op, list, name, entityQN string) string {
+	return fmt.Sprintf("%s($%s, …): %q is not an attribute or association of %s — a %s predicate is evaluated once per item, "+
+		"so a bare name must be a member of the list's entity (mxbuild reports CE0117 otherwise)",
+		op, list, name, entityQN, op)
 }
 
 type listOpMember struct{ verb, name string }
@@ -183,10 +443,109 @@ func (r *flowMemberRefs) listMember(verb, list, entityQN, name string) string {
 	if entityQN == "" || name == "" || strings.Contains(name, ".") {
 		return ""
 	}
-	if res, _ := r.member(entityQN, name, !isAggregateVerb(verb)); res != memberMissing {
+	res, kind := r.member(entityQN, name, !isAggregateVerb(verb))
+	if res == memberFound && kind == memberIsAssociation && verb == "sort" {
+		// check-gap f272, measured on MxBuild 11.18.0: `sort $A by
+		// Item_Other` is CE1613 "The selected attribute 'Sp.Item.Item_Other'
+		// no longer exists."; by an attribute it builds.
+		return fmt.Sprintf("sort $%s by %s: %s is an association, and a sort names an attribute — mxbuild "+
+			"rejects this with CE1613 \"The selected attribute '%s.%s' no longer exists.\"",
+			list, name, name, entityQN, name)
+	}
+	if res != memberMissing {
 		return ""
 	}
 	return listMemberRefusal(listMemberWhere(verb, list, name), entityQN, name, r.nearMembers(entityQN))
+}
+
+// aggregateAttributeType refuses an aggregate by an attribute that is not a
+// number. mxbuild reports CE0016 "Attribute must be of type Autonumber,
+// Decimal, Integer, or Long." for minimum, maximum, sum and average over a
+// DateTime or String attribute — measured on 11.12.6, each of the eight; the
+// same four over an Integer build (ako/mxcli#2528). A type that cannot be
+// read here (an inherited attribute, an unknown list) is not judged.
+func (r *flowMemberRefs) aggregateAttributeType(verb, list, entityQN, name string) string {
+	if !isAggregateVerb(verb) || entityQN == "" || name == "" || strings.Contains(name, ".") {
+		return ""
+	}
+	t, ok := retrieveAttributeType(r.ctx, r.sc, entityQN, name)
+	if !ok {
+		return ""
+	}
+	if t.Kind == ast.TypeUnknown {
+		return ""
+	}
+	return aggregateTypeRefusal(listMemberWhere(verb, list, name), entityQN+"."+name, t.Kind.String())
+}
+
+// aggregateExpressionType refuses the expression form of an aggregate
+// (`average $L of <expr>`) whose expression is not a number (check-gap f48).
+// Measured on MxBuild 11.16.1, each CE0117 "Error(s) in expression.":
+//
+//	average $L of Qty                   a bare name, even of an Integer attribute
+//	average $L of $currentObject/Name   a String attribute
+//	maximum $L of $currentObject/D      a DateTime attribute — maximum too
+//	sum $L of 'abc'                     a string literal
+//
+// and clean: `of $currentObject/Qty`, `of $currentObject/Price * 2`. Only those
+// shapes are judged; an attribute whose type cannot be read is silence.
+func (r *flowMemberRefs) aggregateExpressionType(s *ast.AggregateListStmt, vars map[string]string) string {
+	verb := strings.ToLower(s.Operation.String())
+	if !isAggregateVerb(verb) {
+		return ""
+	}
+	expr := s.Expression
+	if se, ok := expr.(*ast.SourceExpr); ok {
+		expr = se.Expression
+	}
+	entityQN := vars[s.InputVariable]
+	const rejected = " — mxbuild rejects the expression with CE0117 \"Error(s) in expression.\""
+	switch x := expr.(type) {
+	case *ast.IdentifierExpr:
+		where := fmt.Sprintf("%s $%s of %s", verb, s.InputVariable, x.Name)
+		return fmt.Sprintf("%s: a bare name is not an expression; the item under test is $currentObject, so write `%s $%s of $currentObject/%s`%s",
+			where, verb, s.InputVariable, x.Name, rejected)
+	case *ast.LiteralExpr:
+		if x.Kind == ast.LiteralString || x.Kind == ast.LiteralBoolean {
+			kind := "String"
+			lit := fmt.Sprintf("'%v'", x.Value)
+			if x.Kind == ast.LiteralBoolean {
+				kind, lit = "Boolean", fmt.Sprintf("%v", x.Value)
+			}
+			return fmt.Sprintf("%s $%s of %s: the expression is a %s, and %s takes a number%s",
+				verb, s.InputVariable, lit, kind, verb, rejected)
+		}
+	case *ast.AttributePathExpr:
+		steps := expressionPathSteps(x)
+		if !strings.EqualFold(strings.TrimPrefix(x.Variable, "$"), "currentObject") || len(steps) != 1 ||
+			strings.Contains(steps[0], ".") || entityQN == "" {
+			return ""
+		}
+		t, ok := retrieveAttributeType(r.ctx, r.sc, entityQN, steps[0])
+		if !ok {
+			return ""
+		}
+		switch t.Kind {
+		case ast.TypeInteger, ast.TypeLong, ast.TypeDecimal, ast.TypeAutoNumber, ast.TypeUnknown:
+			return ""
+		}
+		return fmt.Sprintf("%s $%s of $currentObject/%s: %s.%s is %s, and %s takes a number%s",
+			verb, s.InputVariable, steps[0], entityQN, steps[0], t.Kind.String(), verb, rejected)
+	}
+	return ""
+}
+
+// aggregateTypeRefusal is the CE0016 refusal check and exec share, or "" for a
+// type an aggregate takes. typeName is the attribute type as MDL spells it.
+func aggregateTypeRefusal(where, attrQN, typeName string) string {
+	switch typeName {
+	case "Integer", "Long", "Decimal", "AutoNumber", "", "Unknown":
+		return ""
+	}
+	return fmt.Sprintf(
+		"%s: %s is %s, and an aggregate takes a number — mxbuild reports CE0016 "+
+			"\"Attribute must be of type Autonumber, Decimal, Integer, or Long.\"",
+		where, attrQN, typeName)
 }
 
 // isAggregateVerb reports an aggregate list function: one that cannot read a
@@ -219,6 +578,19 @@ func (m scriptMemberModel) memberLink(entityQN, name string) (memberLinkFacts, b
 	var decl *ast.CreateEntityStmt
 	if r.sc != nil {
 		decl = r.sc.entityDecls[entityQN]
+		// A view entity the script declares has the columns it lists, the
+		// stored one's not: a column added and aggregated over in one script
+		// was refused (mendixlabs/mxcli#1908).
+		if v := r.sc.viewEntityDecls[entityQN]; decl == nil && v != nil {
+			var facts memberLinkFacts
+			for _, a := range v.Attributes {
+				if a.Name == name {
+					facts.attribute = true
+				}
+			}
+			facts.association = r.declaredAssociationInModule(entityQN, name) || r.projectAssociationInModule(entityQN, name)
+			return facts, true
+		}
 	}
 	if decl == nil {
 		facts, ok := backendMemberModel{r.backend()}.memberLink(entityQN, name)
@@ -272,6 +644,13 @@ func (r *flowMemberRefs) projectAssociationInModule(entityQN, name string) bool 
 // nearMembers is nearMembersFor through the script's declarations.
 func (r *flowMemberRefs) nearMembers(entityQN string) string {
 	if r.sc != nil {
+		if v := r.sc.viewEntityDecls[entityQN]; v != nil && r.sc.entityDecls[entityQN] == nil {
+			var names []string
+			for _, a := range v.Attributes {
+				names = append(names, a.Name)
+			}
+			return nearMemberList(names)
+		}
 		if decl := r.sc.entityDecls[entityQN]; decl != nil {
 			var names []string
 			for _, a := range decl.Attributes {
@@ -398,6 +777,22 @@ func (r *flowMemberRefs) associationHop(assocQN, entityQN string) (string, assoc
 	return "", assocUnknown
 }
 
+// associationAbsent reports a qualified association that neither the script
+// declares nor the project holds — the start-independent half of
+// associationHop's assocMissing.
+func (r *flowMemberRefs) associationAbsent(assocQN string) bool {
+	if r.sc != nil {
+		if _, ok := r.sc.associationEnds[strings.ToLower(assocQN)]; ok {
+			return false
+		}
+		if module, _, _ := strings.Cut(assocQN, "."); r.sc.externalEntityModules[module] {
+			return false
+		}
+	}
+	_, _, res := lookupStoredAssociation(r.ctx, assocQN)
+	return res == assocMissing
+}
+
 // isEntity reports a qualified name the script or the project has as an entity.
 func (r *flowMemberRefs) isEntity(qn string) bool {
 	if r.sc != nil && r.sc.entities[qn] {
@@ -471,4 +866,51 @@ func statementAttributePaths(st ast.MicroflowStatement) []*ast.AttributePathExpr
 	}
 	walk(reflect.ValueOf(st), true)
 	return out
+}
+
+// retrieveSortMembers refuses a database retrieve sorted by a member the
+// retrieved entity does not have (check-gap f110). Measured on MxBuild 11.16.1:
+// `retrieve $L from Sp.Item sort by Nope`, and sort by an attribute only a
+// specialization of Sp.Item has, are CE1613 "The selected attribute
+// 'Sp.Item.Nope' no longer exists."; an own or inherited attribute builds. A
+// sort by an association itself is CE1613 too (f268); a sort through one is
+// not judged here.
+func (r *flowMemberRefs) retrieveSortMembers(s *ast.RetrieveStmt) []string {
+	if s.StartVariable != "" || s.Source.Module == "" {
+		return nil
+	}
+	entityQN := s.Source.String()
+	var out []string
+	for _, c := range s.SortColumns {
+		name := c.Attribute
+		if len(c.Associations) > 0 || name == "" || strings.Contains(name, ".") {
+			continue
+		}
+		res, kind := r.member(entityQN, name, true)
+		if res == memberFound && kind == memberIsAssociation {
+			// check-gap f268, measured on MxBuild 11.18.0: sorting by an
+			// association is CE1613 "The selected attribute
+			// 'Sp.Item.Item_Other' no longer exists."; by an attribute over the
+			// association (`sort by Item_Other/L`) it builds.
+			out = append(out, fmt.Sprintf("retrieve $%s from %s sort by %s: %s is an association, and a sort "+
+				"names an attribute — mxbuild rejects this with CE1613 \"The selected attribute '%s.%s' no longer "+
+				"exists.\" Sort by an attribute of the associated entity: sort by %s/<attribute>",
+				s.Variable, entityQN, name, name, entityQN, name, name))
+			continue
+		}
+		if res != memberMissing {
+			continue
+		}
+		out = append(out, missingMemberRefusal(fmt.Sprintf("retrieve $%s from %s sort by %s", s.Variable, entityQN, name),
+			entityQN, name, r.nearMembers(entityQN)))
+	}
+	return out
+}
+
+// literalSource spells a literal as the author wrote it, for a message.
+func literalSource(l *ast.LiteralExpr) string {
+	if l.Kind == ast.LiteralString {
+		return "'" + strings.ReplaceAll(fmt.Sprint(l.Value), "'", "''") + "'"
+	}
+	return fmt.Sprint(l.Value)
 }

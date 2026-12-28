@@ -134,7 +134,7 @@ func (o *LocalAppOptions) applyDefaults() {
 		o.AdminPort = 8090
 	}
 	if o.ServePort == 0 {
-		o.ServePort = 6543
+		o.ServePort = defaultServePort()
 	}
 	if o.AdminPass == "" {
 		o.AdminPass = defaultLocalAdminPass
@@ -297,7 +297,7 @@ func StartLocalApp(opts LocalAppOptions) (*LocalApp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("setting up mxbuild: %w", err)
 	}
-	installPath, err := resolveRuntimeInstall(version, w)
+	installPath, err := resolveRuntimeInstall(version, mxbuildPath, w)
 	if err != nil {
 		return nil, fmt.Errorf("setting up runtime: %w", err)
 	}

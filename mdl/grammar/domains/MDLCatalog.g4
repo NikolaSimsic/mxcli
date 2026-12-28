@@ -23,6 +23,7 @@ showStatement
     | showOrList MICROFLOWS (IN (qualifiedName | IDENTIFIER))?
     | showOrList NANOFLOWS (IN (qualifiedName | IDENTIFIER))?
     | showOrList RULES (IN (qualifiedName | IDENTIFIER))?
+    | showOrList TESTFLOWS (IN (qualifiedName | IDENTIFIER))?
     | showOrList WORKFLOWS (IN (qualifiedName | IDENTIFIER))?
     // The project-level workflow groups (App Settings > Workflows > Groups),
     // not a per-module listing: they are settings, so there is no IN <module>.
@@ -30,6 +31,7 @@ showStatement
     | showOrList PAGES (IN (qualifiedName | IDENTIFIER))?
     | showOrList SNIPPETS (IN (qualifiedName | IDENTIFIER))?
     | showOrList BUILDING BLOCKS (IN (qualifiedName | IDENTIFIER))?
+    | showOrList PAGE TEMPLATES (IN (qualifiedName | IDENTIFIER))?
     | showOrList ENUMERATIONS (IN (qualifiedName | IDENTIFIER))?
     // LIST FOLDERS is the layout view: which folders exist and what is in them.
     // MOVE could place a document but nothing could read the placement back, so
@@ -42,6 +44,7 @@ showStatement
     | showOrList taskQueuesKw (IN (qualifiedName | IDENTIFIER))?
     | showOrList SCHEDULED EVENTS (IN (qualifiedName | IDENTIFIER))?
     | showOrList REGULAR EXPRESSIONS (IN (qualifiedName | IDENTIFIER))?
+    | showOrList AUTHENTICATIONS (IN (qualifiedName | IDENTIFIER))?
     | showOrList JAVA ACTIONS (IN (qualifiedName | IDENTIFIER))?
     | showOrList JAVASCRIPT ACTIONS (IN (qualifiedName | IDENTIFIER))?
     // COLLECTION also matches `collections` (lexer); the plural is canonical,
@@ -111,6 +114,8 @@ showStatement
     | showOrList DESIGN PROPERTIES (FOR widgetTypeKeyword)?
     | showOrList STRUCTURE (DEPTH NUMBER_LITERAL)? (IN (qualifiedName | IDENTIFIER))? ALL? /* @alias MDL-DEPR090 */
     | showOrList BUSINESS EVENT SERVICES (IN (qualifiedName | IDENTIFIER))?
+    // Entity change data capture: the Kind of thing a lake subscribes to.
+    | showOrList CHANGE DATA CAPTURE SERVICES (IN (qualifiedName | IDENTIFIER))?
     | showOrList BUSINESS EVENT CLIENTS (IN (qualifiedName | IDENTIFIER))?
     | showOrList BUSINESS EVENTS (IN (qualifiedName | IDENTIFIER))?
     | showOrList SETTINGS   // the settings sections, one row each: `list settings`
@@ -163,19 +168,29 @@ widgetPropertyValue
     | NULL
     ;
 
+// `with layout` (ako/mxcli#2591) states every @start, @position and @anchor,
+// also where it equals what the builder would derive, for tools that read the
+// description back into a layout model.
+describeFlowOption
+    : HANDLES
+    | LAYOUT
+    ;
+
 describeStatement
     : DESCRIBE CONTRACT ENTITY qualifiedName (FORMAT IDENTIFIER)?   // DESCRIBE CONTRACT ENTITY Service.Entity [FORMAT mdl] (must precede DESCRIBE ENTITY)
     | DESCRIBE CONTRACT ACTION qualifiedName (FORMAT IDENTIFIER)?   // DESCRIBE CONTRACT ACTION Service.Action [FORMAT mdl]
     | DESCRIBE CONTRACT MESSAGE qualifiedName    // DESCRIBE CONTRACT MESSAGE Module.Service.MessageName
     | DESCRIBE ENTITY qualifiedName
     | DESCRIBE ASSOCIATION qualifiedName
-    | DESCRIBE MICROFLOW qualifiedName NORMALIZED? (WITH HANDLES)?   // NORMALIZED folds a recombinable irreducible graph into nested ifs (Mode 3); WITH HANDLES prints each activity's alter target
-    | DESCRIBE NANOFLOW qualifiedName
+    | DESCRIBE MICROFLOW qualifiedName NORMALIZED? (WITH describeFlowOption (COMMA describeFlowOption)*)?   // NORMALIZED folds a recombinable irreducible graph into nested ifs (Mode 3); WITH HANDLES prints each activity's alter target; WITH LAYOUT states the whole layout
+    | DESCRIBE NANOFLOW qualifiedName (WITH LAYOUT)?   // WITH LAYOUT states the whole layout, derived parts included
     | DESCRIBE RULE qualifiedName
+    | DESCRIBE TESTFLOW qualifiedName
     | DESCRIBE WORKFLOW qualifiedName
     | DESCRIBE PAGE qualifiedName
     | DESCRIBE SNIPPET qualifiedName
     | DESCRIBE BUILDING BLOCK qualifiedName
+    | DESCRIBE PAGE TEMPLATE qualifiedName
     | DESCRIBE MENU_KW qualifiedName
     | DESCRIBE LAYOUT qualifiedName
     | DESCRIBE ENUMERATION qualifiedName
@@ -198,9 +213,11 @@ describeStatement
     | DESCRIBE STYLING ON (PAGE | SNIPPET) qualifiedName (WIDGET IDENTIFIER)?  // DESCRIBE STYLING ON PAGE Module.Page [WIDGET name]
     | DESCRIBE CATALOG DOT (catalogTableName)  // DESCRIBE CATALOG.ENTITIES
     | DESCRIBE BUSINESS EVENT SERVICE qualifiedName  // DESCRIBE BUSINESS EVENT SERVICE Module.Name
+    | DESCRIBE CHANGE DATA CAPTURE SERVICE qualifiedName  // DESCRIBE CHANGE DATA CAPTURE SERVICE Module.Name
     | DESCRIBE taskQueueKw qualifiedName               // DESCRIBE TASK QUEUE Module.Name
     | DESCRIBE SCHEDULED EVENT qualifiedName           // DESCRIBE SCHEDULED EVENT Module.Name
     | DESCRIBE REGULAR EXPRESSION qualifiedName        // DESCRIBE REGULAR EXPRESSION Module.Name
+    | DESCRIBE AUTHENTICATION qualifiedName            // DESCRIBE AUTHENTICATION Module.Name (Mendix 11.18)
     | DESCRIBE DATABASE CONNECTION qualifiedName       // DESCRIBE DATABASE CONNECTION Module.Name
     | DESCRIBE SETTINGS (CONFIGURATION STRING_LITERAL)?  // DESCRIBE SETTINGS [CONFIGURATION 'Default']
     | DESCRIBE FRAGMENT FROM PAGE qualifiedName WIDGET identifierOrKeyword     // DESCRIBE FRAGMENT FROM PAGE Module.Page WIDGET name
@@ -224,10 +241,10 @@ describeStatement
     | DESCRIBE DATA TRANSFORMER qualifiedName          // DESCRIBE DATA TRANSFORMER Module.Name
     | DESCRIBE FRAGMENT identifierOrKeyword            // DESCRIBE FRAGMENT Name
     | DESCRIBE JAR DEPENDENCY (qualifiedName | IDENTIFIER) STRING_LITERAL   // DESCRIBE JAR DEPENDENCY ModuleName 'group:artifact'
-    | DESCRIBE TRANSLATIONS (IN identifierOrKeyword | WITHOUT MARKETPLACE)? FOR identifierOrKeyword   // DESCRIBE TRANSLATIONS [IN Module | WITHOUT MARKETPLACE] FOR nl_NL
+    | DESCRIBE TRANSLATIONS (IN identifierOrKeyword (DOT identifierOrKeyword)? | WITHOUT MARKETPLACE)? FOR identifierOrKeyword   // DESCRIBE TRANSLATIONS [IN Module[.Document] | WITHOUT MARKETPLACE] FOR nl_NL
     // R6: the single-thing reports that were `show` forms. Each builds the
     // same statement as its `show` spelling (MDL-DEPR090).
-    | DESCRIBE APP SECURITY                                                     // DESCRIBE APP SECURITY
+    | DESCRIBE appSecurityKw                                                    // DESCRIBE APP SECURITY (PROJECT SECURITY: MDL-DEPR554, ako/mxcli#3141)
     | DESCRIBE SECURITY MATRIX (IN (qualifiedName | IDENTIFIER))?              // DESCRIBE SECURITY MATRIX [IN Module]
     | DESCRIBE STRUCTURE (DEPTH NUMBER_LITERAL)? (IN (qualifiedName | IDENTIFIER))? ALL?  // DESCRIBE STRUCTURE [DEPTH n] [IN Module] [ALL]
     | DESCRIBE CONTEXT OF qualifiedName (DEPTH NUMBER_LITERAL)?                // DESCRIBE CONTEXT OF Module.Name [DEPTH n]
@@ -257,6 +274,8 @@ catalogTableName
     | MICROFLOWS
     | NANOFLOWS
     | RULES
+    | TESTFLOWS     // keyword token (LIST TESTFLOWS) — for CATALOG.TESTFLOWS (ako/mxcli#3225)
+    | AUTHENTICATIONS  // keyword token (LIST AUTHENTICATIONS) — for CATALOG.AUTHENTICATIONS
     | PAGES
     | SNIPPETS
     | LAYOUTS

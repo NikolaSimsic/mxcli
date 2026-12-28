@@ -47,6 +47,28 @@ type pageBuilder struct {
 	themeRegistry    *ThemeRegistry                     // Theme design property definitions (may be nil)
 	widgetBackend    backend.WidgetBuilderBackend       // Backend for pluggable widget construction
 
+	// enclosingVariable, set by an ALTER, answers which stored data container
+	// around the widget being built a `$name.Attr` binding reads through, and
+	// its entity (ako/mxcli#3060); unresolvedSources collects the `$name` of a
+	// binding nothing answered, which the ALTER refuses instead of binding the
+	// attribute on the nearest entity.
+	enclosingVariable func(name string) (pages.WidgetVariable, string, bool)
+	unresolvedSources []string
+
+	// storedSelectionOf, set by an ALTER, reports whether `$name` is the stored
+	// data grid whose control bar holds the widget being built: the grid's
+	// selection, which CREATE knows from argCtx.selectionOf as it walks the
+	// tree (ako/mxcli#3214).
+	storedSelectionOf func(name string) bool
+
+	// selfPage is the page being built, by qualified name, and selfPageID the
+	// ID it will be stored under. A page that shows itself (a list of peers,
+	// each opening the same page) resolves its own name before the page is
+	// created, so it cannot be found among the stored pages after a drop or on
+	// a first create (ako/mxcli#2677).
+	selfPage   string
+	selfPageID model.ID
+
 	// dataViewVariables: enclosing data view name -> the Forms$PageVariable a
 	// binding read through it (`$dataView1.Attr`) stores. Holds only the data
 	// views around the widget being built (ako/mxcli#826).
@@ -110,7 +132,8 @@ type pageBuilder struct {
 	// Integer, …). paramScope holds only the entity-typed ones, so without this
 	// a bare `{1} = $IpAddress` template parameter was stored as the attribute
 	// path "$IpAddress", bound nothing, and mxbuild reported CE0402 "No value
-	// specified." (ako/mxcli#2132). Snippets cannot declare one (CE0046).
+	// specified." (ako/mxcli#2132). A snippet can declare one from 11.17. ALTER
+	// seeds this from the stored document (storedPrimitiveParams, #2798).
 	primitiveParams map[string]bool
 
 	// isDocumentWidget reports whether a name is a widget of the document being
@@ -119,6 +142,10 @@ type pageBuilder struct {
 	// (ako/mxcli#1560). nil where the document's widgets are not known: nothing
 	// is then a widget, and the argument binds as it always did.
 	isDocumentWidget func(name string) bool
+	// actionVariables is the action being built's offer of action variables,
+	// while a pluggable widget's action is built (buildWidgetAction): an
+	// argument naming one binds it, not the widget's selection (#2923).
+	actionVariables *actionVariableScope
 
 	// storedPluggables are the pluggable widgets of the stored document a
 	// `create or replace`/`create or modify` rewrites; nil for a new document.
@@ -258,6 +285,48 @@ func (pb *pageBuilder) getMicroflows() ([]*microflows.Microflow, error) {
 		}
 	}
 	return pb.microflowsCache, nil
+}
+
+// microflowHeaderNamed is the header of the one microflow moduleName.name,
+// read from the backend's header listing without decoding any microflow: a
+// page build resolving a button's target used to list, and so decode, every
+// microflow of the project per page statement (#2160). decided is false when
+// the backend has no header listing or the name matches more than one
+// microflow of the module; the caller then reads the full list, whose
+// first-match order the header listing does not promise to keep.
+func (pb *pageBuilder) microflowHeaderNamed(moduleName, name string) (hd types.DocumentHeader, found, decided bool, err error) {
+	if pb.microflowsCache != nil {
+		return hd, false, false, nil // already listed: no reason to read again
+	}
+	l, ok := pb.backend.(microflowHeaderFilter)
+	if !ok {
+		return hd, false, false, nil
+	}
+	hs, err := l.ListMicroflowHeadersWhere(func(n string) bool { return n == name })
+	if err != nil {
+		return hd, false, true, err
+	}
+	if len(hs) == 0 {
+		return hd, false, true, nil
+	}
+	h, err := pb.getHierarchy()
+	if err != nil {
+		return hd, false, true, err
+	}
+	var matches []types.DocumentHeader
+	for _, x := range hs {
+		if h.GetModuleName(h.FindModuleID(x.ContainerID)) == moduleName {
+			matches = append(matches, x)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return hd, false, true, nil
+	case 1:
+		return matches[0], true, true, nil
+	default:
+		return hd, false, false, nil
+	}
 }
 
 // resolveLayout finds a layout by qualified name.

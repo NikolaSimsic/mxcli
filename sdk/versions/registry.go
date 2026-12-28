@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"gopkg.in/yaml.v3"
 )
@@ -128,8 +130,26 @@ func (v SemVer) AtLeast(other SemVer) bool {
 	return v.Patch >= other.Patch
 }
 
-// Load reads all embedded YAML files and returns a populated Registry.
+// Load returns the registry of the embedded YAML files, parsed once per
+// process. The executor's version gates call it for every gated statement, and
+// parsing on each call was 1.55 s of a 22 s script creating 600 pages
+// (ako/mxcli#2160). The data is embedded, so the answer cannot change, and the
+// shared Registry is safe to hand out: nothing writes to one after load, and
+// its methods build new result slices.
 func Load() (*Registry, error) {
+	loadOnce.Do(func() { loaded, loadErr = parseRegistry() })
+	return loaded, loadErr
+}
+
+var (
+	loadOnce sync.Once
+	loaded   *Registry
+	loadErr  error
+)
+
+// parseRegistry reads all embedded YAML files and returns a populated Registry.
+func parseRegistry() (*Registry, error) {
+	registryParses.Add(1)
 	files := []string{"mendix-9.yaml", "mendix-10.yaml", "mendix-11.yaml"}
 	r := &Registry{
 		index: make(map[string][]FeatureEntry),
@@ -166,6 +186,10 @@ func Load() (*Registry, error) {
 
 	return r, nil
 }
+
+// registryParses counts the parses of the embedded YAML, process-wide. For
+// tests.
+var registryParses atomic.Int64
 
 func toEntry(area, name string, f Feature) (FeatureEntry, error) {
 	minV, err := ParseSemVer(f.MinVersion)
@@ -445,4 +469,41 @@ type FeatureStatus struct {
 // DisplayName returns a human-readable name for the feature (e.g., "View entities").
 func (e *FeatureEntry) DisplayName() string {
 	return strings.ReplaceAll(strings.ReplaceAll(e.Name, "_", " "), "  ", " ")
+}
+
+// Release lines, as the registry records them per major version.
+const (
+	LineLTS     = "LTS"
+	LineMTS     = "MTS"
+	LineMonthly = "monthly"
+	LineUnknown = "unknown"
+)
+
+// ReleaseLine says which release line v is on: an LTS or MTS minor recorded in
+// the registry, or a monthly release. It is unknown for a major the registry
+// does not know, and for one whose LTS and MTS lines it does not record (it
+// would otherwise call every release of it monthly). The registry has no
+// support dates, so this never says whether a line is still supported.
+func (r *Registry) ReleaseLine(v SemVer) (kind, line string) {
+	minor := fmt.Sprintf("%d.%d", v.Major, v.Minor)
+	for _, s := range r.specs {
+		if s.Major != v.Major {
+			continue
+		}
+		for _, l := range s.LTSVersions {
+			if l == minor {
+				return LineLTS, minor
+			}
+		}
+		for _, l := range s.MTSVersions {
+			if l == minor {
+				return LineMTS, minor
+			}
+		}
+		if len(s.LTSVersions) == 0 && len(s.MTSVersions) == 0 {
+			return LineUnknown, minor
+		}
+		return LineMonthly, minor
+	}
+	return LineUnknown, minor
 }

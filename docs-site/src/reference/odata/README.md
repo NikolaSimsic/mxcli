@@ -10,7 +10,9 @@ Mendix supports consuming and publishing OData services. Consumed services (ODat
 |-----------|-------------|
 | [CREATE CONSUMED ODATA SERVICE](create-odata-client.md) | Create a consumed OData service (auto-fetches $metadata) |
 | [ALTER CONSUMED ODATA SERVICE](alter-odata-client.md) | Modify OData client properties |
-| [DROP CONSUMED ODATA SERVICE](drop-odata-client.md) | Remove a consumed OData service |
+| [DROP CONSUMED ODATA SERVICE](drop-odata-client.md) | Remove a consumed OData service and its external entities |
+
+To pick up a changed `$metadata`, see [Refreshing a Changed OData Contract](refresh-odata-contract.md).
 
 ## OData Service Statements (Published)
 
@@ -24,8 +26,35 @@ Mendix supports consuming and publishing OData services. Consumed services (ODat
 
 | Statement | Description |
 |-----------|-------------|
-| [CREATE EXTERNAL ENTITY](create-external-entity.md) | Import an entity from a consumed OData service |
+| [CREATE EXTERNAL ENTITY](#create-external-entity) | Import one entity from a consumed OData service |
 | [CREATE EXTERNAL ENTITIES](#create-external-entities) | Bulk-create external entities from cached $metadata |
+
+## CREATE EXTERNAL ENTITY
+
+```sql
+create external entity Sales.Order from consumed odata service Sales.SalesApi
+  (EntitySet: 'Orders')
+  (OrderId: Long, Title: String(100), Status: Enumeration(Sales.OrderStatus));
+```
+
+The attributes come from the service's cached `$metadata`. Each one listed is
+the property of that name, mapped exactly as [CREATE EXTERNAL
+ENTITIES](#create-external-entities) maps it. Its remote name and type, its
+capabilities, the entity's key, `Countable`, `$top` and `$skip` all follow the
+contract. So does the enumeration of an enum-typed property (see below). List
+a subset to import only those properties. Leave out the list to import them
+all.
+
+What would not build is refused, with nothing written:
+
+- a name that is not one of the contract's attributes (the message lists them);
+- a type the service does not publish, including an ordinary enumeration for an
+  enum-typed property;
+- a missing key attribute (`CE6010` "Key cannot be empty");
+- a `Countable`, `Creatable` or `Deletable` that differs from the entity set's
+  (`CE6630`). Leave them out to follow the service.
+
+`AllowCreateChangeLocally` is a local choice and is written as stated.
 
 ## CREATE EXTERNAL ENTITIES
 
@@ -86,9 +115,40 @@ Two more consequences:
   neither. `CE6630` fires in both directions here, so this follows the contract
   rather than a fixed answer.
 
+### Enum types become enumerations
+
+A property typed as an OData `EnumType` (a vendor type such as
+`Vendor.Sales.OrderStatus`, not an `Edm.*` one) is imported as an enumeration
+attribute. Its enumeration is generated from the contract, as Studio Pro does:
+it is named after the enum type, placed in the module the entities go to, and
+has one value per member, with the member's name as both the value name and
+the caption. It records the service and the remote type, and each value
+records its member. Mendix requires this. An enumeration that is not generated
+from the contract is `CE4597` on the attribute ("should have an enumeration type
+that was generated from …").
+
+- A re-import reuses the generated enumeration, and so does a second property
+  of the same type. `create or modify enumeration` on it keeps the link to the
+  contract.
+- If the module already has an ordinary enumeration of that name, a member is
+  not a valid value name, or the project is older than Mendix 10.12, the
+  property is not imported. The import says
+  which property and why.
+
+An external entity's attributes come only from the contract. `alter entity …
+add attribute` on one is refused: the attribute would not be mapped to a
+contract property, which is `CE6612` ("Attribute 'X' of external entity 'E' is
+not supported"), whatever its type.
+
 ### Navigation properties become associations
 
 Each navigation property whose target is also imported becomes an association.
+It is named after the navigation property. When that name is already an entity
+or an association in the module — a `Category` navigation beside the entity
+`Category` — it is named `<Parent>_<NavigationProperty>` (`Product_Category`),
+and only if that is taken too does a number follow (`Product_Category_2`). A
+re-import recognises the associations it made by their navigation property, not
+their name, so an existing name is never changed.
 A navigation property with a `Partner` is one end of a bidirectional
 relationship, and Mendix does not accept its ends as separate associations
 (`CE6618` "Navigation '…' is not available in the OData service"):

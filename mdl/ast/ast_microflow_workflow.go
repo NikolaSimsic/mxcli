@@ -28,6 +28,19 @@ type GetWorkflowDataStmt struct {
 
 func (*GetWorkflowDataStmt) isMicroflowStatement() {}
 
+// GetAuthenticationDataStmt represents:
+// $Data = GET AUTHENTICATION DATA Module.Document [ON ERROR ...]
+// (Authentication$GetAuthenticationDataAction, Mendix 11.18). The output is
+// an object of System.AuthenticationData.
+type GetAuthenticationDataStmt struct {
+	OutputVariable string
+	Authentication QualifiedName
+	ErrorHandling  *ErrorHandlingClause
+	Annotations    *ActivityAnnotations
+}
+
+func (*GetAuthenticationDataStmt) isMicroflowStatement() {}
+
 // GetWorkflowsStmt represents: [$Wfs =] GET WORKFLOWS FOR $ContextObj
 type GetWorkflowsStmt struct {
 	OutputVariable              string
@@ -37,6 +50,28 @@ type GetWorkflowsStmt struct {
 }
 
 func (*GetWorkflowsStmt) isMicroflowStatement() {}
+
+// GenerateJumpToOptionsStmt represents: [$Details =] GENERATE JUMP TO OPTIONS $WorkflowVar
+// (Microflows$GenerateJumpToOptionsAction, ako/mxcli#2703).
+type GenerateJumpToOptionsStmt struct {
+	OutputVariable   string
+	WorkflowVariable string
+	ErrorHandling    *ErrorHandlingClause
+	Annotations      *ActivityAnnotations
+}
+
+func (*GenerateJumpToOptionsStmt) isMicroflowStatement() {}
+
+// ApplyJumpToOptionStmt represents: [$Result =] APPLY JUMP TO OPTION $DetailsVar
+// (Microflows$ApplyJumpToOptionAction, ako/mxcli#2703).
+type ApplyJumpToOptionStmt struct {
+	OutputVariable        string
+	JumpToDetailsVariable string
+	ErrorHandling         *ErrorHandlingClause
+	Annotations           *ActivityAnnotations
+}
+
+func (*ApplyJumpToOptionStmt) isMicroflowStatement() {}
 
 // GetWorkflowActivityRecordsStmt represents: [$Records =] GET WORKFLOW ACTIVITY RECORDS $WorkflowVar
 type GetWorkflowActivityRecordsStmt struct {
@@ -48,11 +83,12 @@ type GetWorkflowActivityRecordsStmt struct {
 
 func (*GetWorkflowActivityRecordsStmt) isMicroflowStatement() {}
 
-// WorkflowOperationStmt represents: WORKFLOW OPERATION <type> $WorkflowVar [REASON '...']
+// WorkflowOperationStmt represents: WORKFLOW OPERATION <type> $WorkflowVar [REASON '...' [WITH ({1} = ...)]]
 type WorkflowOperationStmt struct {
 	OperationType    string // ABORT, CONTINUE, PAUSE, RESTART, RETRY, UNPAUSE
 	WorkflowVariable string
-	Reason           Expression // Only for ABORT
+	Reason           Expression      // Only for ABORT: the text template, or an expression for the whole text
+	ReasonParams     []TemplateParam // Only for ABORT: `with ({1} = …)`, filling Reason's {n}
 	ErrorHandling    *ErrorHandlingClause
 	Annotations      *ActivityAnnotations
 }

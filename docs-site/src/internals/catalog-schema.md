@@ -61,8 +61,8 @@ CREATE TABLE ENTITIES (
 
 ### MICROFLOWS
 
-Microflows, nanoflows and rules share one table; `NANOFLOWS` is a view of the
-nanoflow rows.
+Microflows, nanoflows, rules and testflows (Mendix 11.18) share one table;
+`NANOFLOWS`, `RULES` and `TESTFLOWS` are views of their rows.
 
 ```sql
 CREATE TABLE microflows_data (
@@ -71,14 +71,16 @@ CREATE TABLE microflows_data (
     QualifiedName       TEXT,       -- Module.Microflow
     ModuleName          TEXT,
     Folder              TEXT,
-    MicroflowType       TEXT,       -- MICROFLOW, NANOFLOW or RULE
+    MicroflowType       TEXT,       -- MICROFLOW, NANOFLOW, RULE or TESTFLOW
     Description         TEXT,
     ReturnType          TEXT,
+    ReturnVariableName  TEXT,       -- "as $Var" name, without $
     ParameterCount      INTEGER,
     ActivityCount       INTEGER,    -- top level only; a loop counts as one
     TotalActivityCount  INTEGER,    -- including loop bodies, at any depth
     Complexity          INTEGER,    -- McCabe
     Excluded            BOOLEAN,
+    AssertCount         INTEGER,    -- a testflow's Assert activities; 0 otherwise
     ProjectId           TEXT,
     SnapshotId          TEXT
 );
@@ -196,7 +198,7 @@ CREATE TABLE activities_data (
     MicroflowQualifiedName  TEXT,
     ModuleName              TEXT,
     Folder                  TEXT,
-    EntityRef               TEXT,       -- create object / database retrieve / delete entity
+    EntityRef               TEXT,       -- create object / database retrieve / change / commit / delete entity
     ActionType              TEXT,       -- e.g. "RetrieveAction", "MicroflowCallAction"
     ServiceRef              TEXT,       -- called service (REST, web service, OData)
     ActionRef               TEXT,       -- operation within it, or the called microflow/nanoflow/Java/JavaScript action
@@ -216,6 +218,11 @@ CREATE TABLE activities_data (
     WithEvents              INTEGER,
     RetrieveSource          TEXT,       -- database / association
     QueueRef                TEXT,       -- task queue a microflow/Java action call runs in
+    OutputVariable          TEXT,       -- variable the object defines, without $
+    UsesReturnValue         INTEGER,    -- call result put in a variable
+    InputVariable           TEXT,       -- variable a change/commit/delete/rollback works on
+    BackgroundColor         TEXT,       -- action activity colour
+    ReturnValue             TEXT,       -- end event return value expression
     ProjectId               TEXT,
     SnapshotId              TEXT
 );
@@ -451,7 +458,6 @@ SELECT SourceType, SourceName FROM CATALOG.REFS
 WHERE RefKind = 'widget' AND TargetName = 'COMBOBOX';
 
 -- Which installed widget packages does nothing use?
--- (MDL's SELECT has no NOT EXISTS / NOT IN — use an anti-join.)
 SELECT d.MdlName, d.WidgetId FROM CATALOG.WIDGET_DEFINITIONS d
 LEFT JOIN CATALOG.REFS r ON r.TargetId = d.WidgetId AND r.RefKind = 'widget'
 WHERE r.Id IS NULL;

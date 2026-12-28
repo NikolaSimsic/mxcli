@@ -62,12 +62,35 @@ type AlterFlowOperation struct {
 	// `create or modify`, whose declared statements state every activity's
 	// notes (ako/mxcli#859); an `alter` replace keeps them.
 	ReplaceNotes bool
+	// RewordNotes, on a replace, are notes of the target whose text changes
+	// in place, the note itself staying — its $ID, its place and the lines to
+	// every activity it is attached to (ako/mxcli#3313). Set only by
+	// `create or modify`, for a note it shares with another activity.
+	RewordNotes []NoteReword
 	// SetCondition, on a replace of a decision, says Body is a single `if`
 	// whose condition is the decision's new one, set in place: the decision,
 	// its flows and both of its paths stay (ako/mxcli#888). Set only by
 	// `create or modify`, for an `if` that differs from the stored one in its
 	// condition; the branches are diffed by operations of their own.
 	SetCondition bool
+	// UnwrapKeep, on a drop of a decision, names the path that stays ("true",
+	// "false"): the split and its other path go, and the flows that entered
+	// the split enter the kept path's first node (ako/mxcli#3173). Set only by
+	// `create or modify`, for a stored `if` whose paths end on their own and
+	// whose declared statements are one of its branches; that branch is
+	// diffed by operations of its own.
+	UnwrapKeep string
+	// SetCaseValues, on a replace of a `case` decision, says Body is a single
+	// `case` to put on the stored one in place (ako/mxcli#2618): values moved
+	// between or added to its branches, branches taken out and new ones added.
+	// CaseBranchStored holds, per declared branch, the values of the stored
+	// branch it is, or nil for a new one, whose body is written with it;
+	// CaseRemoved the values of each stored branch taken out. Set only by
+	// `create or modify`; the bodies of the stored branches that stay are
+	// diffed by operations of their own.
+	SetCaseValues    bool
+	CaseBranchStored [][]string
+	CaseRemoved      [][]string
 	// KeepHandler, on a replace of an activity with a custom error handler,
 	// says Body's one statement states the stored handler unchanged: the
 	// activity alone is replaced, in place, and the stored handler — its
@@ -90,4 +113,9 @@ type AlterFlowOperation struct {
 	// insert states no curves (ako/mxcli#2311).
 	StatesCurves      bool
 	InCurve, OutCurve *FlowCurve
+}
+
+// NoteReword is one note's text, From as stored and To as stated.
+type NoteReword struct {
+	From, To string
 }

@@ -516,7 +516,7 @@ func execCreateEntity(ctx *ExecContext, s *ast.CreateEntityStmt) error {
 		fmt.Fprintf(ctx.Output, "Created entity: %s\n", s.Name)
 	}
 
-	ctx.trackModifiedDomainModel(module.ID, module.Name)
+	ctx.trackModifiedDomainModel(module)
 	return nil
 }
 
@@ -1026,6 +1026,9 @@ func droppedEntityMembers(existing, replacement *domainmodel.Entity) []string {
 
 // execCreateViewEntity handles CREATE VIEW ENTITY statements.
 func execCreateViewEntity(ctx *ExecContext, s *ast.CreateViewEntityStmt) error {
+	if err := refuseReservedEntityName(s); err != nil {
+		return err
+	}
 	if !ctx.Connected() {
 		return mdlerrors.NewNotConnected()
 	}
@@ -1318,6 +1321,14 @@ func execAlterEntity(ctx *ExecContext, s *ast.AlterEntityStmt) error {
 		if isViewEntity(entity) {
 			return viewEntityAttributeSetRefusal(s.Name.String(), "add", a.Name)
 		}
+		// An external entity's attributes are the contract's: one added here
+		// is stored as a local value, not mapped to a property, and mx check
+		// 11.12.6 refuses it with CE6612 "Attribute 'X' of external entity 'E'
+		// is not supported" — whatever its type, and with
+		// AllowCreateChangeLocally too (ako/mxcli#2477).
+		if entity.RemoteServiceName != "" {
+			return externalEntityAddAttributeRefusal(s.Name.String(), entity.Name, entity.RemoteServiceName, a.Name)
+		}
 		// Not a name another member on the chain has (CE0069, ako/mxcli#1645).
 		if err := refuseMemberNameClash(ctx, s); err != nil {
 			return err
@@ -1507,15 +1518,17 @@ func execAlterEntity(ctx *ExecContext, s *ast.AlterEntityStmt) error {
 			fmt.Fprintf(ctx.Output, "Updated %d reference(s) in %d document(s)\n", n, len(hits))
 		}
 		reportXPathRename(ctx, xres)
-		// Microflow expressions ($obj/Attr) are the one place left. A bare name
-		// there is only resolvable from the type of what precedes it, which needs
-		// the resolver in PROPOSAL_expression_type_checking; mxbuild reports the
-		// leftovers as CE0117, so say so rather than let a half-done rename look
-		// finished.
-		fmt.Fprintf(ctx.Output,
-			"Note: uses in microflow expressions ($obj/%s) are stored as text and were "+
-				"not rewritten — run 'mxcli docker check' to find them.\n",
-			s.AttributeName)
+		// Flow expressions name the attribute as the last step of a member
+		// path; a step is rewritten where the path provably reaches this entity
+		// (ako/mxcli#3146), and reported where it cannot be shown.
+		eres, err := renameAttributeInExpressions(ctx, s.Name.String(), s.AttributeName, s.NewName)
+		if err != nil {
+			return mdlerrors.NewBackend("update attribute references in expressions", err)
+		}
+		reportExpressionRename(ctx, eres)
+		if _, err := renameAttributeInMessageDefinitions(ctx, s.Name.String()+"."+s.NewName, s.AttributeName, s.NewName); err != nil {
+			return mdlerrors.NewBackend("update message definition members", err)
+		}
 
 	case ast.AlterEntityDropDefault:
 		// Clearing a default is its own operation because MODIFY ATTRIBUTE cannot
@@ -2000,7 +2013,7 @@ func execAlterEntity(ctx *ExecContext, s *ast.AlterEntityStmt) error {
 		return mdlerrors.NewUnsupported("unsupported alter entity operation")
 	}
 
-	ctx.trackModifiedDomainModel(module.ID, module.Name)
+	ctx.trackModifiedDomainModel(module)
 	return nil
 }
 
@@ -2267,4 +2280,17 @@ func findIndexByColumns(entity *domainmodel.Entity, cols []ast.IndexColumn) *dom
 		}
 	}
 	return nil
+}
+
+// externalEntityAddAttributeRefusal refuses ADD ATTRIBUTE on an external
+// entity: the attribute is stored as a local value, not mapped to a contract
+// property, and mx check 11.12.6 refuses it with CE6612 whatever its type,
+// AllowCreateChangeLocally or not (ako/mxcli#2477).
+func externalEntityAddAttributeRefusal(entityQN, entityName, service, attrName string) error {
+	return mdlerrors.NewValidation(fmt.Sprintf(
+		"%s is an external entity of %s: an attribute added to it is not mapped to the contract, "+
+			"so mxbuild fails it with CE6612 (\"Attribute '%s' of external entity '%s' is not supported.\"). "+
+			"Its attributes come from the contract: `create or modify external entities from %s` imports "+
+			"every property Mendix supports, an enum-typed one with an enumeration generated from the contract",
+		entityQN, service, attrName, entityName, service))
 }

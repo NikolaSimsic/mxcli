@@ -63,6 +63,7 @@ func DescribeWidget(arg, projectPath string) (*WidgetDescription, error) {
 					desc.Name = wd.Name
 					desc.Version = wd.Version
 					desc.Source = "project .mpk"
+					desc.VersionNote = installedVersionNote(filepath.Base(mpkPath), wd.Version)
 					desc.Properties = propsFromMPK(wd)
 					desc.Rules, desc.RuleCoverage = rulesFromProject(mpkPath, widgetID)
 				}
@@ -81,26 +82,39 @@ func DescribeWidget(arg, projectPath string) (*WidgetDescription, error) {
 		desc.Name = tmpl.Name
 		desc.Version = tmpl.Version
 		desc.Source = "embedded template"
+		desc.VersionNote = embeddedVersionNote(tmpl.Version)
 		desc.Properties = propsFromTemplate(tmpl.Type)
 		if def != nil {
 			desc.Rules = rulesFromDef(def.PropertyVisibility)
 		}
 	}
 	desc.defDefaults = definitionDefaults(def)
+	if desc.Source == "project .mpk" {
+		// The package's own answer for the configuration the example writes
+		// (ako/mxcli#1776): it sees what the lifted rules cannot, a guard on
+		// Studio's `target` included.
+		if hidden, ok := evaluateHiddenProperties(projectPath, widgetID, exampleValues(desc)); ok {
+			desc.evaluatedHidden, desc.evaluated = hidden, true
+			desc.RuleCoverage = evaluatedCoverageText(desc.RuleCoverage)
+		}
+	}
 	desc.Example, desc.OmittedFromExample = buildUsageExample(desc)
 	return &desc, nil
 }
 
 type DescribedProperty struct {
-	Key      string              `json:"key"`
-	Type     string              `json:"type"`
-	Caption  string              `json:"caption,omitempty"`
-	Category string              `json:"category,omitempty"`
-	Required bool                `json:"required"`
-	Default  string              `json:"default,omitempty"`
-	System   bool                `json:"system,omitempty"`
-	Enum     []string            `json:"enum,omitempty"`
-	Children []DescribedProperty `json:"children,omitempty"`
+	Key      string   `json:"key"`
+	Type     string   `json:"type"`
+	Caption  string   `json:"caption,omitempty"`
+	Category string   `json:"category,omitempty"`
+	Required bool     `json:"required"`
+	Default  string   `json:"default,omitempty"`
+	System   bool     `json:"system,omitempty"`
+	Enum     []string `json:"enum,omitempty"`
+	// ActionVariables are the keys of the values an action property hands the
+	// flow it calls; an argument passes one as `$widget.key` (ako/mxcli#2923).
+	ActionVariables []string            `json:"actionVariables,omitempty"`
+	Children        []DescribedProperty `json:"children,omitempty"`
 }
 
 // DescribedRule is one dynamic (visibility) rule of a widget's discovered format.
@@ -131,6 +145,9 @@ type WidgetDescription struct {
 	Properties   []DescribedProperty `json:"properties"`
 	Rules        []DescribedRule     `json:"dynamicRules"`
 	RuleCoverage string              `json:"ruleCoverage,omitempty"`
+	// VersionNote says which version of the widget the properties and the
+	// example were read from, and how to get another version's (#2586).
+	VersionNote string `json:"versionNote,omitempty"`
 	// Containers a widget's body can hold: child slots (a curly-brace block of
 	// widgets) and object lists (repeating entries). Reported with whether MDL
 	// can currently express each one, which is NOT a given — see
@@ -152,6 +169,50 @@ type WidgetDescription struct {
 	// defaultValue there, so gallery's `itemSelection` looked indeterminable
 	// and the example emitted the `keepSelection` that "Single" hides.
 	defDefaults map[string]string
+
+	// evaluatedHidden is what running the package's getProperties hides at the
+	// example's configuration, valid when evaluated is set. It decides
+	// hiddenUnder outright: it is the editor's own answer.
+	evaluatedHidden map[string]bool
+	evaluated       bool
+}
+
+// installedVersionNote is the note for a description read from the project's
+// package. Another version can add, drop or rename properties (Maps 5.0.0 has
+// no `advanced`, 3.2.2 does), and the example names them, so it holds for this
+// version alone. A replaced package is picked up on the next read: the
+// project's widget definitions refresh when it changes (#2155), so describing
+// again is all an upgrade needs.
+func installedVersionNote(mpk, version string) string {
+	v := version
+	if v == "" {
+		v = "of unknown version"
+	}
+	return fmt.Sprintf("read from %s (%s) installed in this project; the properties and the example hold for that version only. After installing another version, describe again", mpk, v)
+}
+
+// embeddedVersionNote is the note for a description from mxcli's own template,
+// which is one version, not necessarily the project's.
+func embeddedVersionNote(version string) string {
+	v := ""
+	if version != "" {
+		v = " (" + version + ")"
+	}
+	return "read from mxcli's embedded template" + v + "; the project may have another version installed. Pass -p to describe the installed one"
+}
+
+// evaluatedCoverageText is the coverage note once the package's getProperties
+// has run: the listed rules are what could be READ from the source, and are no
+// longer the limit of what check and exec know — they run the function itself.
+func evaluatedCoverageText(lifted string) string {
+	const runs = "check and exec run the widget's editorConfig.js, as Studio Pro does, for its own properties (an object-list item's still go by the listed rules)"
+	switch {
+	case strings.HasPrefix(lifted, "the widget ships an editorConfig.js, but none"):
+		return "the widget's own hide logic is not written with the toolkit helpers, so no rule is listed; " + runs
+	case lifted == "":
+		return runs
+	}
+	return lifted + " as rules; " + runs
 }
 
 // DescribedContainer is one child slot or object list of a widget.
@@ -308,6 +369,9 @@ func describedPropFromMPK(p mmpk.PropertyDef) DescribedProperty {
 	for _, ev := range p.EnumValues {
 		dp.Enum = append(dp.Enum, ev.Key)
 	}
+	for _, av := range p.ActionVariables {
+		dp.ActionVariables = append(dp.ActionVariables, av.Key)
+	}
 	for _, c := range p.Children {
 		dp.Children = append(dp.Children, describedPropFromMPK(c))
 	}
@@ -352,6 +416,15 @@ func describedPropFromTemplate(m map[string]any) DescribedProperty {
 				}
 			}
 		}
+		if avs, ok := vt["ActionVariables"].([]any); ok {
+			for _, av := range avs {
+				if am, ok := av.(map[string]any); ok {
+					if k := asString(am["Key"]); k != "" {
+						dp.ActionVariables = append(dp.ActionVariables, k)
+					}
+				}
+			}
+		}
 		if nested, ok := vt["ObjectType"].(map[string]any); ok {
 			if npts, ok := nested["PropertyTypes"].([]any); ok {
 				for _, npt := range npts {
@@ -378,11 +451,29 @@ func isSystemPropKey(key string) bool {
 // config, returning the rules and a coverage note (recognized / total hide-calls).
 func rulesFromProject(mpkPath, widgetID string) ([]DescribedRule, string) {
 	rules, recognized, total := ExtractWidgetVisibilityStats(mpkPath, widgetID)
-	coverage := ""
-	if total > 0 {
-		coverage = fmt.Sprintf("%d of %d editor hide-rules recognized", recognized, total)
+	present := total > 0
+	if !present {
+		js, err := mmpk.ReadEditorConfig(mpkPath, widgetID)
+		present = err == nil && strings.TrimSpace(js) != ""
 	}
-	return rulesToDescribed(rules), coverage
+	return rulesToDescribed(rules), ruleCoverageText(present, recognized, total)
+}
+
+// ruleCoverageText says how far the listed rules can be trusted. A widget that
+// ships an editorConfig.js whose hide calls are none of the toolkit helpers
+// mxcli reads — a local `hideProperties(…)` that filters by key — listed
+// "(none discovered)" and nothing else, which reads as "the widget hides
+// nothing" (ako/mxcli#2507). It says the rules exist and were not read.
+func ruleCoverageText(editorConfigPresent bool, recognized, total int) string {
+	switch {
+	case total > 0:
+		return fmt.Sprintf("%d of %d editor hide-rules recognized", recognized, total)
+	case editorConfigPresent:
+		return "the widget ships an editorConfig.js, but none of its hide calls is one mxcli reads " +
+			"(hidePropertyIn, hidePropertiesIn, hideNestedPropertiesIn): any property it hides is unknown here, " +
+			"and a hidden property set to other than its default is CE0463"
+	}
+	return ""
 }
 
 func rulesFromDef(rules []types.WidgetVisibilityRule) []DescribedRule {
@@ -469,6 +560,9 @@ func PrintWidgetDescription(out io.Writer, d WidgetDescription) {
 	}
 	fmt.Fprintf(out, "  Kind:    %s\n", d.Kind)
 	fmt.Fprintf(out, "  Source:  %s\n", d.Source)
+	if d.VersionNote != "" {
+		fmt.Fprintf(out, "  Note:    %s\n", d.VersionNote)
+	}
 
 	fmt.Fprintf(out, "\nProperties (%d):\n", countProps(d.Properties))
 	printProps(out, d.Properties, 0)
@@ -555,6 +649,9 @@ func printProps(out interface{ Write([]byte) (int, error) }, props []DescribedPr
 		}
 		if p.Category != "" {
 			extra = strings.TrimSpace(extra + "  (" + p.Category + ")")
+		}
+		if len(p.ActionVariables) > 0 {
+			extra = strings.TrimSpace(extra + "  offers $<widget>." + strings.Join(p.ActionVariables, ", $<widget>."))
 		}
 		fmt.Fprintf(out, "%s %s\n", strings.TrimRight(line, " "), extra)
 		if len(p.Children) > 0 {
@@ -1002,6 +1099,14 @@ func definitionDefaults(def *WidgetDefinition) map[string]string {
 // need would send them to a build error, which is the failure this whole area
 // keeps producing.
 func hiddenUnder(d WidgetDescription, propertyKey string) bool {
+	if d.evaluated {
+		for k, h := range d.evaluatedHidden {
+			if h && strings.EqualFold(k, propertyKey) {
+				return true
+			}
+		}
+		return false
+	}
 	values := exampleValues(d)
 	for _, r := range d.Rules {
 		if r.Nested || r.Cond == nil || !strings.EqualFold(r.Property, propertyKey) {

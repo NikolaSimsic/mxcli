@@ -59,13 +59,18 @@ const (
 
 // positionFields are the geometry fields of a statement's annotations that
 // say where its node is drawn, as opposed to how its flows are.
-var positionFields = map[string]bool{"Position": true, "Start": true}
+//
+// Size is one too: the box a node is drawn at, which the patch makes by
+// resizing the stored node (ako/mxcli#2589).
+var positionFields = map[string]bool{"Position": true, "Start": true, "Size": true}
 
 // The geometry is what stripFlowLayout clears for `mxcli layout flows`; a
 // note's size is included here because the writer defaults it when absent.
 var (
 	annotationsStructType = reflect.TypeOf(ast.ActivityAnnotations{})
 	noteStructType        = reflect.TypeOf(ast.MicroflowAnnotation{})
+	flowAnchorsStructType = reflect.TypeOf(ast.FlowAnchors{})
+	anchorSideType        = reflect.TypeOf(ast.AnchorSideUnset)
 	paramStructType       = reflect.TypeOf(ast.MicroflowParam{})
 	retrieveStructType    = reflect.TypeOf(ast.RetrieveStmt{})
 	sourceExprStructType  = reflect.TypeOf(ast.SourceExpr{})
@@ -76,10 +81,14 @@ var (
 var geometryFields = map[reflect.Type]map[string]bool{
 	annotationsStructType: {
 		"Position": true, "Anchor": true, "TrueBranchAnchor": true, "FalseBranchAnchor": true,
-		"IteratorAnchor": true, "BodyTailAnchor": true, "CaseAnchors": true, "Curve": true, "Merge": true, "Start": true,
+		"IteratorAnchor": true, "BodyTailAnchor": true, "CaseAnchors": true, "Curve": true, "TrueCurve": true, "FalseCurve": true, "Merge": true, "Start": true,
+		"MergeSize": true, "Size": true, // ako/mxcli#2369
 	},
-	noteStructType:  {"Position": true, "Size": true},
-	paramStructType: {"Position": true},
+	noteStructType: {"Position": true, "Size": true},
+	// A branch's `merge:` side (ako/mxcli#2851): a canonical description
+	// states it only where the rebuild would draw it elsewhere.
+	flowAnchorsStructType: {"Merge": true},
+	paramStructType:       {"Position": true},
 }
 
 // spellingFields names, per AST type, the fields that record how a statement
@@ -89,6 +98,14 @@ var geometryFields = map[reflect.Type]map[string]bool{
 // re-spliced on every run, and next to a loop the run of "changes" swallowed
 // the loop and rebuilt it with new $IDs under mdl 1. They exist only for
 // diagnostics (MDL067, MDL065) and nothing downstream branches on them.
+// unstatedFields names, per AST type, the content fields a script may leave
+// out without that being a difference: nil states nothing, and the stored
+// value is kept. Unlike geometry they are compared in every mode — a changed
+// documentation is never "only layout" (ako/mxcli#2328).
+var unstatedFields = map[reflect.Type]map[string]bool{
+	annotationsStructType: {"Documentation": true},
+}
+
 var spellingFields = map[reflect.Type]map[string]bool{
 	// `commit $X with events` is a bare `commit $X`: both store events on.
 	// WithoutEvents, which IS stored, is still compared.
@@ -96,6 +113,11 @@ var spellingFields = map[reflect.Type]map[string]bool{
 	// `case X` / `else` are the legacy spellings of `when X then` /
 	// `when (empty) then`; both build the identical split.
 	reflect.TypeOf(ast.InheritanceSplitStmt{}): {"LegacyCaseKeyword": true, "LegacyElseKeyword": true},
+	// `free:` decides which list a note is put in (Notes / FreeNotes), and
+	// that is compared; the flag itself is how it was said (ako/mxcli#2826).
+	// FreeBefore names the annotation that made a note free, for the refusal
+	// hint only: the stored side never has one (ako/mxcli#3094).
+	noteStructType: {"Free": true, "FreeBefore": true},
 }
 
 func matchValue(d, s reflect.Value, mode matchMode) bool {
@@ -161,11 +183,24 @@ func matchValue(d, s reflect.Value, mode matchMode) bool {
 			if geo[name] && df.Kind() == reflect.Pointer && (skip || df.IsNil()) {
 				continue
 			}
+			if unstatedFields[d.Type()][name] && df.IsNil() {
+				continue
+			}
+			if d.Type() == flowAnchorsStructType && df.Type() == anchorSideType {
+				// A side the script leaves unset states nothing; the stored
+				// side is described with every side it has (ako/mxcli#2591).
+				if mode == matchAnyLayout || df.Int() == int64(ast.AnchorSideUnset) {
+					continue
+				}
+			}
 			if d.Type() == sourceExprStructType && name == "Source" {
 				// Whitespace around and between an expression's tokens is
 				// not part of it, nor is a keyword's case: the writer stores
 				// it as written, describe prints its own (ako/mxcli#886).
-				if mendixexpr.Canonical(df.String()) != mendixexpr.Canonical(s.Field(i).String()) {
+				// A line break the script writes is authored, though: it is
+				// stored and printed back (mendixlabs/mxcli#2107).
+				if mendixexpr.Canonical(df.String()) != mendixexpr.Canonical(s.Field(i).String()) ||
+					!mendixexpr.SameLineBreaks(df.String(), s.Field(i).String()) {
 					return false
 				}
 				continue
@@ -311,7 +346,8 @@ func sameMendixExpression(d, s reflect.Value) (same, ok bool) {
 	if !renderable(de) || !renderable(se) {
 		return false, false
 	}
-	return mendixexpr.Canonical(mendixexpr.String(de)) == mendixexpr.Canonical(mendixexpr.String(se)), true
+	ds, ss := mendixexpr.String(de), mendixexpr.String(se)
+	return mendixexpr.Canonical(ds) == mendixexpr.Canonical(ss) && mendixexpr.SameLineBreaks(ds, ss), true
 }
 
 // renderable reports whether mendixexpr.String spells all of e: a source

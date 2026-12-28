@@ -335,9 +335,15 @@ func OutputVariable(action microflows.MicroflowAction) string {
 		}
 	case *microflows.GetWorkflowDataAction:
 		return a.OutputVariableName
+	case *microflows.GetAuthenticationDataAction:
+		return a.OutputVariable
 	case *microflows.GetWorkflowsAction:
 		return a.OutputVariableName
 	case *microflows.GetWorkflowActivityRecordsAction:
+		return a.OutputVariableName
+	case *microflows.GenerateJumpToOptionsAction:
+		return a.OutputVariableName
+	case *microflows.ApplyJumpToOptionAction:
 		return a.OutputVariableName
 	case *microflows.NotifyWorkflowAction:
 		return a.OutputVariableName

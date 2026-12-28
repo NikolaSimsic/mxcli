@@ -23,6 +23,7 @@ var oqlComparisonFixes = map[string]string{
 	"between":     "Compare both bounds: N >= 1 and N <= 5 — `between` is OQL.",
 	"not between": "Compare outside the bounds: N < 1 or N > 5 — `between` is OQL.",
 	"in":          "Compare each value: N = 1 or N = 2 — `in (…)` is OQL.",
+	"not in":      "Compare each value: N != 1 and N != 2 — `not in (…)` is OQL.",
 	"match":       "Use contains() or starts-with() — `match` is OQL.",
 	"is null":     "Compare with empty: Name = empty — `is null` is OQL.",
 	"is not null": "Compare with empty: Name != empty — `is not null` is OQL.",
@@ -36,20 +37,30 @@ var oqlComparisonExpressionFixes = map[string]string{
 	"between":     "Compare both bounds: $N >= 1 and $N <= 5 — `between` is OQL.",
 	"not between": "Compare outside the bounds: $N < 1 or $N > 5 — `between` is OQL.",
 	"in":          "Compare each value: $N = 1 or $N = 2 — `in (…)` is OQL.",
+	"not in":      "Compare each value: $N != 1 and $N != 2 — `not in (…)` is OQL.",
 	"match":       "Use contains() or startsWith() — `match` is OQL.",
 	"is null":     "Compare with empty: $S = empty — `is null` is OQL.",
 	"is not null": "Compare with empty: $S != empty — `is not null` is OQL.",
+	// `<>` is OQL's inequality; a Mendix expression spells it `!=`. Measured
+	// on 11.12.8: `if $Q <> 1` is CE0117 at the decision (ako/mxcli#3072).
+	"<>": "Write `!=`: $Q != 1 — `<>` is OQL.",
 }
 
 // oqlOnlyComparisons returns the OQL comparison operators an expression uses,
 // in the order they appear.
 func oqlOnlyComparisons(expr ast.Expression) []string {
+	return comparisonsIn(expr, oqlComparisonFixes)
+}
+
+// comparisonsIn returns the operators of fixes that an expression uses, in the
+// order they appear.
+func comparisonsIn(expr ast.Expression, fixes map[string]string) []string {
 	var out []string
 	var walk func(ast.Expression)
 	walk = func(e ast.Expression) {
 		switch n := e.(type) {
 		case *ast.BinaryExpr:
-			if _, ok := oqlComparisonFixes[strings.ToLower(n.Operator)]; ok {
+			if _, ok := fixes[strings.ToLower(n.Operator)]; ok {
 				out = append(out, strings.ToLower(n.Operator))
 			}
 			walk(n.Left)
@@ -97,7 +108,7 @@ func (v *microflowValidator) checkXPathOQLComparisons(variable string, where ast
 // the build reports CE0117 instead. The visitor dropped these operators there
 // too: `declare $b Boolean = $s like 'A%'` was stored as `$s`.
 func (v *microflowValidator) checkExpressionOQLComparisons(label string, expr ast.Expression) {
-	for _, op := range oqlOnlyComparisons(expr) {
+	for _, op := range comparisonsIn(expr, oqlComparisonExpressionFixes) {
 		v.addViolation("MDL091", linter.SeverityError,
 			fmt.Sprintf("%s uses `%s`, which is OQL — a Mendix expression does not have it, and mxbuild "+
 				"reports CE0117 \"Error(s) in expression\"", label, op),

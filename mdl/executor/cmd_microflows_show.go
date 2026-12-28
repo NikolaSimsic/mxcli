@@ -13,7 +13,6 @@ import (
 	"github.com/mendixlabs/mxcli/mdl/doccomment"
 	mdlerrors "github.com/mendixlabs/mxcli/mdl/errors"
 	"github.com/mendixlabs/mxcli/mdl/microflowgraph"
-	"github.com/mendixlabs/mxcli/mdl/types"
 	"github.com/mendixlabs/mxcli/model"
 	"github.com/mendixlabs/mxcli/sdk/javaactions"
 	"github.com/mendixlabs/mxcli/sdk/microflows"
@@ -251,7 +250,7 @@ func describeMicroflowMode(ctx *ExecContext, name ast.QualifiedName, opts descri
 	)
 
 	if targetMf == nil {
-		return mdlerrors.NewNotFound("microflow", name.String())
+		return flowNotFound(ctx, h, "microflow", name)
 	}
 
 	// Mode 3. Fold the guards of any recombinable split into one condition and
@@ -309,7 +308,7 @@ func describeMicroflowMode(ctx *ExecContext, name ast.QualifiedName, opts descri
 		if returnType != "Void" && returnType != "" {
 			returnLine := fmt.Sprintf("returns %s", returnType)
 			// Add variable name if specified (AS $VarName)
-			if targetMf.ReturnVariableName != "" && targetMf.ReturnVariableName != "Variable" {
+			if targetMf.ReturnVariableName != "" {
 				returnLine += fmt.Sprintf(" as $%s", targetMf.ReturnVariableName)
 			}
 			lines = append(lines, returnLine)
@@ -413,7 +412,7 @@ func describeNanoflow(ctx *ExecContext, name ast.QualifiedName) error {
 	)
 
 	if targetNf == nil {
-		return mdlerrors.NewNotFound("nanoflow", name.String())
+		return flowNotFound(ctx, h, "nanoflow", name)
 	}
 
 	var lines []string
@@ -452,7 +451,7 @@ func describeNanoflow(ctx *ExecContext, name ast.QualifiedName) error {
 			returnLine := fmt.Sprintf("returns %s", returnType)
 			// Same rule as a microflow's: without it the variable is lost on a
 			// describe -> exec round trip (ako/mxcli#705).
-			if targetNf.ReturnVariableName != "" && targetNf.ReturnVariableName != "Variable" {
+			if targetNf.ReturnVariableName != "" {
 				returnLine += fmt.Sprintf(" as $%s", targetNf.ReturnVariableName)
 			}
 			lines = append(lines, returnLine)
@@ -460,8 +459,8 @@ func describeNanoflow(ctx *ExecContext, name ast.QualifiedName) error {
 	}
 
 	// Default Hidden is not printed, as for a microflow (mendixlabs/mxcli#1498).
-	if targetNf.ExportLevel == types.ExportLevelAPI {
-		lines = append(lines, "export level api")
+	if c := exportLevelClauseIn(ctx, targetNf.ContainerID, targetNf.ExportLevel); c != "" {
+		lines = append(lines, c)
 	}
 
 	// Folder
@@ -677,7 +676,7 @@ func renderMicroflowMDL(
 		returnType := formatMicroflowDataType(ctx, mf.ReturnType, entityNames)
 		if returnType != "Void" && returnType != "" {
 			returnLine := fmt.Sprintf("returns %s", returnType)
-			if mf.ReturnVariableName != "" && mf.ReturnVariableName != "Variable" {
+			if mf.ReturnVariableName != "" {
 				returnLine += fmt.Sprintf(" as $%s", mf.ReturnVariableName)
 			}
 			lines = append(lines, returnLine)
@@ -687,7 +686,7 @@ func renderMicroflowMDL(
 	lines = append(lines, exposeClauseLines(mf)...)
 	if flowType == "microflow" {
 		lines = append(lines, microflowDocumentPropertyLines(ctx, mf)...)
-	} else if flowType == "nanoflow" && mf.ExportLevel == types.ExportLevelAPI {
+	} else if flowType == "nanoflow" && exportLevelClauseIn(ctx, mf.ContainerID, mf.ExportLevel) != "" {
 		// A nanoflow has an export level and nothing else of the three: the
 		// wrapped Microflow's zero AllowConcurrentExecution would otherwise
 		// print a `disallow concurrent execution` no nanoflow can hold.
@@ -1641,7 +1640,12 @@ func describeRule(ctx *ExecContext, name ast.QualifiedName) error {
 	}()
 
 	if target.ObjectCollection != nil && len(target.ObjectCollection.Objects) > 0 {
-		for _, line := range formatMicroflowActivities(ctx, wrapperMf, entityNames, microflowNames) {
+		activityLines := formatMicroflowActivities(ctx, wrapperMf, entityNames, microflowNames)
+		// A rule's canvas holds free notes as a microflow's does; without this
+		// the rule describer printed none, and a rule rebuilt from its
+		// description lost them (ako/mxcli#3047).
+		activityLines = prependFreeAnnotationLines(ctx, target.ObjectCollection, activityLines)
+		for _, line := range activityLines {
 			lines = append(lines, "  "+line)
 		}
 	} else {
@@ -1745,8 +1749,8 @@ func microflowDocumentPropertyLines(ctx *ExecContext, mf *microflows.Microflow) 
 		}
 		lines = append(lines, fmt.Sprintf("url search parameters (%s)", strings.Join(names, ", ")))
 	}
-	if mf.ExportLevel == types.ExportLevelAPI {
-		lines = append(lines, "export level api")
+	if c := exportLevelClauseIn(ctx, mf.ContainerID, mf.ExportLevel); c != "" {
+		lines = append(lines, c)
 	}
 	if !mf.AllowConcurrentExecution {
 		line := "disallow concurrent execution"
@@ -1803,4 +1807,34 @@ func allDeclared(ids []model.ID, declared map[model.ID]bool) bool {
 		}
 	}
 	return true
+}
+
+// flowNotFound is the refusal of a describe that found no flow of the asked
+// kind. When the name is a flow of the other kind it says so: "microflow not
+// found" on a nanoflow was read as "the flow does not exist" (ako/mxcli#3178).
+func flowNotFound(ctx *ExecContext, h *ContainerHierarchy, kind string, name ast.QualifiedName) error {
+	inModule := func(container model.ID) bool { return h.GetModuleName(h.FindModuleID(container)) == name.Module }
+	other := ""
+	if kind == "microflow" {
+		if nfs, err := nanoflowsNamed(ctx.Backend, name.Name); err == nil {
+			for _, nf := range nfs {
+				if inModule(nf.ContainerID) {
+					other = "nanoflow"
+				}
+			}
+		}
+	} else {
+		if mfs, err := microflowsNamed(ctx, name.Name); err == nil {
+			for _, mf := range mfs {
+				if inModule(mf.ContainerID) {
+					other = "microflow"
+				}
+			}
+		}
+	}
+	if other == "" {
+		return mdlerrors.NewNotFound(kind, name.String())
+	}
+	return mdlerrors.NewNotFoundMsg(kind, name.String(),
+		fmt.Sprintf("%s not found: %s is a %s; use describe %s %s", kind, name.String(), other, other, name.String()))
 }

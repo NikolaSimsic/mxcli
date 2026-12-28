@@ -46,9 +46,15 @@ partial output behind. Mendix tooling itself refuses paths over 259 characters,
 so a project deeper than that is created but reported as one Studio Pro on
 Windows may not open.
 
+A three-part --version that is already installed (Studio Pro) or cached
+(~/.mxcli/mxbuild/{version}/) is used without contacting the Mendix CDN, so a
+project can be created offline. A release line (9.24) needs the CDN, which alone
+knows the newest patch.
+
 Examples:
   mxcli new MyApp
   mxcli new MyApp --version 11.8.0
+  mxcli new MyApp --version 9.24        # the newest published 9.24 patch
   mxcli new MyApp --version 10.24.0 --output-dir ./projects/my-app
   mxcli new MyApp --version 11.8.0 --theme none
   mxcli new MyApp --version 11.8.0 --layout none
@@ -107,17 +113,7 @@ Examples:
 		// resolved string is what the rest of the command must use — the
 		// postcondition below compares the created project's stamp against it,
 		// and mx stamps the four-part version.
-		if resolved, rerr := docker.ResolveCDNVersion(mendixVersion, runtime.GOARCH); rerr != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", rerr)
-			if avail := docker.CDNReleasesFor(majorMinorOf(mendixVersion), runtime.GOARCH); len(avail) > 0 {
-				fmt.Fprintf(os.Stderr, "  Published for %s: %s\n",
-					majorMinorOf(mendixVersion), strings.Join(avail[:minInt(len(avail), 8)], ", "))
-			}
-			os.Exit(1)
-		} else if resolved != mendixVersion {
-			fmt.Printf("Resolved Mendix %s to %s\n", mendixVersion, resolved)
-			mendixVersion = resolved
-		}
+		mendixVersion = resolveTypedVersion(mendixVersion)
 
 		// Step 1: Resolve mx binary.
 		// On Windows and macOS, Studio Pro ships a native mx binary — prefer it.
@@ -211,7 +207,7 @@ Examples:
 		if reader, err := openProjectReadOnly(mprPath); err == nil {
 			created := reader.ProjectVersion().ProductVersion
 			_ = reader.Disconnect()
-			if created != "" && created != mendixVersion {
+			if created != "" && !sameRelease(mendixVersion, created) {
 				fmt.Fprintf(os.Stderr,
 					"Error: requested Mendix %s but the created project is %s.\n",
 					mendixVersion, created)
@@ -222,6 +218,12 @@ Examples:
 				os.Exit(1)
 			}
 			fmt.Printf("  Mendix version: %s\n", created)
+			if created != "" {
+				// A three-part request settled by an installed Studio Pro 9/10
+				// yields a project stamped with the build number as well; the
+				// later steps use the version the project actually has.
+				mendixVersion = created
+			}
 		}
 
 		// Step 3: Default styling. A blank Atlas app is unmistakably a blank Atlas
@@ -333,8 +335,23 @@ Examples:
 		fmt.Println("  1. Open the project folder in VS Code")
 		fmt.Println("  2. Reopen in Dev Container when prompted")
 		fmt.Printf("  3. Run './mxcli -p %s' to start working\n", filepath.Base(mprPath))
+		fmt.Print(firstStudioProOpenNote)
 	},
 }
+
+// firstStudioProOpenNote says up front what the first Studio Pro open may do.
+// The template mx ships can be a one-time conversion behind the Studio Pro of
+// the same version: Studio Pro 11.16.1 appends UseMeToSetupNodeConversion and
+// adds a Projects$SetupSettings unit that `mx create-project` and `mx convert`
+// 11.16.1 never write (ako/mxcli#2467). Copying it into the project would mean
+// shadowing Studio Pro's template per version, so it is said, not done: that
+// first conversion is Studio Pro's, and committing it on its own keeps it out
+// of the diff of the first real change.
+const firstStudioProOpenNote = `
+Note: the first time Studio Pro opens this project it may convert it once
+(mx's template can be a conversion behind Studio Pro). Commit that conversion
+on its own, before other changes.
+`
 
 // reportFirstBuildFailure reports a failed first build and says whether it is
 // fatal to `mxcli new`.

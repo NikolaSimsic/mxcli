@@ -55,6 +55,13 @@ features:
       notes: "Measured, not taken from release notes (they agree: OQL comments are listed as introduced in 11.7.0). The same view entities, each with one comment between clauses, at the end of a line or as a block: mx check 10.24.25 and 11.6.6 report CE0174 \"Error(s) in OQL query: The '-' part is incomplete or incorrect\" on every one, with the comment-free control at 0 errors; 11.7.0 and 11.13.0 report 0 errors. UseOQLVersion2 was true on all four, so the setting is not the discriminator. ako/mxcli#1632"
 
   microflows:
+    parameter_optional:
+      # Studio Pro's "Required" checkbox on a microflow/nanoflow parameter,
+      # unticked: MicroflowParameterObject.IsRequired = false with its
+      # DefaultValue. Both properties are 10.17.0 (modelsdk/gen/microflows/
+      # version.go); below it every parameter is required (ako/mxcli#3046).
+      min_version: "11.0.0"
+      mdl: "CREATE MICROFLOW Module.Name ($P: Boolean optional default false) ..."
     basic:
       min_version: "10.0.0"
       mdl: "CREATE MICROFLOW Module.Name (...) BEGIN ... END"
@@ -154,6 +161,12 @@ features:
     basic:
       min_version: "10.0.0"
       mdl: "CREATE PAGE Module.Name (...) { ... }"
+    page_template_overview:
+      # Forms$OverviewPageTemplateType, introduced in 11.4.0
+      # (modelsdk/gen/pages/version.go); the Regular, Edit and Select kinds
+      # are as old as the page template (ako/mxcli#2579).
+      min_version: "11.4.0"
+      mdl: "CREATE PAGE TEMPLATE Module.Name (Layout: …, TemplateType: Overview) { ... }"
     page_parameters:
       min_version: "11.0.0"
       mdl: "CREATE PAGE Module.Name (Param: Type, ...) { ... }"
@@ -215,6 +228,16 @@ features:
       min_version: "9.21.0"
       mdl: "CREATE SNIPPET Module.Name (Params: ($P: Module.Entity)) { … }"
       notes: "Forms$SnippetParameter and Snippet.Parameters introduced in 9.21.0 (mendixmodelsdk 4.117.0). A snippet call writes a mapping only for a parameter the called snippet declares, so it cannot reach an older project (ako/mxcli#1811)."
+    snippet_parameter_primitive:
+      # A snippet parameter of a primitive type (String, Integer/Long, Decimal,
+      # Boolean, DateTime). Measured, not from the metamodel: storage has always
+      # allowed it (Forms$SnippetParameter.ParameterType is the polymorphic
+      # DataTypes$DataType), and the metamodel release notes record no change.
+      # The identical bytes fail CE0046 "Invalid data type '<caption>'." on
+      # mx 11.16.0 (and 11.13.0) and check clean on mx 11.17.0, which is the
+      # release that announces "Primitive Parameters Support for Snippets".
+      min_version: "11.17.0"
+      mdl: "CREATE SNIPPET Module.Name (Params: ($Label: String)) { … }"
 
   security:
     module_roles:
@@ -259,6 +282,10 @@ features:
       min_version: "9.24.0"
       mdl: "CREATE BUSINESS EVENT SERVICE Module.Name ..."
       notes: "BusinessEvents$BusinessEventService and its children introduced in 9.24.0 (mendixmodelsdk 4.117.0). mx 9.24.30 loads a service mxcli writes; its errors there are the content (the Business Events module, an attribute's length). Was 10.0.0 (ako/mxcli#1811)."
+    change_data_capture:
+      min_version: "11.10.0"
+      mdl: "CREATE CHANGE DATA CAPTURE SERVICE Module.Name (...) { ENTITY ... }"
+      notes: "ChangeDataCapture$EntityChangeDataCaptureService is 11.5.0 and EntityChangeSource.ExposedName/.Properties 11.9.0, but the Baseline mxcli writes (a ChangeDataCapture$VersionedEntityChangeDataCaptureService, with its Version and VersionedProperty children) is 11.10.0 — and the baseline is not optional: mxbuild reports CE1585 without one, and an ABSENT baseline makes mx check crash rather than report it (PROPOSAL_kafka_event_integration.md §6). So the floor for a service mxcli can write is 11.10.0, not 11.5.0."
     odata_client:
       min_version: "10.0.0"
     published_odata_service:
@@ -295,10 +322,28 @@ features:
       # definition, the 11.15 replacement for the collection (ako/mxcli#987).
       min_version: "11.15.0"
       mdl: "CREATE MESSAGE DEFINITION Module.Name FOR Module.Entity { ... }"
+    authentication_document:
+      # Authentication$Authentication (Mendix 11.18, beta): the document is in
+      # mendixmodelsdk's metamodel from 11.5 behind a beta flag, but only 11.18
+      # shows it in Studio Pro and only 11.18 is measured (ako/TestApp), so the
+      # write is gated here. Read on any version.
+      min_version: "11.18.0"
+      mdl: "CREATE AUTHENTICATION Module.Name basic ( Username: @M.User, Password: @M.Pass )"
+      notes: "Basic and OAuth 2.0 client credentials details; every value a String constant (ako/mxcli#3230)."
+    get_authentication_data:
+      # Authentication$GetAuthenticationDataAction (Mendix 11.18, beta). Not in
+      # the vendored metamodel; measured in ako/TestApp (11.18.0).
+      min_version: "11.18.0"
+      mdl: "$AuthenticationData = get authentication data Module.Document"
+      notes: "Returns a System.AuthenticationData object (11.18+ System module) (ako/mxcli#3230)."
     rest_client_authentication:
       min_version: "10.2.0"
       mdl: "authentication: basic (username: '…', password: '…')"
       notes: "Rest$BasicAuthenticationScheme and ConsumedRestService.AuthenticationScheme introduced in 10.2.0 (mendixmodelsdk 4.117.0; ako/mxcli#1811)."
+    rest_client_dynamic_base_url:
+      min_version: "10.17.0"
+      mdl: "BaseUrl: dynamic '…' and send rest request … with (baseUrl = …)"
+      notes: "Studio Pro's Dynamic base URL: ConsumedRestService.BaseUrlParameter holds a Rest$RestParameter, which is 10.17.0, as is the call's Microflows$RestParameterMapping (BaseUrlParameterMapping) (ako/mxcli#2971)."
     rest_client_operations:
       min_version: "10.4.0"
       mdl: "OPERATION Name ( method: get, path: '…', response: … )"
@@ -312,6 +357,19 @@ features:
       mdl: "CREATE DATABASE CONNECTION Module.Name ( … ) { QUERY Name ( Sql: '…' ) }"
       notes: "DatabaseConnector$DatabaseQuery is 9.22.0, but its QueryType, which mxcli writes for every query, and TableMappings are 10.12.0 (mendixmodelsdk 4.117.0); measured on stamped projects, the write refuses a connection with a query below 10.12 (ako/mxcli#1811)."
 
+  testing:
+    # Integrated testing (Mendix 11.18, public beta): the Testflow document and
+    # the Assert activity. Neither type is in mendixmodelsdk 4.117.0, so the
+    # write path's type floors do not know them -- these entries are the only
+    # version gate. Measured on ako/TestApp (11.18.0).
+    testflow:
+      min_version: "11.18.0"
+      mdl: "CREATE TESTFLOW Module.Name BEGIN ... END"
+      notes: "Microflows$Testflow: a void microflow body without security, concurrency or URL settings. Run with `mxcli test --testflows`."
+    assert:
+      min_version: "11.18.0"
+      mdl: "ASSERT $Total = 10 (FailureMessage: 'Expected 10, got {1}' with ({1} = toString($Total)));"
+      notes: "Microflows$AssertAction: ActualExpression plus a FailureMessageTemplate (Microflows$StringTemplate)."
   agent_documents:
     # Agent Editor documents (Model, Knowledge Base, Consumed MCP Service,
     # Agent). Studio Pro's agent editor is an extension and the documents are
@@ -412,6 +470,14 @@ features:
       min_version: "9.12.0"
       mdl: "WORKFLOW OPERATION RETRY $Wf; WORKFLOW OPERATION UNPAUSE $Wf;"
       notes: "Microflows$RetryOperation and UnpauseOperation introduced in 9.12.0, replacing ResumeOperation (9.3.0 to 9.11; mendixmodelsdk 4.117.0; ako/mxcli#1787)."
+    generate_jump_to_options:
+      min_version: "9.14.0"
+      mdl: "$Details = GENERATE JUMP TO OPTIONS $Wf;"
+      notes: "Microflows$GenerateJumpToOptionsAction introduced in 9.14.0 (mendixmodelsdk 4.117.0); its Workflow reference was deleted in 9.16.0 and mxcli writes the 9.16+ shape (ako/mxcli#2703)."
+    apply_jump_to_option:
+      min_version: "9.15.0"
+      mdl: "$Result = APPLY JUMP TO OPTION $Details;"
+      notes: "Microflows$ApplyJumpToOptionAction introduced in 9.15.0 (mendixmodelsdk 4.117.0; ako/mxcli#2703)."
     notify_workflow:
       min_version: "10.0.0"
       mdl: "$Notified = NOTIFY WORKFLOW $Wf TARGET Module.WF.WaitForApproval;"

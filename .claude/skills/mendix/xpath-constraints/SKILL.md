@@ -13,12 +13,12 @@ description: "XPath constraint syntax for MDL — retrieve WHERE clauses, page d
 | 28-34 | When to Use This Skill |
 | 35-87 | XPath vs Mendix Expressions |
 | 88-131 | Syntax Reference |
-| 132-309 | How a Constraint Is Laid Out on Disk |
-| 310-375 | Usage Contexts |
-| 376-415 | Enumeration Attributes |
-| 416-457 | Common Patterns |
-| 458-469 | Validation |
-| 470-479 | Troubleshooting |
+| 132-326 | How a Constraint Is Laid Out on Disk |
+| 327-392 | Usage Contexts |
+| 393-432 | Enumeration Attributes |
+| 433-474 | Common Patterns |
+| 475-486 | Validation |
+| 487-496 | Troubleshooting |
 
 <!-- /skill-index -->
 # XPath Constraints in MDL
@@ -228,6 +228,12 @@ where [Module.District_Region = $currentObject/Module.AreaPicker_Region]
 > and is CE0161 / **MDL-XPATH01**. In a widget data source `$currentObject` is the
 > enclosing data container's object; a page parameter (`$Picker/…`) works the same.
 
+> **A variable comparand is never a list** (CE0161, measured on 11.17.0). A
+> `list of` parameter, a `create list`, or a `filter`/`sort`/`union`/… result
+> compared whole — `[Mod.Order_Customer = $Customers]` — is **MDL-XPATH05**, in
+> a microflow and a nanoflow alike. Loop over the list and retrieve per item, or
+> compare one object (`$First = head($Customers);`) or a primitive.
+
 ### Nested Predicates
 
 Filter intermediate path steps with inline `[predicate]`:
@@ -256,10 +262,21 @@ where [IsActive = true()]
 where [Displayed = false()]
 ```
 
-Supported functions: `contains()`, `starts-with()`, `not()`, `true()`, `false()`
+Supported functions (measured clean on mx check 11.17.0; names are
+case-sensitive): `contains()`, `starts-with()`, `ends-with()`, `not()`,
+`true()`, `false()`, `string-length()`, `length()`, the aggregates `count()`,
+`avg()`, `sum()`, `min()`, `max()`, and `year-` / `month-` / `day-` / `hours-` /
+`minutes-` / `seconds-` / `quarter-` / `day-of-year-` / `weekday-` /
+`week-from-dateTime()`, plus `reversed()` as an association path step.
 
-The expression functions `startsWith()` / `endsWith()` are not XPath: in a
-constraint they are CE0161, and `check` reports them as **MDL091**. So is an
+**Any other function is CE0161, and `check` reports it as MDL091** — in a
+retrieve, a page data source and an access rule alike. That includes every
+Mendix expression function (`startsWith()`, `endsWith()`, `getKey()`,
+`addDays()`, `subtractDaysUTC()`, `toLowerCase()`, `round()`, …), XPath 2.0
+functions Mendix does not have (`lower-case()`, `concat()`, `substring()`, …),
+and a wrong letter case (`Contains()`, `week-from-datetime()`). In a microflow,
+compute the value into a variable first, then compare with the variable:
+`declare $Prev DateTime = subtractDaysUTC($Datum, 1);` and `[Datum = $Prev]`. So is an
 operator inside a function argument — `starts-with(Name, 'MS-' + $Key)` is
 CE0161 although `Name = 'X-' + $Key` is fine: compute the value into a variable
 first (`declare $P String = 'MS-' + $Key;`, then `starts-with(Name, $P)`). A member the

@@ -166,6 +166,11 @@ func footprint(q Querier, a brain.AnchorResult, mfModule map[string]string, g Ca
 				OR (r.RefKind = 'retrieve' AND EXISTS (SELECT 1 FROM entities e WHERE e.QualifiedName = '` + lit + `'
 					AND upper(COALESCE(e.EntityType, '')) LIKE '%VIEW%')))`
 	case "attribute", "association":
+		if strings.ToLower(a.Kind) == "attribute" {
+			if out, ok, err := calculatedFootprint(q, lit); ok || err != nil {
+				return out, true, err
+			}
+		}
 		out, err := refSources(q, `SELECT DISTINCT SourceName AS TargetName FROM refs WHERE SourceType = 'MICROFLOW' AND TargetName = '`+lit+`'`)
 		if err != nil || len(out) > 0 || strings.ToLower(a.Kind) != "attribute" {
 			return out, false, err
@@ -184,7 +189,50 @@ func footprint(q Querier, a brain.AnchorResult, mfModule map[string]string, g Ca
 		return nil, false, nil
 	}
 	out, err := refSources(q, sql)
-	return out, false, err
+	// The microflows a document runs do their work through their callees, as
+	// an anchored microflow does: give them the same same-module expansion,
+	// or a test that calls a REST handler's sub-microflow directly proves
+	// nothing (ako/mxcli#2504). The shared-helper cut applies afterwards.
+	return sameModuleClosure(out, mfModule, g), false, err
+}
+
+// sameModuleClosure is the given microflows plus what each calls, within the
+// calling microflow's own module.
+func sameModuleClosure(ms []string, mfModule map[string]string, g CallGraph) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, root := range ms {
+		mod := mfModule[root]
+		for _, m := range g.Closure([]string{root}) {
+			if (m == root || mfModule[m] == mod) && !seen[m] {
+				seen[m] = true
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// calculatedFootprint is a calculated attribute's footprint: its entity's
+// calculation microflows, which the runtime runs and no flow calls, and the
+// microflows that retrieve the entity — the runtime calculates the attribute
+// when the object is retrieved. Approximate by nature (ako/mxcli#2504). ok is
+// false for an attribute that is not calculated.
+func calculatedFootprint(q Querier, attr string) ([]string, bool, error) {
+	i := strings.LastIndexByte(attr, '.')
+	if i <= 0 {
+		return nil, false, nil
+	}
+	entity, name := attr[:i], attr[i+1:]
+	rs, err := rows(q, `SELECT COALESCE(IsCalculated, 0) AS C FROM attributes WHERE EntityQualifiedName = '`+entity+`' AND Name = '`+name+`'`)
+	if err != nil || len(rs) == 0 || (rs[0]["C"] != "1" && !strings.EqualFold(rs[0]["C"], "true")) {
+		return nil, false, err
+	}
+	out, err := refSources(q, `SELECT DISTINCT TargetName FROM refs WHERE SourceName = '`+entity+`' AND RefKind = 'calculate' AND TargetType = 'MICROFLOW'
+		UNION SELECT DISTINCT SourceName AS TargetName FROM refs WHERE SourceType = 'MICROFLOW' AND TargetName = '`+entity+`' AND RefKind = 'retrieve'
+		UNION SELECT DISTINCT SourceName AS TargetName FROM refs WHERE SourceType = 'MICROFLOW' AND TargetName = '`+attr+`'`)
+	sort.Strings(out)
+	return out, true, err
 }
 
 func refSources(q Querier, sql string) ([]string, error) {
@@ -438,6 +486,15 @@ func namesAnchoredPage(pages []string, anchors []brain.AnchorResult) bool {
 	return false
 }
 
+func hasPageAnchor(anchors []brain.AnchorResult) bool {
+	for _, a := range anchors {
+		if strings.EqualFold(a.Kind, "page") {
+			return true
+		}
+	}
+	return false
+}
+
 func sharesAnchor(anchors []string, req []brain.AnchorResult) bool {
 	for _, a := range anchors {
 		an := "@" + strings.TrimPrefix(a, "@")
@@ -460,7 +517,7 @@ func citesID(e brain.Entry, id string) bool {
 var TraceabilityMethod = []string{
 	"Requirements, decisions and open questions are read from the project brain (`docs/brain/`) with `brain list`; each requirement's anchor resolutions come from the same check `brain plan` uses, so \"built\" is defined in one place.",
 	"Status is derived, never ticked off: built when every anchor resolves in the model; not built when one does not; not traceable without anchors; partial or changed when a decision says ``Partly meets requirement `<id>`: …`` or ``Changes requirement `<id>`: …`` (validated by `brain check`).",
-	"Footprint: the microflows that implement a requirement — an anchored microflow plus its same-module callees; microflows a page, workflow, scheduled event or published service anchor calls; microflows that write an anchored entity or retrieve an anchored view entity; microflows that use an anchored attribute or association. Helpers with more than three callers are left out.",
+	"Footprint: the microflows that implement a requirement — an anchored microflow plus its same-module callees; microflows a page, workflow, scheduled event or published service anchor calls, plus their same-module callees; microflows that write an anchored entity or retrieve an anchored view entity; microflows that use an anchored attribute or association. A calculated attribute's footprint is its entity's calculation microflows and the microflows that retrieve the entity, since the runtime calculates it on retrieval (approximate). Helpers with more than three callers are left out.",
 	"A microflow test proves a requirement when what it calls, with their call closure, touches the footprint. A journey proves it when a footprint microflow appears in its spans, or its log names an anchored page.",
 	"Decisions bear on a requirement when they share an anchor (module anchors excluded) or cite its id; open questions also when filed on its slice.",
 	"Milestones come from the plan: a slice's frontmatter (`milestone:`), or a requirement's ``Milestone: `<name>` `` line (`mxcli brain milestone`); without any, each slice is a milestone. They are ordered by first appearance, walking the slices in name order.",
@@ -469,7 +526,7 @@ var TraceabilityMethod = []string{
 var TraceabilityLimits = []string{
 	"A requirement appears only once it is captured in the brain. A PRD item nobody captured is invisible here — the report pushes the brain to be complete, it does not read the PRD.",
 	"\"Built\" means its anchors exist, not that they do what was asked; that is what the tests column and the decisions are for.",
-	"Pages whose data comes only from database data sources run no microflow, so spans cannot show a journey reaching them unless the journey log names the page.",
+	"Pages whose data comes only from database data sources run no microflow, so spans cannot show a journey reaching them unless a journey-log record lists the page in `pages`.",
 	"Footprints miss microflows reached only from Java actions (ako/mxcli#1819) and nanoflows.",
 }
 
@@ -502,10 +559,10 @@ func RenderTraceability(env *Envelope, ann *Annotations) (Doc, error) {
 	doc := Doc{Title: "Requirements traceability", Subtitle: "Each requirement: built, partial or changed, what implements it and what proves it"}
 	doc.Stats = []Stat{
 		{Label: "requirements", Value: fmt.Sprint(total)},
-		{Label: "built", Value: fmt.Sprint(count[StatusBuilt]), Note: pct(count[StatusBuilt], total)},
+		{Label: "built", Value: fmt.Sprint(count[StatusBuilt]), Note: pct(count[StatusBuilt], total), Status: statusIf(false, count[StatusBuilt] < total)},
 		{Label: "partial / changed", Value: fmt.Sprintf("%d / %d", count[StatusPartial], count[StatusChanged])},
-		{Label: "not built / not traceable", Value: fmt.Sprintf("%d / %d", count[StatusNotBuilt], count[StatusNotTraceable])},
-		{Label: "built but untested", Value: fmt.Sprint(len(untested))},
+		{Label: "not built / not traceable", Value: fmt.Sprintf("%d / %d", count[StatusNotBuilt], count[StatusNotTraceable]), Status: statusIf(count[StatusNotBuilt] > 0, count[StatusNotTraceable] > 0)},
+		{Label: "built but untested", Value: fmt.Sprint(len(untested)), Status: statusIf(false, len(untested) > 0)},
 	}
 	var pre []Block
 	if d.ModelAbsent {
@@ -519,6 +576,12 @@ func RenderTraceability(env *Envelope, ann *Annotations) (Doc, error) {
 	}
 	if len(pre) > 0 {
 		doc.Sections = append(doc.Sections, Section{ID: "inputs", Title: "Inputs", Blocks: pre})
+	}
+	doc.Sections = append(doc.Sections, traceGlance(d))
+	if all := everyRequirement(d); len(all.Rows) > 0 {
+		doc.Sections = append(doc.Sections, Section{ID: "all", Title: "Every requirement",
+			Intro:  "One row per requirement, across milestones and epics, with what proves it. The sections after it give each milestone's requirements in full: what implements them, the decisions and the open questions.",
+			Blocks: []Block{all}})
 	}
 	for i, m := range d.Milestones {
 		t := Table{Columns: []string{"Requirement", "Status", "Implemented by", "Tests", "Journeys", "Decisions", "Open questions"}}
@@ -557,6 +620,58 @@ func RenderTraceability(env *Envelope, ann *Annotations) (Doc, error) {
 	}
 	doc.Sections = append(doc.Sections, Section{ID: "gap-questions", Title: "Open questions that affect a requirement", Blocks: []Block{bulletsOrNone(qs)}})
 	return Frame(env, ann, doc), nil
+}
+
+// traceGlance is the page's overview (ako/mxcli#2443): per milestone and per
+// slice (an epic), how many requirements are built and proven, built but not
+// reached by a test or journey, partly built or changed, or not built.
+func traceGlance(d TraceabilityData) Section {
+	legend := []StackKey{{"built, proven", "good"}, {"built, untested", "s1"}, {"partial or changed", "warn"}, {"not built or not traceable", "bad"}}
+	bucket := func(r TraceRequirement) int {
+		switch r.Status {
+		case StatusBuilt:
+			if len(r.Tests)+len(r.Journeys) > 0 {
+				return 0
+			}
+			return 1
+		case StatusPartial, StatusChanged:
+			return 2
+		}
+		return 3
+	}
+	row := func(label string, rs []TraceRequirement) StackRow {
+		parts := make([]int, 4)
+		for _, r := range rs {
+			parts[bucket(r)]++
+		}
+		return StackRow{Label: label, Parts: parts, Value: fmt.Sprintf("%d/%d built", parts[0]+parts[1], len(rs))}
+	}
+	ms := Stacked{Caption: "Per milestone", Legend: legend}
+	bySlice := map[string][]TraceRequirement{}
+	var slices []string
+	for _, m := range d.Milestones {
+		ms.Rows = append(ms.Rows, row(m.Name, m.Requirements))
+		for _, r := range m.Requirements {
+			if _, ok := bySlice[r.Slice]; !ok {
+				slices = append(slices, r.Slice)
+			}
+			bySlice[r.Slice] = append(bySlice[r.Slice], r)
+		}
+	}
+	sort.Strings(slices)
+	ep := Stacked{Caption: "Per epic (plan slice)", Legend: legend}
+	for _, sl := range slices {
+		ep.Rows = append(ep.Rows, row(sl, bySlice[sl]))
+	}
+	blocks := []Block{ms}
+	if len(slices) > 1 && len(slices) != len(d.Milestones) {
+		blocks = append(blocks, ep)
+	}
+	intro := "Proven means a microflow test or a browser journey reaches what implements it."
+	if !d.HasTests && !d.HasJourneys {
+		intro = "No tests or journeys were read, so nothing counts as proven yet."
+	}
+	return Section{ID: "glance", Title: "At a glance", Intro: intro, Blocks: blocks}
 }
 
 func proofClass(r TraceRequirement) string {
@@ -603,4 +718,41 @@ func testsClass(r TraceRequirement) string {
 		}
 	}
 	return proofClass(r)
+}
+
+// everyRequirement is one table of every requirement (ako/mxcli#2443), short
+// enough to scan: where it sits, its status and what proves it.
+func everyRequirement(d TraceabilityData) Table {
+	t := Table{Columns: []string{"Requirement", "Status", "Proven by"}}
+	for _, m := range d.Milestones {
+		for _, r := range m.Requirements {
+			var proof []string
+			if n := len(r.Tests); n > 0 {
+				proof = append(proof, count(n, "test", "tests"))
+			}
+			if n := len(r.Journeys); n > 0 {
+				proof = append(proof, count(n, "journey", "journeys"))
+			}
+			p := strings.Join(proof, ", ")
+			switch {
+			case p != "":
+			case len(r.Footprint) == 0 && (r.Status == StatusBuilt || r.Status == StatusPartial || r.Status == StatusChanged):
+				// Nothing implements it in a microflow (UI only), so no test or
+				// journey can be seen to reach it: say so, rather than leave a
+				// plain "nothing" beside the highlighted ones.
+				p = "nothing to reach (no microflow implements it)"
+				if hasPageAnchor(r.Anchors) {
+					// A page fed by database data sources only: a journey
+					// that lists it proves it (ako/mxcli#2526).
+					p = "nothing to reach (no microflow implements it; a journey proves it by listing the page in its log's `pages`)"
+				}
+			default:
+				p = "nothing"
+			}
+			t.Rows = append(t.Rows, []string{fmt.Sprintf("`%s` %s", r.ID, r.Title), r.Status, p})
+			t.Classes = append(t.Classes, []string{"", statusClass(r.Status), proofClass(r)})
+			t.Groups = append(t.Groups, m.Name+" · "+nonEmpty(r.Slice, "no epic"))
+		}
+	}
+	return t
 }

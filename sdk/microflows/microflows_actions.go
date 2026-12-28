@@ -642,6 +642,95 @@ type DownloadFileAction struct {
 
 func (DownloadFileAction) isMicroflowAction() {}
 
+// MLModelCallAction calls a machine learning model through its ML model
+// mapping document (Studio Pro's "Call ML model"; Microflows$MLModelCallAction,
+// 9.18+): the mapping's input entity object goes in, an object of its output
+// entity comes out (ako/mxcli#2623).
+type MLModelCallAction struct {
+	model.BaseElement
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	MappingDocument   string            `json:"mlMappingDocument"` // qualified name of the MLMappings$MLMappingDocument
+	InputVariable     string            `json:"inputVariableName"`
+	OutputVariable    string            `json:"variableName"`
+}
+
+func (MLModelCallAction) isMicroflowAction() {}
+
+// CounterMeterAction increments a metrics counter by Value (Studio Pro's
+// "Counter"; Microflows$CounterMeterAction, 9.5+). Name, Value and the tag keys
+// and values are Mendix expressions.
+type CounterMeterAction struct {
+	model.BaseElement
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	Name              string            `json:"name"`
+	Description       string            `json:"description,omitempty"`
+	Value             string            `json:"value"`
+	Tags              []*MeterTag       `json:"tags,omitempty"`
+}
+
+func (CounterMeterAction) isMicroflowAction() {}
+
+// IncrementCounterMeterAction increments a metrics counter by one (Studio Pro's
+// "Increment Counter"; Microflows$IncrementCounterMeterAction, 9.5+).
+type IncrementCounterMeterAction struct {
+	model.BaseElement
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	Name              string            `json:"name"`
+	Description       string            `json:"description,omitempty"`
+	Tags              []*MeterTag       `json:"tags,omitempty"`
+}
+
+func (IncrementCounterMeterAction) isMicroflowAction() {}
+
+// GaugeMeterAction sets a metrics gauge to Value (Studio Pro's "Gauge";
+// Microflows$GaugeMeterAction, 9.5+).
+type GaugeMeterAction struct {
+	model.BaseElement
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	Name              string            `json:"name"`
+	Description       string            `json:"description,omitempty"`
+	Value             string            `json:"value"`
+	Tags              []*MeterTag       `json:"tags,omitempty"`
+}
+
+func (GaugeMeterAction) isMicroflowAction() {}
+
+// AssertAction is the Mendix 11.18 Assert activity (Microflows$AssertAction),
+// the check a testflow reports to the runtime's test runner. Expression is the
+// boolean ActualExpression; FailureMessage is the FailureMessageTemplate, a
+// Microflows$StringTemplate like a log message's.
+type AssertAction struct {
+	model.BaseElement
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	Expression        string            `json:"expression"`
+	FailureMessage    EmailTemplate     `json:"failureMessage"`
+}
+
+func (AssertAction) isMicroflowAction() {}
+
+// GetAuthenticationDataAction is the Mendix 11.18 Get Authentication Data
+// activity (Authentication$GetAuthenticationDataAction — in the Authentication
+// domain, not Microflows$). It reads an authentication document at runtime
+// into an object of System.AuthenticationData. The generated metamodel has no
+// type for it, so the backend reads and writes its keys directly.
+type GetAuthenticationDataAction struct {
+	model.BaseElement
+	// Authentication is the document's qualified name (a by-name reference).
+	Authentication    string            `json:"authentication"`
+	OutputVariable    string            `json:"outputVariable"`
+	ErrorHandlingType ErrorHandlingType `json:"errorHandlingType,omitempty"`
+}
+
+func (GetAuthenticationDataAction) isMicroflowAction() {}
+
+// MeterTag is one tag of a metrics activity (Microflows$MeterTagMapping). Key
+// and Value are both Mendix expressions: Studio Pro stores `'region'`, quoted.
+type MeterTag struct {
+	model.BaseElement
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 // EmailSecurityType is the transport security of a Send Email action's SMTP
 // connection. Values are the Mendix Model SDK's `SecurityType` enum.
 type EmailSecurityType string
@@ -914,6 +1003,16 @@ type MicroflowParameterValue struct {
 
 func (MicroflowParameterValue) isCodeActionParameterValue() {}
 
+// NanoflowParameterValue is a nanoflow reference passed to a JavaScript
+// action's Nanoflow-typed parameter (Nanoflows$NanoflowParameterValue). An
+// empty Nanoflow is Studio Pro's "(none)" (ako/mxcli#2450).
+type NanoflowParameterValue struct {
+	model.BaseElement
+	Nanoflow string `json:"nanoflow,omitempty"` // BY_NAME_REFERENCE: qualified nanoflow name
+}
+
+func (NanoflowParameterValue) isCodeActionParameterValue() {}
+
 // EntityTypeCodeActionParameterValue is an entity type passed at a call site for a type parameter.
 type EntityTypeCodeActionParameterValue struct {
 	model.BaseElement
@@ -1076,6 +1175,10 @@ type RestOperationCallAction struct {
 	BodyVariable           *RestBodyVar                 `json:"bodyVariable,omitempty"`           // null or nested object
 	ParameterMappings      []*RestParameterMapping      `json:"parameterMappings,omitempty"`      // path parameter bindings
 	QueryParameterMappings []*RestQueryParameterMapping `json:"queryParameterMappings,omitempty"` // query parameter bindings
+	// BaseUrlParameterMapping sets the base URL of a service whose base URL is
+	// Dynamic (its BaseUrlParameter): Parameter is Module.Service.baseUrl
+	// (ako/mxcli#2971). Nil is BSON null.
+	BaseUrlParameterMapping *RestParameterMapping `json:"baseUrlParameterMapping,omitempty"`
 }
 
 // RestParameterMapping maps an operation path parameter to a Mendix expression.
@@ -1448,6 +1551,29 @@ type GetWorkflowActivityRecordsAction struct {
 
 func (GetWorkflowActivityRecordsAction) isMicroflowAction() {}
 
+// GenerateJumpToOptionsAction builds the jump-to options of a workflow
+// instance: a System.WorkflowJumpToDetails object listing the activities the
+// workflow can be moved to (Mendix 9.14+, ako/mxcli#2703).
+type GenerateJumpToOptionsAction struct {
+	model.BaseElement
+	ErrorHandlingType  ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	OutputVariableName string            `json:"outputVariableName,omitempty"`
+	WorkflowVariable   string            `json:"workflowVariable,omitempty"`
+}
+
+func (GenerateJumpToOptionsAction) isMicroflowAction() {}
+
+// ApplyJumpToOptionAction moves a workflow instance to the activity chosen in
+// a System.WorkflowJumpToDetails object (Mendix 9.15+, ako/mxcli#2703).
+type ApplyJumpToOptionAction struct {
+	model.BaseElement
+	ErrorHandlingType             ErrorHandlingType `json:"errorHandlingType,omitempty"`
+	OutputVariableName            string            `json:"outputVariableName,omitempty"`
+	WorkflowJumpToDetailsVariable string            `json:"workflowJumpToDetailsVariable,omitempty"`
+}
+
+func (ApplyJumpToOptionAction) isMicroflowAction() {}
+
 // WorkflowOperationAction performs a workflow operation.
 type WorkflowOperationAction struct {
 	model.BaseElement
@@ -1462,11 +1588,14 @@ type WorkflowOperation interface {
 	isWorkflowOperation()
 }
 
-// AbortOperation aborts a workflow with a reason.
+// AbortOperation aborts a workflow with a reason. The reason is a
+// Microflows$StringTemplate: Reason is its text, with {n} placeholders, and
+// ReasonParameters holds the expression for each {n}, in order.
 type AbortOperation struct {
 	model.BaseElement
-	Reason           string `json:"reason,omitempty"`
-	WorkflowVariable string `json:"workflowVariable,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	ReasonParameters []string `json:"reasonParameters,omitempty"`
+	WorkflowVariable string   `json:"workflowVariable,omitempty"`
 }
 
 func (AbortOperation) isWorkflowOperation() {}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/linter"
+	"github.com/mendixlabs/mxcli/mdl/types"
 )
 
 // versionGate is one feature a statement needs from the project's Mendix
@@ -149,7 +150,11 @@ func statementCaseGates(stmt ast.Statement) []versionGate {
 		}
 		return append(gates, flowReturnsGates(s)...)
 	case *ast.CreateSnippetStmtV3, *ast.AlterPageStmt:
-		return flowReturnsGates(s)
+		return append(snippetPrimitiveParameterGates(s), flowReturnsGates(s)...)
+	case *ast.CreateAuthenticationStmt:
+		return []versionGate{authenticationDocumentGate}
+	case *ast.CreateTestflowStmt:
+		return append([]versionGate{testflowGate}, microflowBodyGates(nil, s.Body)...)
 	case *ast.CreateMicroflowStmt:
 		gates := microflowBodyGates(s.Parameters, s.Body)
 		// Deep links are Mendix 10.6+. Gated on the clause being STATED, not on
@@ -333,6 +338,17 @@ func microflowBodyGates(params []ast.MicroflowParam, body []ast.MicroflowStateme
 		gates = append(gates, versionGate{"microflows", "send_email", "send email",
 			"use the Email Connector module, or upgrade the project to 11.13+"})
 	}
+	// ASSERT writes Microflows$AssertAction (11.18). The type floors come from
+	// mendixmodelsdk 4.117.0, which predates it, so the write path would not
+	// refuse it below 11.18: this gate is the only one.
+	if bodyContains(body, func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.AssertStmt); return ok }) {
+		gates = append(gates, assertGate)
+	}
+	// GET AUTHENTICATION DATA writes Authentication$GetAuthenticationDataAction
+	// (11.18), which no vendored metamodel has: this gate is the only one.
+	if bodyContains(body, func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.GetAuthenticationDataStmt); return ok }) {
+		gates = append(gates, getAuthenticationDataGate)
+	}
 	if bodyContains(body, selectsWorkflowDefinition) {
 		gates = append(gates, workflowDefinitionSelectionGate)
 	}
@@ -402,6 +418,18 @@ var workflowActionGates = []typeGate{
 			"this version has no Microflows$NotifyWorkflowAction, nor the wait for notification it resumes: upgrade the project"},
 		types: []string{"Microflows$NotifyWorkflowAction"},
 		match: func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.NotifyWorkflowStmt); return ok },
+	},
+	{
+		versionGate: versionGate{"workflows", "apply_jump_to_option", "apply jump to option",
+			"this version has no Microflows$ApplyJumpToOptionAction: upgrade the project"},
+		types: []string{"Microflows$ApplyJumpToOptionAction"},
+		match: func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.ApplyJumpToOptionStmt); return ok },
+	},
+	{
+		versionGate: versionGate{"workflows", "generate_jump_to_options", "generate jump to options",
+			"this version has no Microflows$GenerateJumpToOptionsAction: upgrade the project"},
+		types: []string{"Microflows$GenerateJumpToOptionsAction"},
+		match: func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.GenerateJumpToOptionsStmt); return ok },
 	},
 	workflowOperationGate("retry", "Microflows$RetryOperation", "workflow_operation_retry_unpause", resumeOperationHint),
 	workflowOperationGate("unpause", "Microflows$UnpauseOperation", "workflow_operation_retry_unpause", resumeOperationHint),
@@ -534,6 +562,48 @@ func userTaskGates(activities []ast.WorkflowActivityNode) []versionGate {
 	return gates
 }
 
+// snippetPrimitiveParameterGate is the floor of a primitive-typed snippet
+// parameter: 11.17, measured (types.SnippetParameterTypeRule). The builder and
+// `alter snippet … add parameters` apply it again, so `exec --no-check` cannot
+// write what mxbuild below 11.17 rejects with CE0046.
+func snippetPrimitiveParameterGate(p ast.PageParameter) versionGate {
+	caption := types.SnippetParameterTypeRule(pageParamBSONType(p.Type))
+	if enum := paramEnumerationName(p.Type); enum != "" {
+		caption += " " + enum
+	}
+	return versionGate{"pages", "snippet_parameter_primitive",
+		fmt.Sprintf("a primitive snippet parameter ($%s: %s)", p.Name, paramTypeSourceName(p.Type)),
+		fmt.Sprintf("below 11.17 mxbuild rejects a primitive snippet parameter with CE0046 (\"Invalid data type '%s'.\"): "+
+			"pass the value on an object — declare `$%s: <Module>.<Entity>` and read the member inside the snippet — "+
+			"keep the primitive on the calling page, or upgrade the project", caption, p.Name)}
+}
+
+// snippetPrimitiveParameterGates is the gate of the first primitive parameter
+// a create snippet or `alter snippet … add parameters` declares; one is enough
+// to name the floor.
+func snippetPrimitiveParameterGates(stmt ast.Statement) []versionGate {
+	var params []ast.PageParameter
+	switch s := stmt.(type) {
+	case *ast.CreateSnippetStmtV3:
+		params = s.Parameters
+	case *ast.AlterPageStmt:
+		if !strings.EqualFold(s.ContainerType, "snippet") {
+			return nil
+		}
+		for _, op := range s.Operations {
+			if add, ok := op.(*ast.AddParameterOp); ok {
+				params = append(params, add.Parameter)
+			}
+		}
+	}
+	for _, p := range params {
+		if pageParamBSONType(p.Type) != "" {
+			return []versionGate{snippetPrimitiveParameterGate(p)}
+		}
+	}
+	return nil
+}
+
 // The floors of a flow call's `returns ( … )` mappings (ako/mxcli#977). The
 // builder applies the same two, for the widgets this walk cannot see (a
 // fragment's, expanded at build time).
@@ -616,6 +686,25 @@ var (
 // catches an older project: the documents are custom blobs, so mxbuild does not
 // validate them and the build stays green while Studio Pro cannot open the
 // result.
+// getAuthenticationDataGate refuses the Get Authentication Data activity on a
+// project older than 11.18 (ako/mxcli#3230).
+var getAuthenticationDataGate = versionGate{"integration", "get_authentication_data", "get authentication data",
+	"Get Authentication Data is Mendix 11.18+ (beta): upgrade the project"}
+
+// authenticationDocumentGate refuses an authentication document on a project
+// older than 11.18, the one version it is measured on (ako/mxcli#3230).
+var authenticationDocumentGate = versionGate{"integration", "authentication_document", "create authentication",
+	"authentication documents are Mendix 11.18+ (beta): upgrade the project, or put the credentials on the activity"}
+
+// assertGate and testflowGate refuse the 11.18 integrated-testing statements
+// on an older project.
+var (
+	assertGate = versionGate{"testing", "assert", "assert",
+		"the Assert activity is Mendix 11.18+: upgrade the project, or test with a .test.mdl file (mxcli test)"}
+	testflowGate = versionGate{"testing", "testflow", "create testflow",
+		"testflows are Mendix 11.18+: upgrade the project, or test with a .test.mdl file (mxcli test)"}
+)
+
 func agentDocumentGate(name, statement string) versionGate {
 	return versionGate{"agent_documents", name, statement,
 		"upgrade your project to Mendix 11.9+ and install the AgentEditorCommons module"}
@@ -690,7 +779,9 @@ func checkVersionGates(ctx *ExecContext, stmt ast.Statement) error {
 // they reach it, after the statements before it. `mxcli check -p` and exec's
 // pre-flight run it, so both refuse the script before anything is written.
 func (e *Executor) CheckVersionGates(prog *ast.Program) []linter.Violation {
-	return versionGateViolations(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return versionGateViolations(ctx, prog)
 }
 
 func versionGateViolations(ctx *ExecContext, prog *ast.Program) []linter.Violation {

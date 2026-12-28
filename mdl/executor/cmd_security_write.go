@@ -197,12 +197,11 @@ func execDropModuleRole(ctx *ExecContext, s *ast.DropModuleRoleStmt) error {
 
 	// Cascade: remove role from user roles in ProjectSecurity
 	if ps, err := ctx.Backend.GetProjectSecurity(); err == nil {
+		before := userRolesWithProjectModuleRoles(ps)
 		if n, err := ctx.Backend.RemoveModuleRoleFromAllUserRoles(ps.ID, qualifiedRole); err == nil && n > 0 {
 			fmt.Fprintf(ctx.Output, "Removed %s from %d user role(s)\n", qualifiedRole, n)
 		}
-		if err := pruneInvalidUserRoles(ctx, ps); err != nil {
-			return mdlerrors.NewBackend("cleanup invalid user roles", err)
-		}
+		warnUserRolesLeftWithOnlySystemRoles(ctx, before)
 	}
 
 	// Finally, remove the role itself
@@ -383,6 +382,10 @@ func execDropUserRole(ctx *ExecContext, s *ast.DropUserRoleStmt) error {
 	if len(holders) > 0 {
 		return mdlerrors.NewValidation(demoUserRoleDropRefusal(s.Name, holders))
 	}
+	// An XPath token naming the role (CE1613 at each constraint, ako/mxcli#2529).
+	if users := userRoleTokenUsers(ctx, s.Name); len(users) > 0 {
+		return mdlerrors.NewValidation(userRoleTokenDropRefusal(s.Name, users))
+	}
 
 	if err := ctx.Backend.RemoveUserRole(ps.ID, s.Name); err != nil {
 		return mdlerrors.NewBackend("drop user role", err)
@@ -477,13 +480,23 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 		roleNames = append(roleNames, role.Module+"."+role.Name)
 	}
 
+	// The associations this entity's rule carries, enumerated once: the member
+	// list may name one qualified, and the MemberAccess entries below are built
+	// from the same set.
+	entityQN := module.Name + "." + s.Entity.Name
+	ruleAssocs := accessRuleAssociations(ctx, module.Name, dm, entity, entityQN)
+	grantedRights, err := resolveQualifiedAccessMembers(s.Rights, entityQN, ruleAssociationRefs(ruleAssocs))
+	if err != nil {
+		return err
+	}
+
 	// Parse access rights from the statement.
 	// Note: Mendix has no AllowRead/AllowWrite properties on AccessRule.
 	// Read/write access is determined by DefaultMemberAccessRights and MemberAccesses.
 	allowCreate, allowDelete := false, false
 	defaultMemberAccess := "None"
 	var readMembers, writeMembers []string // nil = all (wildcard)
-	for _, right := range s.Rights {
+	for _, right := range grantedRights {
 		switch right.Type {
 		case ast.EntityAccessCreate:
 			allowCreate = true
@@ -524,7 +537,6 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 	// reported CE0066 (mendixlabs/mxcli#758). Each reference is qualified against
 	// the entity that DECLARES the member; qualifying an inherited one against this
 	// entity is CE1613 "The selected attribute no longer exists".
-	entityQN := module.Name + "." + s.Entity.Name
 	members := EntityMembers(ctx, entityQN)
 	grantedMembers := map[string]bool{}
 	for _, mem := range members {
@@ -594,7 +606,7 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 	}
 	// The enumeration lives in accessRuleAssociations so REVOKE resolves member
 	// names against exactly the set GRANT writes (mendixlabs/mxcli#1225).
-	for _, a := range accessRuleAssociations(ctx, module.Name, dm, entity, entityQN) {
+	for _, a := range ruleAssocs {
 		if a.inherited && grantedMembers[a.Name] {
 			continue // an association of this entity's own shadows it
 		}
@@ -608,8 +620,8 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 	// or a member of another entity.
 	if unknown := unmatchedGrantMembers(readMembers, writeMembers, grantedMembers); len(unknown) > 0 {
 		return mdlerrors.NewValidationf(
-			"entity %s has no member(s) %s; grant only names members of the entity or of an entity it inherits from",
-			entityQN, strings.Join(unknown, ", "))
+			"entity %s has no member(s) %s; grant only names members of the entity or of an entity it inherits from%s%s",
+			entityQN, strings.Join(unknown, ", "), withQualifiedMemberHint(unknown), grantUserEntityHint(ctx, nil, entityQN, unknown))
 	}
 
 	// No MemberAccess is written for System.owner / System.changedBy. They are
@@ -650,7 +662,7 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 		reconciled = fmt.Sprintf("Reconciled %d access rule(s) in module %s\n", count, module.Name)
 	}
 
-	ctx.trackModifiedDomainModel(module.ID, module.Name)
+	ctx.trackModifiedDomainModel(module)
 	text := reconciled + fmt.Sprintf("Granted access on %s.%s to %s\n", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "))
 	if !ctx.Quiet {
 		text += formatAccessRuleResult(ctx, s.Entity.Module, s.Entity.Name, roleNames, xpathConstraint, false)
@@ -660,7 +672,7 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 		unchanged: fmt.Sprintf("entity access: %s.%s (%s)", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", ")),
 	})
 	// Printed on a re-run too: an unchanged write leaves the overlap in place.
-	if w := grantOverlapWarning(entityQN, entity.AccessRules, roleNames, xpathConstraint); w != "" {
+	if w := grantOverlapWarning(entityQN, entity.AccessRules, roleNames, xpathConstraint, grantRights(s.Rights)); w != "" {
 		ctx.reportAccessRule(heldReport{notice: true, text: w})
 	}
 	return nil
@@ -670,20 +682,24 @@ func execGrantEntityAccess(ctx *ExecContext, s *ast.GrantEntityAccessStmt) error
 // grant that, beside the rule it writes, hold a rule on the entity of the other
 // kind — one with no constraint beside a constrained grant, or a constrained one
 // beside an unconstrained grant. Access rules add up, so the constraint limits
-// nothing. rules are the entity's rules as they were before the grant.
-func grantOverlapWarning(entityQN string, rules []*domainmodel.AccessRule, roleNames []string, xpath string) string {
+// nothing — for the rights the unconstrained side already grants
+// (ako/mxcli#2792). rules are the entity's rules as they were before the grant;
+// rights is what the grant grants.
+func grantOverlapWarning(entityQN string, rules []*domainmodel.AccessRule, roleNames []string, xpath string, rights accessRights) string {
 	constrained := strings.TrimSpace(xpath) != ""
-	want := map[string]bool{}
-	for _, r := range roleNames {
-		want[r] = true
-	}
+	open, constr := storedRightsByRole(rules)
 	hit := map[string]bool{}
-	for _, rule := range rules {
-		if (strings.TrimSpace(rule.XPathConstraint) != "") == constrained {
+	for _, role := range roleNames {
+		if constrained {
+			if o, ok := open[role]; ok && o.covers(rights) {
+				hit[role] = true
+			}
 			continue
 		}
-		for _, role := range rule.ModuleRoleNames {
-			if want[role] {
+		if c, ok := constr[role]; ok {
+			o := open[role]
+			o.add(rights)
+			if o.covers(c) {
 				hit[role] = true
 			}
 		}
@@ -748,7 +764,7 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 
 	if len(s.Rights) > 0 {
 		// Partial revoke — downgrade specific rights
-		revocation := types.EntityAccessRevocation{}
+		revocation := types.EntityAccessRevocation{Where: s.Where}
 		// A member access is stored against the entity that DECLARES the
 		// member, so an inherited one is `System.FileDocument.HasContents`,
 		// not `Mod.Doc.HasContents`. Qualifying every name with this entity
@@ -763,10 +779,17 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 		for _, mem := range EntityMembers(ctx, entityQN) {
 			memberRef[mem.Name] = mem.Ref
 		}
-		for _, a := range accessRuleAssociations(ctx, module.Name, dm, entity, entityQN) {
+		ruleAssocs := accessRuleAssociations(ctx, module.Name, dm, entity, entityQN)
+		for _, a := range ruleAssocs {
 			if _, shadowed := memberRef[a.Name]; !shadowed {
 				memberRef[a.Name] = a.Ref
 			}
+		}
+		// `Module.Association` names the same member as the bare name, once
+		// its module is checked (RoosterV2 FINDINGS S1).
+		revokedRights, err := resolveQualifiedAccessMembers(s.Rights, entityQN, ruleAssociationRefs(ruleAssocs))
+		if err != nil {
+			return err
 		}
 		// An audit member is a real member with no MemberAccess of its own —
 		// naming one is accepted, and there is simply nothing to narrow.
@@ -782,7 +805,7 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 		// was the silent no-op of #1225. Refuse it as GRANT does (#758); a known
 		// member whose right is already gone stays the idempotent notice.
 		var readNamed, writeNamed []string
-		for _, right := range s.Rights {
+		for _, right := range revokedRights {
 			switch right.Type {
 			case ast.EntityAccessReadMembers:
 				readNamed = append(readNamed, right.Members...)
@@ -793,11 +816,11 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 		if unknown := unmatchedGrantMembers(readNamed, writeNamed, known); len(unknown) > 0 {
 			return mdlerrors.NewValidationf(
 				"entity %s has no member(s) %s; revoke only names members of the entity or of an entity it inherits from "+
-					"(an association is a member of the entity it goes FROM, unless it is owned by both)",
-				entityQN, strings.Join(unknown, ", "))
+					"(an association is a member of the entity it goes FROM, unless it is owned by both)%s",
+				entityQN, strings.Join(unknown, ", "), withQualifiedMemberHint(unknown))
 		}
 		qualify := func(m string) string { return memberRef[m] }
-		for _, right := range s.Rights {
+		for _, right := range revokedRights {
 			switch right.Type {
 			case ast.EntityAccessCreate:
 				revocation.RevokeCreate = true
@@ -828,16 +851,22 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 		if modified == 0 {
 			ctx.reportAccessRule(heldReport{notice: true, text: nothingToRevoke(s.Entity, roleNames)})
 		} else {
-			text := fmt.Sprintf("Revoked partial access on %s.%s from %s\n", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "))
+			text := fmt.Sprintf("Revoked partial access on %s.%s from %s%s\n", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "), whereSuffix(s.Where))
 			if !ctx.Quiet {
-				text += formatAccessRuleResult(ctx, s.Entity.Module, s.Entity.Name, roleNames, "", true)
+				// With a where, the rule narrowed is that one, not whichever
+				// rule of the roles comes first.
+				xpath := ""
+				if s.Where != nil {
+					xpath = *s.Where
+				}
+				text += formatAccessRuleResult(ctx, s.Entity.Module, s.Entity.Name, roleNames, xpath, s.Where == nil)
 			}
 			ctx.reportAccessRule(heldReport{text: text,
 				unchanged: fmt.Sprintf("entity access: %s.%s (%s)", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "))})
 		}
 	} else {
 		// Full revoke — remove entire access rule
-		modified, err := ctx.Backend.RemoveEntityAccessRule(dm.ID, s.Entity.Name, roleNames)
+		modified, err := ctx.Backend.RemoveEntityAccessRule(dm.ID, s.Entity.Name, roleNames, s.Where)
 		if err != nil {
 			return mdlerrors.NewBackend("revoke entity access", err)
 		}
@@ -845,15 +874,17 @@ func execRevokeEntityAccess(ctx *ExecContext, s *ast.RevokeEntityAccessStmt) err
 		if modified == 0 {
 			ctx.reportAccessRule(heldReport{notice: true, text: nothingToRevoke(s.Entity, roleNames)})
 		} else {
-			text := fmt.Sprintf("Revoked access on %s.%s from %s\n", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "))
-			if !ctx.Quiet {
+			text := fmt.Sprintf("Revoked access on %s.%s from %s%s\n", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "), whereSuffix(s.Where))
+			// With a where, only that rule went: the roles' other rules stay,
+			// so "no access" would be wrong.
+			if !ctx.Quiet && s.Where == nil {
 				text += "  Result: (no access)\n"
 			}
 			ctx.reportAccessRule(heldReport{text: text,
 				unchanged: fmt.Sprintf("entity access: %s.%s (%s)", s.Entity.Module, s.Entity.Name, strings.Join(roleNames, ", "))})
 		}
 	}
-	ctx.trackModifiedDomainModel(module.ID, module.Name)
+	ctx.trackModifiedDomainModel(module)
 	return nil
 }
 
@@ -2236,4 +2267,12 @@ func refuseSystemEntityGrant(moduleName, entityName string) error {
 // ako/mxcli#874), laid out for Studio Pro's editor.
 func accessRuleXPathConstraint(ctx *ExecContext, xpath, entity string) string {
 	return visitor.FormatXPathConstraint(storedModelXPathConstraint(ctx, xpath, entity))
+}
+
+// whereSuffix names the rule a revoke's `where [XPath]` picked, for its report.
+func whereSuffix(where *string) string {
+	if where == nil {
+		return ""
+	}
+	return " where " + *where
 }

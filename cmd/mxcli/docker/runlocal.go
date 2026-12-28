@@ -3,6 +3,7 @@
 package docker
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -203,7 +204,7 @@ func (o *LocalRunOptions) applyDefaults() {
 		o.AdminPort = 8090
 	}
 	if o.ServePort == 0 {
-		o.ServePort = 6543
+		o.ServePort = defaultServePort()
 	}
 	if o.AdminPass == "" {
 		o.AdminPass = defaultLocalAdminPass
@@ -551,6 +552,52 @@ func pingTCP(hostPort string, timeout time.Duration) error {
 	return nil
 }
 
+// defaultServePort is the `mxbuild --serve` port for a run that did not name
+// one, and the fix for a second app refusing to boot beside a first
+// (ako/mxcli#2384 M2).
+//
+// It is 6543 whenever 6543 is free, so the documented default, `run status` and
+// every example stay true. When something already answers there — in practice
+// another `mxcli run --local` — it is a free ephemeral port instead, because
+// nothing outside mxcli connects to this port: the handshake at
+// <project>/.mxcli/handshake.json publishes whichever port was chosen, and that
+// is how `mxcli test --attach` finds it (testrunner.Handshake.ServePort). An
+// attached serve already picks its port this way (freeLoopbackPort).
+//
+// So a second app boots without being told three port flags. The app and admin
+// ports keep refusing a collision, and should: those are the ones a person
+// opens in a browser, and adopting another app's runtime is what makes edits
+// appear to do nothing (checkTargetPortsFree). A build server cannot do that —
+// mxbuild --serve takes the project per request
+// (BuildRequest.ProjectFilePath), so it would build the right model — and the
+// one real hazard in sharing it, a second app on a DIFFERENT Mendix version
+// (serve is started pinned to one mxbuild and JDK, serveOptionsFor), is avoided
+// by taking a port of our own rather than by refusing.
+//
+// An explicit --serve-port is never moved: the caller asked for that port, and
+// checkTargetPortsFree still refuses when it is busy.
+func defaultServePort() int { return servePortOrFree(documentedServePort) }
+
+// documentedServePort is the serve port in the docs, the skills and every
+// example. A run keeps it whenever it can.
+const documentedServePort = 6543
+
+// servePortOrFree is defaultServePort over any documented port, so a test can
+// exercise it on a port it bound itself rather than on 6543, which a real run
+// on this machine may hold.
+func servePortOrFree(documented int) int {
+	if err := pingTCP(fmt.Sprintf("127.0.0.1:%d", documented), 500*time.Millisecond); err != nil {
+		return documented
+	}
+	if p, err := freeLoopbackPort(); err == nil {
+		return p
+	}
+	// Nothing free to offer: keep the documented port and let
+	// checkTargetPortsFree report it, which is a clear message rather than a
+	// silent adoption.
+	return documented
+}
+
 // checkTargetPortsFree refuses to boot when any of the loop's ports is already
 // answering, which almost always means a previous `mxcli run --local` (or a
 // stray mxbuild --serve / runtime) is still alive. Without this guard the boot
@@ -682,19 +729,86 @@ func themeSourceMTimeExcept(projectPath string, scaffold buildScaffold) time.Tim
 	return newest
 }
 
-// sourceMTime is the combined --watch change signal: the newer of the model
-// source (projectSourceMTime) and the theme source (themeSourceMTime). Either a
-// model edit or a theme edit re-triggers the build.
+// javaSourceStamps returns the mtime of every file of the app's *Java source*,
+// keyed by its project-relative slash path: the .java files under javasource/
+// and the .jar files under userlib/ and vendorlib/. These are what mxbuild
+// compiles and packages, and none of them is in the model: a Java action's body
+// lives only in javasource/<module>/actions/<Name>.java, and `create or modify
+// java action` that changes only the body leaves .mpr and mprcontents/ as they
+// were (write elision). Without this a body that failed to compile could be
+// fixed and never rebuilt — the watch loop kept the failed build until `run
+// restart` (RoosterV2 FINDINGS S11) — and a hand edit to a .java file was
+// never built at all.
+//
+// Left out: proxies/ folders and javasource/system/, which every build
+// regenerates from the model (a model change already triggers it, and an edit
+// there is overwritten).
+func javaSourceStamps(projectPath string) map[string]time.Time {
+	dir := filepath.Dir(projectPath)
+	out := map[string]time.Time{}
+	walk := func(sub, ext string) {
+		root := filepath.Join(dir, sub)
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if sub == "javasource" && (d.Name() == "proxies" || path == filepath.Join(root, "system")) {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if !strings.EqualFold(filepath.Ext(path), ext) {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			if rel, rerr := filepath.Rel(dir, path); rerr == nil {
+				out[filepath.ToSlash(rel)] = info.ModTime()
+			}
+			return nil
+		})
+	}
+	walk("javasource", ".java")
+	walk("userlib", ".jar")
+	walk("vendorlib", ".jar")
+	return out
+}
+
+// javaSourceMTimeExcept is the newest mtime of the Java source (see
+// javaSourceStamps), leaving out a file the build itself rewrote for as long as
+// it is no newer than that build (see buildScaffold.recordJava).
+func javaSourceMTimeExcept(projectPath string, scaffold buildScaffold) time.Time {
+	var newest time.Time
+	for rel, mt := range javaSourceStamps(projectPath) {
+		if builtAt, ok := scaffold[rel]; ok && !mt.After(builtAt) {
+			continue
+		}
+		if mt.After(newest) {
+			newest = mt
+		}
+	}
+	return newest
+}
+
+// sourceMTime is the combined --watch change signal: the newest of the model
+// source (projectSourceMTime), the theme source (themeSourceMTime) and the Java
+// source (javaSourceStamps). Any of them re-triggers the build.
 func sourceMTime(projectPath string) time.Time {
 	return sourceMTimeExcept(projectPath, nil)
 }
 
-// sourceMTimeExcept is sourceMTime without the theme scaffold a build wrote
-// (see buildScaffold): the watch loop's change signal.
+// sourceMTimeExcept is sourceMTime without what a build wrote itself (see
+// buildScaffold): the watch loop's change signal.
 func sourceMTimeExcept(projectPath string, scaffold buildScaffold) time.Time {
 	m := projectSourceMTime(projectPath)
 	if t := themeSourceMTimeExcept(projectPath, scaffold); t.After(m) {
-		return t
+		m = t
+	}
+	if t := javaSourceMTimeExcept(projectPath, scaffold); t.After(m) {
+		m = t
 	}
 	return m
 }
@@ -711,6 +825,10 @@ func sourceMTimeExcept(projectPath string, scaffold buildScaffold) time.Time {
 // (ako/mxcli#2033). Only a folder the build CREATED is counted, and only up to
 // the build's end, so an edit to an existing theme file during the build, or a
 // later edit to the new folder, still rebuilds.
+//
+// It also holds the Java source a build rewrote (see recordJava), keyed by
+// project-relative path ("javasource/…/X.java"); a theme entry is a bare
+// folder name, so the two never collide.
 type buildScaffold map[string]time.Time
 
 // themeModuleFolders lists the module folders under themesource/.
@@ -736,6 +854,102 @@ func (s buildScaffold) record(projectPath string, before map[string]bool, builtA
 		if !before[name] {
 			s[name] = builtAt
 		}
+	}
+}
+
+// javaSourceSnapshot is the Java source as a build found it: every file's
+// mtime (javaSourceStamps) and, for each .java file, a digest of the code its
+// author owns (userJavaCode).
+type javaSourceSnapshot struct {
+	stamps map[string]time.Time
+	code   map[string][sha256.Size]byte
+}
+
+// snapshotJavaSource reads the Java source at the start of a build.
+func snapshotJavaSource(projectPath string) javaSourceSnapshot {
+	snap := javaSourceSnapshot{stamps: javaSourceStamps(projectPath), code: map[string][sha256.Size]byte{}}
+	dir := filepath.Dir(projectPath)
+	for rel := range snap.stamps {
+		if d, ok := userJavaCodeDigest(filepath.Join(dir, filepath.FromSlash(rel))); ok {
+			snap.code[rel] = d
+		}
+	}
+	return snap
+}
+
+// javaUserSections are the regions of a Mendix-generated Java file that belong
+// to its author; mxbuild regenerates everything outside them.
+var javaUserSections = [][2]string{
+	{"// BEGIN USER CODE", "// END USER CODE"},
+	{"// BEGIN EXTRA CODE", "// END EXTRA CODE"},
+}
+
+// userJavaCode is the code of a .java file that its author owns: the text of
+// its USER CODE and EXTRA CODE sections, or the whole file when it has none (a
+// class mxbuild does not generate, which it never rewrites).
+func userJavaCode(src string) string {
+	var b strings.Builder
+	found := false
+	for _, sec := range javaUserSections {
+		rest := src
+		for {
+			i := strings.Index(rest, sec[0])
+			if i < 0 {
+				break
+			}
+			rest = rest[i+len(sec[0]):]
+			j := strings.Index(rest, sec[1])
+			if j < 0 {
+				break
+			}
+			found = true
+			b.WriteString(rest[:j])
+			b.WriteString("\x00")
+			rest = rest[j+len(sec[1]):]
+		}
+	}
+	if !found {
+		return src
+	}
+	return b.String()
+}
+
+func userJavaCodeDigest(path string) ([sha256.Size]byte, bool) {
+	if !strings.EqualFold(filepath.Ext(path), ".java") {
+		return [sha256.Size]byte{}, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256([]byte(userJavaCode(string(data)))), true
+}
+
+// recordJava adds the Java source files the build that just finished rewrote
+// (before is the snapshot from its start), with builtAt as the time up to which
+// they are its output. mxbuild rewrites a Java action's file when the generated
+// part around the user code differs from its own template (measured on 11.17.0:
+// the boot build rewrote two Marketplace actions, dropping an unused import);
+// counted as an edit, that rewrite would follow every such build with another,
+// a runtime restart each.
+//
+// A file whose mtime moved is the build's only when the code its author owns is
+// as it was: mxbuild never changes that. An edit to it that lands while the
+// build runs used to be recorded here too, so no build followed it and `run
+// wait` timed out (ako/mxcli#3108); it is now left for the next tick to build.
+func (s buildScaffold) recordJava(projectPath string, before javaSourceSnapshot, builtAt time.Time) {
+	dir := filepath.Dir(projectPath)
+	for rel, mt := range javaSourceStamps(projectPath) {
+		prev, ok := before.stamps[rel]
+		if ok && prev.Equal(mt) {
+			continue
+		}
+		if was, known := before.code[rel]; ok && known {
+			if now, read := userJavaCodeDigest(filepath.Join(dir, filepath.FromSlash(rel))); read && now != was {
+				continue // the author's edit, not the build's rewrite
+			}
+		}
+		s[rel] = builtAt
 	}
 }
 
@@ -797,7 +1011,7 @@ func RunLocal(opts LocalRunOptions) error {
 	if err != nil {
 		return fmt.Errorf("setting up mxbuild: %w", err)
 	}
-	installPath, err := resolveRuntimeInstall(version, w)
+	installPath, err := resolveRuntimeInstall(version, mxbuildPath, w)
 	if err != nil {
 		return fmt.Errorf("setting up runtime: %w", err)
 	}
@@ -810,7 +1024,9 @@ func RunLocal(opts LocalRunOptions) error {
 	if missing := UnvendoredJarDependencies(filepath.Dir(opts.ProjectPath), declaredJars); len(missing) > 0 {
 		fmt.Fprintf(w, "Resolving %d managed Java dependency/dependencies (%s)...\n",
 			len(missing), strings.Join(missing, ", "))
-		if err := SyncJavaDependencies(opts.ProjectPath, "", version, w); err != nil {
+		// The mx beside the mxbuild this run builds with: resolving it from the
+		// cache instead ran a Linux mx on Windows (ako/mxcli#2800).
+		if err := SyncJavaDependencies(opts.ProjectPath, mxBeside(mxbuildPath), version, w); err != nil {
 			fmt.Fprintf(stderr, "  Warning: could not resolve Java dependencies: %v\n", err)
 			fmt.Fprintln(stderr, "  The app will build, but code needing those jars fails at runtime.")
 			fmt.Fprintf(stderr, "  Retry with: mxcli sync-java-deps -p %s\n", opts.ProjectPath)
@@ -861,12 +1077,18 @@ func RunLocal(opts LocalRunOptions) error {
 	fmt.Fprintf(w, "Building (first build is cold: ~10-15s for a small app, minutes for a large one; limit %s)...\n", serveBuildTimeout(opts.BuildTimeout))
 	scaffold := buildScaffold{}
 	themeBefore := themeModuleFolders(opts.ProjectPath)
+	javaBefore := snapshotJavaSource(opts.ProjectPath)
 	// Under --watch the client source this build writes and then deletes is
 	// kept, so the first change can already build incrementally (ako/mxcli#2150).
 	var keep *clientSourceKeep
 	if opts.Watch {
 		keep = newClientSourceKeep(opts.DeployDir)
 		defer keep.Close()
+		// From Mendix 11.17.0 mxbuild needs no help; the keep waits unused
+		// unless a build proves otherwise (ako/mxcli#2610).
+		if keep != nil && !keepNeededFor(version) {
+			keep.dormant = true
+		}
 	}
 	stopKeeping := keep.watch()
 	build, err := serve.Build(BuildRequest{Target: TargetDeploy, ProjectFilePath: opts.ProjectPath})
@@ -875,6 +1097,7 @@ func RunLocal(opts LocalRunOptions) error {
 		return fmt.Errorf("initial build: %w", err)
 	}
 	scaffold.record(opts.ProjectPath, themeBefore, time.Now())
+	scaffold.recordJava(opts.ProjectPath, javaBefore, time.Now())
 	opts.State.Scaffold(scaffold)
 	if !build.OK() {
 		return fmt.Errorf("initial build failed: %s\n%s", build.Message, buildFailureDetail(build))
@@ -1305,10 +1528,22 @@ func slugifyPage(urlOrPath string) string {
 // to mxbuild's serve javac step as a runtime/ sibling of modeler/.
 //
 // Preference order:
+//  0. the install the chosen mxbuild belongs to, when that is not mxcli's cache
+//     and carries a runtime/ (Studio Pro, or a --mxbuild-path install);
 //  1. the dedicated runtime cache (~/.mxcli/runtime/{v}), if it has the launcher;
 //  2. a runtime/ already inside the mxbuild cache (bundled or previously linked);
 //  3. download the runtime, then link it into the mxbuild cache.
-func resolveRuntimeInstall(version string, w io.Writer) (string, error) {
+//
+// Step 0 is ako/mxcli#2800: on Windows with Studio Pro's mxbuild the runtime
+// still came from the cache, an incomplete CDN copy there failed to start
+// (NoClassDefFoundError), and with any cached runtime UnitTesting's remote API
+// stayed off, because it looks for a modeler/ beside the runtime and the cache
+// has none. Studio Pro's own runtime is the one it runs its apps on.
+func resolveRuntimeInstall(version, mxbuildPath string, w io.Writer) (string, error) {
+	if install := runtimeInstallOf(mxbuildPath); install != "" {
+		fmt.Fprintf(w, "  Using the Mendix runtime of %s\n", install)
+		return install, nil
+	}
 	if p := CachedRuntimePath(version); p != "" {
 		if err := ensureMxBuildRuntimeSibling(version, w); err != nil {
 			return "", err
@@ -1331,6 +1566,31 @@ func resolveRuntimeInstall(version string, w io.Writer) (string, error) {
 		return "", err
 	}
 	return CachedRuntimePath(version), nil
+}
+
+// runtimeInstallOf returns the install directory of an mxbuild at
+// <install>/modeler/mxbuild when that install carries a runtime and is not in
+// mxcli's own cache, or "". The cache keeps its own order in
+// resolveRuntimeInstall.
+func runtimeInstallOf(mxbuildPath string) string {
+	if mxbuildPath == "" {
+		return ""
+	}
+	modeler := filepath.Dir(mxbuildPath)
+	if !strings.EqualFold(filepath.Base(modeler), "modeler") {
+		return ""
+	}
+	install := filepath.Dir(modeler)
+	if home, err := os.UserHomeDir(); err == nil {
+		if rel, err := filepath.Rel(filepath.Join(home, ".mxcli"), install); err == nil && filepath.IsLocal(rel) {
+			return ""
+		}
+	}
+	launcher := filepath.Join(install, "runtime", "launcher", "runtimelauncher.jar")
+	if fi, err := os.Stat(launcher); err != nil || fi.IsDir() {
+		return ""
+	}
+	return install
 }
 
 // waitForInterruptOrExit blocks until the process receives SIGINT or SIGTERM, or
@@ -1522,7 +1782,7 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	fmt.Fprintln(w, "Watching model + theme source for changes (serving build #1; Ctrl-C to stop)...")
+	fmt.Fprintln(w, "Watching model, theme and Java source for changes (serving build #1; Ctrl-C to stop)...")
 	last := bootSource
 	// gen is the served build generation — a monotonic counter surfaced on every
 	// apply so "did my change take?" is answerable from the log without guessing.
@@ -1531,6 +1791,10 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 	holds := &watchHoldGate{projectPath: opts.ProjectPath}
 	holdAnnounced := false
 	resync := false
+	resyncDigest := "" // the model a resync puts back (holdResync)
+	// The app's Java as the runtime started with it: a build that changed it is
+	// applied as a restart even when mxbuild says reload (running_java.go).
+	javaRunning := newRunningJava(opts.DeployDir)
 	// The loop wakes at the writer-signal interval and looks at the source only
 	// every PollInterval, unless a writer has just said it is done
 	// (watchwriter.go).
@@ -1597,12 +1861,14 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 				opts.State.Held(0)
 				holdAnnounced = false
 				resync = true
+				resyncDigest = hold.Digest
 			}
 			settled := writerDone
 			writerDone = false
 			if !now.After(last) && !resync {
 				continue
 			}
+			resyncing := resync
 			resync = false
 			// Wait for the writer to finish before reading the model.
 			//
@@ -1625,6 +1891,16 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 				// Interrupted while settling.
 				fmt.Fprintln(w, "\nShutting down...")
 				return nil
+			}
+			// Only a build that puts the app's own deployment back is applied
+			// as a reload whatever mxbuild says; one that also carries a change,
+			// made while settling, is not (applyAfterResync). The model is
+			// compared by content: the test run rewrote its files on the way in
+			// and out, so their times have moved although nothing changed.
+			resyncOnly := false
+			if resyncing {
+				d, err := ModelDigest(opts.ProjectPath)
+				resyncOnly = err == nil && d == resyncDigest
 			}
 			last = now
 			gen++
@@ -1665,12 +1941,22 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 			// when a build leaves state only a fresh process clears — e.g. an
 			// "applied" reload whose dist/ lost every page (mendixlabs/mxcli#1580).
 			themeBefore := themeModuleFolders(opts.ProjectPath)
+			javaBefore := snapshotJavaSource(opts.ProjectPath)
 			build, freshBundle, err := bundler.BuildReleasingWebDir(func() (*BuildResult, error) {
 				return builds.Build(BuildRequest{Target: TargetDeploy, ProjectFilePath: opts.ProjectPath})
 			})
 			// A module created since the last build gets its theme scaffold now.
+			// and a build that rewrote a Java action's generated part wrote it.
 			scaffold.record(opts.ProjectPath, themeBefore, time.Now())
+			scaffold.recordJava(opts.ProjectPath, javaBefore, time.Now())
 			opts.State.Scaffold(scaffold)
+			// A change that landed while mxbuild built is one its serve process
+			// now takes as built: the follow-up build this change triggers goes
+			// to a fresh process (ako/mxcli#3139, #3110). Only after the
+			// scaffold is recorded, so the build's own rewrites do not count.
+			if source().After(now) {
+				builds.EditedDuringBuild()
+			}
 			if err != nil {
 				fmt.Fprintf(opts.Stderr, "  build error: %v\n", err)
 				fail("build", err.Error(), nil)
@@ -1728,7 +2014,17 @@ func watchAndApply(opts LocalRunOptions, serve *ServeServer, rt *LocalRuntime, b
 				bundled = bundled || restarted
 			}
 
+			if resyncOnly {
+				build = applyAfterResync(build)
+			}
+			if b := javaRunning.restartFor(build); b != build {
+				fmt.Fprintln(w, "  this build changed the app's Java classes, which a reload cannot load; restarting the runtime")
+				build = b
+			}
 			action, err := rt.Controller().ApplyBuild(build, rt.Restart)
+			if err == nil && action == ActionRestart {
+				javaRunning.restarted()
+			}
 			if err != nil {
 				fmt.Fprintf(opts.Stderr, "  apply (%s) failed: %v\n", action, err)
 				fail(action.String(), err.Error(), nil)

@@ -53,9 +53,10 @@ type Builder struct {
 }
 
 var (
-	_ backend.WidgetObjectBuilder       = (*Builder)(nil)
-	_ backend.WidgetPropertyDeclarer    = (*Builder)(nil)
-	_ backend.WidgetEnumerationDeclarer = (*Builder)(nil)
+	_ backend.WidgetObjectBuilder          = (*Builder)(nil)
+	_ backend.WidgetPropertyDeclarer       = (*Builder)(nil)
+	_ backend.WidgetEnumerationDeclarer    = (*Builder)(nil)
+	_ backend.WidgetActionVariableDeclarer = (*Builder)(nil)
 )
 
 // DeclaresProperty reports whether the loaded template declares propertyKey —
@@ -86,6 +87,42 @@ func (ob *Builder) EnumerationKeys(propertyKey string) []string {
 		for _, ev := range evs {
 			if evDoc, ok := ev.(bson.D); ok {
 				if k := bsonStringValue(evDoc, "_Key"); k != "" {
+					keys = append(keys, k)
+				}
+			}
+		}
+		return keys
+	}
+	return nil
+}
+
+// ActionVariableKeys returns the keys of the action variables the widget's
+// schema declares for the action property propertyKey — read from the Type
+// this build writes (ako/mxcli#2923). nil when the property declares none.
+func (ob *Builder) ActionVariableKeys(propertyKey string) []string {
+	return ActionVariableKeys(ob.embeddedType, propertyKey)
+}
+
+// ActionVariableKeys returns the keys of the action variables a pluggable
+// widget Type (a CustomWidgets$CustomWidgetType) declares for its top-level
+// action property propertyKey, in declaration order; nil when it declares none.
+//
+// An argument naming one is stored as a Forms$PageVariable with the widget in
+// Widget and the key in SubKey; mx checks the key (ako/mxcli#2923). An object
+// list item's action is not read: how Studio Pro binds those is unmeasured.
+func ActionVariableKeys(widgetType bson.D, propertyKey string) []string {
+	pts, _ := bsonDocValue(bsonDocValue(widgetType, "ObjectType"), "PropertyTypes").(bson.A)
+	for _, pt := range pts {
+		ptDoc, ok := pt.(bson.D)
+		if !ok || bsonStringValue(ptDoc, "PropertyKey") != propertyKey {
+			continue
+		}
+		vt, _ := bsonDocValue(ptDoc, "ValueType").(bson.D)
+		avs, _ := bsonDocValue(vt, "ActionVariables").(bson.A)
+		var keys []string
+		for _, av := range avs {
+			if avDoc, ok := av.(bson.D); ok {
+				if k := bsonStringValue(avDoc, "Key"); k != "" {
 					keys = append(keys, k)
 				}
 			}
@@ -799,7 +836,7 @@ func attributeEntityRefBSON(steps []pages.AttributeRefStep) any {
 	}
 }
 
-func (ob *Builder) SetAttributeObjects(propertyKey string, attributePaths []string) {
+func (ob *Builder) SetAttributeObjects(propertyKey string, attributePaths []string, steps [][]pages.AttributeRefStep) {
 	if len(attributePaths) == 0 {
 		return
 	}
@@ -818,8 +855,12 @@ func (ob *Builder) SetAttributeObjects(propertyKey string, attributePaths []stri
 		objects := make([]any, 0, len(attributePaths)+1)
 		objects = append(objects, int32(2)) // BSON array version marker
 
-		for _, attrPath := range attributePaths {
-			attrObj, err := CreateAttributeObject(attrPath, entry.ObjectTypeID, nestedEntry.PropertyTypeID, nestedEntry.ValueTypeID)
+		for i, attrPath := range attributePaths {
+			var hops []pages.AttributeRefStep
+			if i < len(steps) {
+				hops = steps[i]
+			}
+			attrObj, err := CreateAttributeObject(attrPath, hops, entry.ObjectTypeID, nestedEntry.PropertyTypeID, nestedEntry.ValueTypeID)
 			if err != nil {
 				// TODO(shared-types): propagate error instead of logging — requires interface change.
 				log.Printf("warning: skipping attribute %s: %v", attrPath, err)
@@ -870,6 +911,11 @@ func (ob *Builder) PropertyTypeIDs() map[string]pages.PropertyTypeIDEntry {
 // property SHOULD hold, not what it will (see hiddenUnnamedProperties).
 func (ob *Builder) PrimitiveValues() map[string]string {
 	return primitiveValuesOf(ob.object, ob.propertyTypeIDs)
+}
+
+// PrimitiveValuesOf is PrimitiveValues for an object built elsewhere.
+func PrimitiveValuesOf(object bson.D, propertyTypeIDs map[string]pages.PropertyTypeIDEntry) map[string]string {
+	return primitiveValuesOf(object, propertyTypeIDs)
 }
 
 // ---------------------------------------------------------------------------
@@ -956,12 +1002,47 @@ func ApplyVisibilityRules(object bson.D, propertyTypeIDs map[string]pages.Proper
 	// `exportValue` — so filling every unset template would trade this bug for
 	// its mirror image. Those per-column conventions live in
 	// emptyClientTemplateRules and are reached by a different path.
+	hidden := textTemplateVisibility(propertyTypeIDs, rules, values)
+	conditional := make([]string, 0, len(hidden))
+	for key := range hidden {
+		conditional = append(conditional, key)
+	}
+	// Sorted, because the object is serialized and map order is not stable.
+	sort.Strings(conditional)
+
+	for _, key := range conditional {
+		isHidden := hidden[key]
+		shipped := propertyTypeIDs[key].DefaultTranslations
+		object = updateWidgetPropertyValue(object, propertyTypeIDs, key, func(val bson.D) bson.D {
+			if isHidden {
+				return setBSONField(val, "TextTemplate", nil)
+			}
+			// Never clobber real content — only fill in the absent template.
+			// With shipped default text, the template carries it: that is what
+			// `mx update-widgets` writes for the Drop-down filter's visible
+			// emptyOptionCaption, and an empty one there is CE0463 too
+			// (ako/mxcli#2518).
+			if bsonFieldIsNil(val, "TextTemplate") {
+				if len(shipped) > 0 {
+					return setBSONField(val, "TextTemplate", buildClientTemplateWithTranslations(shipped))
+				}
+				return setBSONField(val, "TextTemplate", BuildEmptyClientTemplate())
+			}
+			return val
+		})
+	}
+	return applyItemVisibilityRules(object, propertyTypeIDs, rules, values)
+}
+
+// textTemplateVisibility is, for every top-level TextTemplate property the
+// rules govern, whether they hide it under values: true hidden, false shown.
+// A property no rule governs is absent.
+func textTemplateVisibility(propertyTypeIDs map[string]pages.PropertyTypeIDEntry, rules []types.WidgetVisibilityRule, values map[string]string) map[string]bool {
 	hidden := make(map[string]bool, len(rules))
-	conditional := make([]string, 0, len(rules))
 	for _, rule := range rules {
 		if rule.Nested() {
 			// Its PropertyKey names a sub-property of a list ITEM, not of the
-			// widget — applied per item below.
+			// widget — applied per item, in applyItemVisibilityRules.
 			continue
 		}
 		entry, ok := propertyTypeIDs[rule.PropertyKey]
@@ -969,7 +1050,6 @@ func ApplyVisibilityRules(object bson.D, propertyTypeIDs map[string]pages.Proper
 			continue
 		}
 		if _, seen := hidden[rule.PropertyKey]; !seen {
-			conditional = append(conditional, rule.PropertyKey)
 			hidden[rule.PropertyKey] = false
 		}
 		// Several rules may govern one property; any one of them hiding it wins.
@@ -983,23 +1063,33 @@ func ApplyVisibilityRules(object bson.D, propertyTypeIDs map[string]pages.Proper
 			hidden[rule.PropertyKey] = true
 		}
 	}
-	// Sorted, because the object is serialized and map order is not stable.
-	sort.Strings(conditional)
+	return hidden
+}
 
-	for _, key := range conditional {
-		isHidden := hidden[key]
-		object = updateWidgetPropertyValue(object, propertyTypeIDs, key, func(val bson.D) bson.D {
-			if isHidden {
-				return setBSONField(val, "TextTemplate", nil)
-			}
-			// Never clobber real content — only fill in the absent template.
-			if bsonFieldIsNil(val, "TextTemplate") {
-				return setBSONField(val, "TextTemplate", BuildEmptyClientTemplate())
-			}
+// HiddenTextTemplates names the top-level TextTemplate properties the rules
+// hide under the object's own configuration, and whose template the object
+// holds as null — the ones ApplyVisibilityRules nulled. A rewrite that keeps a
+// stored widget must not keep a stored template in one of them: that is CE0463
+// (ako/mxcli#2767).
+func HiddenTextTemplates(object bson.D, propertyTypeIDs map[string]pages.PropertyTypeIDEntry, rules []types.WidgetVisibilityRule) map[string]bool {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := map[string]bool{}
+	for key, isHidden := range textTemplateVisibility(propertyTypeIDs, rules, primitiveValuesOf(object, propertyTypeIDs)) {
+		if !isHidden {
+			continue
+		}
+		nulled := false
+		updateWidgetPropertyValue(object, propertyTypeIDs, key, func(val bson.D) bson.D {
+			nulled = bsonFieldIsNil(val, "TextTemplate")
 			return val
 		})
+		if nulled {
+			out[key] = true
+		}
 	}
-	return applyItemVisibilityRules(object, propertyTypeIDs, rules, values)
+	return out
 }
 
 // applyItemVisibilityRules is the #574 nulling one level down: a TextTemplate
@@ -1901,7 +1991,12 @@ func cloneActionWithNewID(actionMap bson.D) bson.D {
 // Attribute object creation
 // ---------------------------------------------------------------------------
 
-func CreateAttributeObject(attributePath string, objectTypeID, propertyTypeID, valueTypeID string) (bson.D, error) {
+// CreateAttributeObject builds one entry of a filter widget's `attributes`
+// list. steps are the association hops when the attribute is read over
+// associations: Studio Pro stores the FINAL attribute with an IndirectEntityRef
+// of one EntityRefStep per hop, as on a Data grid 2 column. Written as the one
+// flat name `Entity.Assoc/Attr` it was CE1613 (ako/mxcli#2234).
+func CreateAttributeObject(attributePath string, steps []pages.AttributeRefStep, objectTypeID, propertyTypeID, valueTypeID string) (bson.D, error) {
 	if strings.Count(attributePath, ".") < 2 {
 		return nil, mdlerrors.NewValidationf("invalid attribute path %q: expected Module.Entity.Attribute format", attributePath)
 	}
@@ -1926,7 +2021,7 @@ func CreateAttributeObject(attributePath string, objectTypeID, propertyTypeID, v
 						{Key: "$ID", Value: types.UUIDToBlob(types.GenerateID())},
 						{Key: "$Type", Value: "DomainModels$AttributeRef"},
 						{Key: "Attribute", Value: attributePath},
-						{Key: "EntityRef", Value: nil},
+						{Key: "EntityRef", Value: attributeEntityRefBSON(steps)},
 					}},
 					{Key: "DataSource", Value: nil},
 					{Key: "EntityRef", Value: nil},

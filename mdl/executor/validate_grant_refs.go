@@ -44,6 +44,7 @@ func validateGrantReferences(ctx *ExecContext, prog *ast.Program) []error {
 	g.laterModuleRoles, g.laterUserRoles = map[string]bool{}, map[string]bool{}
 	g.scriptServices, g.laterServices = map[string]bool{}, map[string]bool{}
 	g.droppedModuleRoles, g.droppedUserRoles = map[string]bool{}, map[string]bool{}
+	g.scriptDocs = map[string]bool{}
 	for _, stmt := range prog.Statements {
 		g.recordLater(stmt)
 	}
@@ -74,6 +75,10 @@ type grantResolver struct {
 	scriptServices, laterServices       map[string]bool // "odata:M.S" / "rest:M.S"
 	// Roles a DROP above the statement removed, stored or not.
 	droppedModuleRoles, droppedUserRoles map[string]bool
+	// Documents a statement above created or dropped, by the label
+	// userRoleTokenUsers gives them: what they hold is the script's, not the
+	// stored one's, so a stored role token there no longer counts (#2529).
+	scriptDocs map[string]bool
 
 	moduleRoles   map[string]map[string]bool // module -> role names; nil value = unreadable
 	userRoles     map[string]bool            // lower-cased; nil until read
@@ -119,6 +124,9 @@ func (g *grantResolver) recordLater(stmt ast.Statement) {
 // statements after it resolve against it. A DROP takes the role away again:
 // exec would not find it either.
 func (g *grantResolver) record(stmt ast.Statement) {
+	if label := scriptDocumentLabel(stmt); label != "" {
+		g.scriptDocs[label] = true
+	}
 	switch s := stmt.(type) {
 	case *ast.CreateModuleRoleStmt:
 		g.scriptModuleRoles[s.Name.String()] = true
@@ -274,20 +282,56 @@ func (g *grantResolver) check(stmt ast.Statement) []string {
 		if len(holders) > 0 {
 			add(demoUserRoleDropRefusal(s.Name, holders))
 		}
+		// And an XPath token naming it in a stored document (ako/mxcli#2529).
+		var users []string
+		for _, u := range userRoleTokenUsers(g.ctx, s.Name) {
+			if !g.scriptDocs[u] {
+				users = append(users, u)
+			}
+		}
+		if len(users) > 0 {
+			add(userRoleTokenDropRefusal(s.Name, users))
+		}
 	case *ast.CreatePageStmtV3, *ast.CreateSnippetStmtV3, *ast.AlterPageStmt:
 		// `Visible: roles (…)` stores the names unresolved, as `create user
-		// role` does — a dangling one is CE1613 a build later (#1460).
-		forEachWidget(stmt, func(w *ast.WidgetV3, where string) {
-			for _, r := range widgetVisibleRoles(w) {
+		// role` does — a dangling one is CE1613 a build later (#1460). A bare
+		// name is a role of the document's module, as exec stores it (#3078).
+		module := visibleRolesDocumentModule(stmt)
+		rolesAt := func(where string, roles []string) {
+			for _, r := range qualifyVisibleRoles(roles, module) {
 				if qn, ok := splitQualified(r); ok {
 					if msg := g.moduleRoleProblem(qn); msg != "" {
 						add(where + ": Visible: roles: " + msg)
 					}
 				}
 			}
-		})
+		}
+		forEachWidget(stmt, func(w *ast.WidgetV3, where string) { rolesAt(where, widgetVisibleRoles(w)) })
+		if a, ok := stmt.(*ast.AlterPageStmt); ok {
+			for _, op := range a.Operations {
+				if set, ok := op.(*ast.SetPropertyOp); ok {
+					if roles, ok := set.Properties["VisibleRoles"].([]string); ok {
+						rolesAt(strings.ToLower(a.ContainerType)+" "+a.PageName.String()+" "+set.Target.Widget, roles)
+					}
+				}
+			}
+		}
 	}
 	return out
+}
+
+// visibleRolesDocumentModule is the module of the document whose widgets a
+// statement builds: what a bare `Visible: roles (…)` name is qualified with.
+func visibleRolesDocumentModule(stmt ast.Statement) string {
+	switch s := stmt.(type) {
+	case *ast.CreatePageStmtV3:
+		return s.Name.Module
+	case *ast.CreateSnippetStmtV3:
+		return s.Name.Module
+	case *ast.AlterPageStmt:
+		return s.PageName.Module
+	}
+	return ""
 }
 
 // administratorRole is the administrator's user role at this point of the
@@ -595,7 +639,9 @@ func (g *grantResolver) userRoleProblem(name string) string {
 // against the entity's grantable members, which execGrantEntityAccess refuses
 // with "entity … has no member(s) …". Only a stored entity is judged, and not
 // one the script alters: a member list built from a declaration or an altered
-// entity would be a second, drifting copy of exec's.
+// entity would be a second, drifting copy of exec's. An entity the script
+// declares above the grant is judged by declaredMemberProblem, through the
+// member model flows use — not a copy of exec's list (ako/mxcli#3087).
 // xpathProblem resolves the members an access rule's WHERE names, against the
 // granted entity (mendixlabs/mxcli#1472). The constraint is judged as exec
 // stores it (accessRuleXPathConstraint), by the walk the widget and retrieve
@@ -636,6 +682,12 @@ func (g *grantResolver) xpathProblem(qn ast.QualifiedName, xpath string) string 
 	stored := accessRuleXPathConstraint(g.ctx, xpath, name)
 	var bad []string
 	for _, b := range unresolvableXPathStepsWith(g.ctx, g.xpath.model, stored, name, g.xpath.resolve) {
+		// `Assoc.Attr`: one name to the walk, an association and an
+		// attribute with the entity step missing (ako/mxcli#2491).
+		if hint := missingEntityStepHint(g.xpath.model, g.xpath.resolve, name, b.name); hint != "" {
+			return fmt.Sprintf("the access rule's constraint names %q, which is %s; as written mxbuild reports "+
+				"CE1613 \"The selected … no longer exists\" at the access rule", b.name, hint)
+		}
 		bad = append(bad, fmt.Sprintf("%s %q", b.kind, b.name))
 	}
 	if len(bad) == 0 {
@@ -669,8 +721,27 @@ func (g *grantResolver) memberProblem(qn ast.QualifiedName, rights []ast.EntityA
 	if len(readMembers) == 0 && len(writeMembers) == 0 {
 		return ""
 	}
+	// `Module.Association` names the same member as the bare name once its
+	// module is checked, as exec does (RoosterV2 FINDINGS S1). The script's
+	// associations count, the project's — the entity's own rule set — win.
+	refs := map[string]string{}
+	for _, m := range []map[string]string{g.whole.associations, g.sc.associations, grantableAssociationRefs(g.ctx, qn)} {
+		for bare, ref := range m {
+			refs[bare] = ref
+		}
+	}
+	var err error
+	if readMembers, err = resolveQualifiedMemberList(readMembers, name, refs); err != nil {
+		return err.Error()
+	}
+	if writeMembers, err = resolveQualifiedMemberList(writeMembers, name, refs); err != nil {
+		return err.Error()
+	}
 	if g.whole.entities[name] || g.whole.alteredEntities[name] {
-		return g.laterAssociationProblem(qn, readMembers, writeMembers)
+		if later := g.laterAssociationProblem(qn, readMembers, writeMembers); later != "" {
+			return later
+		}
+		return g.declaredMemberProblem(qn, readMembers, writeMembers)
 	}
 	members, ok := grantableMemberNames(g.ctx, qn)
 	if !ok {
@@ -679,7 +750,9 @@ func (g *grantResolver) memberProblem(qn ast.QualifiedName, rights []ast.EntityA
 	// An association created above the grant is a member exec will find; one
 	// created below it is not yet (laterAssociationProblem).
 	for assoc := range g.sc.associations {
-		members[assoc] = true
+		if !g.scriptAssociationOnToEnd(name, assoc) {
+			members[assoc] = true
+		}
 	}
 	unknown := unmatchedGrantMembers(readMembers, writeMembers, members)
 	if len(unknown) == 0 {
@@ -697,8 +770,95 @@ func (g *grantResolver) memberProblem(qn ast.QualifiedName, rights []ast.EntityA
 		}
 		return fmt.Sprintf("%s; and it has no member(s) %s at all", later, strings.Join(rest, ", "))
 	}
-	return fmt.Sprintf("entity %s has no member(s) %s; grant only names members of the entity or of an entity it inherits from",
-		name, strings.Join(unknown, ", "))
+	return fmt.Sprintf("entity %s has no member(s) %s; grant only names members of the entity or of an entity it inherits from%s%s",
+		name, strings.Join(unknown, ", "), withQualifiedMemberHint(unknown), grantUserEntityHint(g.ctx, g.sc, name, unknown))
+}
+
+// scriptAssociationOnToEnd reports whether bare names an association the script
+// creates that points TO entityQN from another entity. Its member access lives on
+// the FROM entity only (ParentPointer, see CLAUDE.md), so a grant on the TO
+// entity naming it is refused by exec: "entity Sp.Other has no member(s)
+// Item_Other" (check-gap f271). An association owned by both ends, or from an
+// entity to itself, is left alone — not measured.
+func (g *grantResolver) scriptAssociationOnToEnd(entityQN, bare string) bool {
+	qn := g.sc.associations[bare]
+	if qn == "" {
+		return false
+	}
+	shape, ok := g.sc.associationShapes[strings.ToLower(qn)]
+	if !ok || shape.view || shape.owner == "Both" || shape.from == "" {
+		return false
+	}
+	return strings.EqualFold(shape.to, entityQN) && !strings.EqualFold(shape.from, entityQN)
+}
+
+// declaredMemberProblem judges the members a grant names on an entity a
+// statement above it declares (ako/mxcli#3087), by the walk flow members are
+// judged by (scriptMemberModel: the declaration's attributes, its
+// generalizations, associations of its module, script or stored). That model
+// is looser than exec's grantable set — any association of the module counts,
+// not only the ones the entity owns — so it can miss a defect but not invent
+// one. An entity the script alters, or declares only below the grant, is left
+// to the rest of the check: the alter may add the member.
+func (g *grantResolver) declaredMemberProblem(qn ast.QualifiedName, readMembers, writeMembers []string) string {
+	name := qn.String()
+	if g.sc.entityDecls[name] == nil || g.sc.alteredEntities[name] || g.whole.alteredEntities[name] {
+		return ""
+	}
+	refs := newFlowMemberRefs(g.ctx, g.sc)
+	for k, v := range g.sc.associationShapes {
+		refs.declared[k] = v
+	}
+	stored, _ := grantableMemberNames(g.ctx, qn) // a stored entity's own (create or modify)
+	known := map[string]bool{}
+	for _, list := range [][]string{readMembers, writeMembers} {
+		for _, m := range list {
+			if m == "" || known[m] {
+				continue
+			}
+			switch m {
+			case "createdDate", "changedDate", "owner", "changedBy":
+				// An audit member: what the declaration stores is exec's to judge.
+				known[m] = true
+				continue
+			}
+			if g.scriptAssociationOnToEnd(name, m) {
+				continue
+			}
+			if stored[m] || g.sc.associations[m] != "" {
+				known[m] = true
+				continue
+			}
+			// Through the rule's walk, which stops at System.User as exec's does.
+			if res, _ := memberVerdictOver(grantMemberModel{scriptMemberModel{refs}, name}, name, m, true); res != memberMissing {
+				known[m] = true
+			}
+		}
+	}
+	unknown := unmatchedGrantMembers(readMembers, writeMembers, known)
+	if len(unknown) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("entity %s has no member(s) %s; grant only names members of the entity or of an entity it inherits from%s%s",
+		name, strings.Join(unknown, ", "), withQualifiedMemberHint(unknown), grantUserEntityHint(g.ctx, g.sc, name, unknown))
+}
+
+// grantableAssociationRefs maps each association the entity's access rule
+// carries to its stored qualified name; nil when the entity cannot be read.
+func grantableAssociationRefs(ctx *ExecContext, qn ast.QualifiedName) map[string]string {
+	module, err := findModule(ctx, qn.Module)
+	if err != nil {
+		return nil
+	}
+	dm, err := ctx.Backend.GetDomainModel(module.ID)
+	if err != nil || dm == nil {
+		return nil
+	}
+	entity := dm.FindEntityByName(qn.Name)
+	if entity == nil {
+		return nil
+	}
+	return ruleAssociationRefs(accessRuleAssociations(ctx, module.Name, dm, entity, module.Name+"."+qn.Name))
 }
 
 // laterAssociationProblem reports the members a grant names that are
@@ -840,4 +1000,32 @@ func grantStatementLabel(stmt ast.Statement) string {
 		return "alter " + strings.ToLower(s.ContainerType) + " " + s.PageName.String()
 	}
 	return "statement"
+}
+
+// scriptDocumentLabel is the userRoleTokenUsers label of a document a
+// statement creates or drops, or "".
+func scriptDocumentLabel(stmt ast.Statement) string {
+	switch s := stmt.(type) {
+	case *ast.CreateMicroflowStmt:
+		return "microflow " + s.Name.String()
+	case *ast.DropMicroflowStmt:
+		return "microflow " + s.Name.String()
+	case *ast.CreateNanoflowStmt:
+		return "nanoflow " + s.Name.String()
+	case *ast.DropNanoflowStmt:
+		return "nanoflow " + s.Name.String()
+	case *ast.CreatePageStmtV3:
+		return "page " + s.Name.String()
+	case *ast.DropPageStmt:
+		return "page " + s.Name.String()
+	case *ast.CreateSnippetStmtV3:
+		return "snippet " + s.Name.String()
+	case *ast.DropSnippetStmt:
+		return "snippet " + s.Name.String()
+	case *ast.CreateWorkflowStmt:
+		return "workflow " + s.Name.String()
+	case *ast.DropWorkflowStmt:
+		return "workflow " + s.Name.String()
+	}
+	return ""
 }

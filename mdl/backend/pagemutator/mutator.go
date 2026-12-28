@@ -38,6 +38,12 @@ type Deps interface {
 	SerializeClientAction(a pages.ClientAction) bson.D
 	// SerializeCustomWidgetDataSource converts a pluggable-widget data source to raw bson.D.
 	SerializeCustomWidgetDataSource(ds pages.DataSource) bson.D
+	// SerializeFormDataSource converts a microflow or nanoflow data source of
+	// a built-in widget (a data view, or a list widget when list is set) to
+	// raw bson.D, exactly as create page writes it — its parameter mappings
+	// and call settings included (ako/mxcli#2634). nil when the engine does
+	// not, and the mutator then writes the source itself.
+	SerializeFormDataSource(ds pages.DataSource, list bool) bson.D
 	// SerializeClientTemplate builds an empty Forms$ClientTemplate, for a
 	// text-template property that is stored null and has to hold text — the
 	// codec's shape, not one assembled here.
@@ -162,7 +168,19 @@ func (m *Mutator) SetWidgetDataSource(widgetRef string, ds pages.DataSource) err
 		return m.setPluggableDataSource(result.widget, ds)
 	}
 
-	serialized := serializeDataSourceBson(ds)
+	var serialized bson.D
+	switch ds.(type) {
+	case *pages.MicroflowSource, *pages.NanoflowSource:
+		// Through create page's serializer: the one below wrote no parameter
+		// mappings and FormValidations All whatever the statement said, so a
+		// flow with parameters failed CE1571 (ako/mxcli#2634).
+		if m.deps != nil {
+			serialized = m.deps.SerializeFormDataSource(ds, bsonnav.DGetString(result.widget, "$Type") != "Forms$DataView")
+		}
+	}
+	if serialized == nil {
+		serialized = serializeDataSourceBson(ds)
+	}
 	if serialized == nil {
 		return fmt.Errorf("unsupported DataSource type %T", ds)
 	}
@@ -292,6 +310,22 @@ func clickActionKey(widget bson.D) string {
 	return ""
 }
 
+// ActionVariableKeys is the action variables the stored pluggable widget
+// widgetRef's action property propertyKey offers, read from its Type
+// (backend.StoredActionVariableDeclarer, ako/mxcli#2923). nil when the widget
+// is not found, not pluggable, or the property offers none.
+func (m *Mutator) ActionVariableKeys(widgetRef, propertyKey string) []string {
+	result := m.widgetFinder(m.rawData, widgetRef)
+	if result == nil {
+		return nil
+	}
+	typ := bsonnav.DGetDoc(result.widget, "Type")
+	if typ == nil {
+		return nil
+	}
+	return widgetobj.ActionVariableKeys(typ, propertyKey)
+}
+
 // SetWidgetNamedAction writes an action into a pluggable widget's action slot
 // addressed by the widget's own property key — the ALTER-level twin of CREATE
 // PAGE's `createFileAction: microflow M.F` (#956), so one mis-wired slot can be
@@ -309,9 +343,7 @@ func (m *Mutator) SetWidgetNamedAction(widgetRef, propertyKey string, action pag
 	}
 	obj := bsonnav.DGetDoc(result.widget, "Object")
 	if obj == nil {
-		return fmt.Errorf("widget %q (%s) is not a pluggable widget and has no named action slots — "+
-			"a built-in widget's click action is set with `set (Action: …) on %s`",
-			widgetRef, widgetTypeName(result.widget), widgetRef)
+		return m.setBuiltInEventAction(result.widget, widgetRef, propertyKey, action)
 	}
 
 	keys, kinds := pluggablePropertyTypes(result.widget)
@@ -349,6 +381,70 @@ func (m *Mutator) SetWidgetNamedAction(widgetRef, propertyKey string, action pag
 	}
 	return fmt.Errorf("widget %q has no action slot %q — its action slots are: %s",
 		widgetRef, propertyKey, slotList(actionSlots))
+}
+
+// builtInEventActions are the event actions a built-in input stores beside its
+// click action: the MDL name CREATE PAGE reads (`OnChange:`) and the key the
+// widget stores it under. Studio Pro's Events section, in its order.
+var builtInEventActions = []struct{ key, stored string }{
+	{"OnChange", "OnChangeAction"},
+	{"OnEnter", "OnEnterAction"},
+	{"OnLeave", "OnLeaveAction"},
+	{"OnEnterKeyPress", "OnEnterKeyPressAction"},
+}
+
+// setBuiltInEventAction writes one of a built-in widget's event actions — a
+// text box's OnChangeAction, say — addressed by its MDL name or its stored
+// one. Before ako/mxcli#2602 every such key was refused as "not a pluggable
+// widget", and the refusal pointed at `set (Action: …)`, which addresses the
+// click action a text box does not have.
+//
+// The key is written only where the stored widget holds it, for the reason
+// SetWidgetAction gives: Studio Pro throws on a property its type does not
+// know, while mxbuild builds it clean.
+func (m *Mutator) setBuiltInEventAction(widget bson.D, widgetRef, propertyKey string, action pages.ClientAction) error {
+	var has []string
+	stored := ""
+	for _, ev := range builtInEventActions {
+		present := false
+		for _, e := range widget {
+			if e.Key == ev.stored {
+				present = true
+				break
+			}
+		}
+		if present {
+			has = append(has, ev.key)
+		}
+		if strings.EqualFold(propertyKey, ev.key) || strings.EqualFold(propertyKey, ev.stored) {
+			stored = ev.stored
+			if !present {
+				stored = "-"
+			}
+		}
+	}
+	switch stored {
+	case "":
+		hint := "a built-in widget's click action is set with `set (Action: …) on " + widgetRef + "`"
+		if len(has) > 0 {
+			hint = "its event actions are: " + strings.Join(has, ", ") + "; " + hint
+		}
+		return fmt.Errorf("widget %q (%s) is not a pluggable widget and has no action %q — %s",
+			widgetRef, widgetTypeName(widget), propertyKey, hint)
+	case "-":
+		events := "none"
+		if len(has) > 0 {
+			events = strings.Join(has, ", ")
+		}
+		return fmt.Errorf("widget %q (%s) has no %s action — its event actions are: %s",
+			widgetRef, widgetTypeName(widget), propertyKey, events)
+	}
+	serialized := m.deps.SerializeClientAction(action)
+	if serialized == nil {
+		return fmt.Errorf("unsupported action type %T", action)
+	}
+	bsonnav.DSet(widget, stored, serialized)
+	return nil
 }
 
 // pluggablePropertyTypes maps a pluggable widget's PropertyType IDs to their
@@ -934,6 +1030,7 @@ func extractColumnPropertyIDs(widgetDoc bson.D, columnsTypePointerID string) (ob
 			cid := bsonnav.ExtractBinaryIDFromDoc(bsonnav.DGet(cptDoc, "$ID"))
 			cvt := bsonnav.DGetDoc(cptDoc, "ValueType")
 			var vid, vtype, defVal string
+			var enumKeys []string
 			if cvt != nil {
 				vid = bsonnav.ExtractBinaryIDFromDoc(bsonnav.DGet(cvt, "$ID"))
 				// The discriminator is the inner "Type" field on the
@@ -941,15 +1038,25 @@ func extractColumnPropertyIDs(widgetDoc bson.D, columnsTypePointerID string) (ob
 				// "TextTemplate", "Widgets", "Enumeration", "Boolean".
 				vtype = bsonnav.DGetString(cvt, "Type")
 				defVal = bsonnav.DGetString(cvt, "DefaultValue")
+				// The declared keys, so the column builder writes the key and
+				// not a lowercased guess at it (ako/mxcli#2718).
+				for _, ev := range bsonnav.DGetArrayElements(bsonnav.DGet(cvt, "EnumerationValues")) {
+					if evDoc, ok := ev.(bson.D); ok {
+						if k := bsonnav.DGetString(evDoc, "_Key"); k != "" {
+							enumKeys = append(enumKeys, k)
+						}
+					}
+				}
 			}
 			if key == "" || cid == "" {
 				continue
 			}
 			propIDs[key] = pages.PropertyTypeIDEntry{
-				PropertyTypeID: cid,
-				ValueTypeID:    vid,
-				ValueType:      vtype,
-				DefaultValue:   defVal,
+				PropertyTypeID:  cid,
+				ValueTypeID:     vid,
+				ValueType:       vtype,
+				DefaultValue:    defVal,
+				EnumerationKeys: enumKeys,
 			}
 		}
 		return
@@ -1559,12 +1666,37 @@ func findBsonWidget(rawData bson.D, widgetName string) *bsonWidgetResult {
 // A layout's tree hangs off Content — a Forms$WebLayoutContent (or
 // Forms$NativeLayoutContent) — never off the layout element and never off a
 // FormCall, so the page finder returns nil for every layout.
+//
+// A layout built on another layout keeps its widgets in the placeholder
+// fills of a layout call, Content.LayoutCall.Arguments[].Widgets — the shape
+// a page has under FormCall — and was out of reach until those were searched
+// too (mendixlabs/mxcli#1907).
 func findBsonWidgetInLayout(rawData bson.D, widgetName string) *bsonWidgetResult {
+	for _, parent := range layoutWidgetParents(rawData) {
+		if result := findInWidgetArray(parent, "Widgets", widgetName); result != nil {
+			return result
+		}
+	}
+	return nil
+}
+
+// layoutWidgetParents is every document of a layout whose Widgets holds its
+// top-level widgets: Content itself, and each placeholder fill of the layout
+// it is built on. nil for a document that is not a layout.
+func layoutWidgetParents(rawData bson.D) []bson.D {
 	content := bsonnav.DGetDoc(rawData, "Content")
 	if content == nil {
 		return nil
 	}
-	return findInWidgetArray(content, "Widgets", widgetName)
+	parents := []bson.D{content}
+	if call := bsonnav.DGetDoc(content, "LayoutCall"); call != nil {
+		for _, arg := range bsonnav.DGetArrayElements(bsonnav.DGet(call, "Arguments")) {
+			if argDoc, ok := arg.(bson.D); ok {
+				parents = append(parents, argDoc)
+			}
+		}
+	}
+	return parents
 }
 
 // findBsonWidgetInSnippet searches the raw BSON snippet tree for a widget by name.
@@ -1686,8 +1818,10 @@ func findInWidgetChildren(wDoc bson.D, widgetName string) *bsonWidgetResult {
 
 	// ControlBar
 	if controlBar := bsonnav.DGetDoc(wDoc, "ControlBar"); controlBar != nil {
-		if result := findInWidgetArray(controlBar, "Items", widgetName); result != nil {
-			return result
+		for _, key := range controlBarItemKeys {
+			if result := findInWidgetArray(controlBar, key, widgetName); result != nil {
+				return result
+			}
 		}
 	}
 	// Legacy DataGrid: Columns and the source's search bar (#1459).
@@ -2432,6 +2566,11 @@ func findNearestDataSourceDoc(rawData bson.D, widgetName string) (bson.D, bool) 
 	if ds, found := findNearestDSInWidgets(rawData, "Widgets", widgetName, nil); found {
 		return ds, true
 	}
+	for _, parent := range layoutWidgetParents(rawData) {
+		if ds, found := findNearestDSInWidgets(parent, "Widgets", widgetName, nil); found {
+			return ds, true
+		}
+	}
 	if widgetContainer := bsonnav.DGetDoc(rawData, "Widget"); widgetContainer != nil {
 		if ds, found := findNearestDSInWidgets(widgetContainer, "Widgets", widgetName, nil); found {
 			return ds, true
@@ -2514,8 +2653,10 @@ func findNearestDSInChildren(wDoc bson.D, widgetName string, curDS bson.D) (bson
 		}
 	}
 	if controlBar := bsonnav.DGetDoc(wDoc, "ControlBar"); controlBar != nil {
-		if ds, found := findNearestDSInWidgets(controlBar, "Items", widgetName, curDS); found {
-			return ds, true
+		for _, key := range controlBarItemKeys {
+			if ds, found := findNearestDSInWidgets(controlBar, key, widgetName, curDS); found {
+				return ds, true
+			}
 		}
 	}
 	if strings.Contains(typeName, "CustomWidget") {
@@ -2626,6 +2767,11 @@ func extractWidgetScopeFromBSON(rawData bson.D) map[string]model.ID {
 	if widgetContainer := bsonnav.DGetDoc(rawData, "Widget"); widgetContainer != nil {
 		collectWidgetScope(widgetContainer, "Widgets", scope)
 	}
+	// A layout's widgets, a nested layout's placeholder fills included
+	// (mendixlabs/mxcli#1907).
+	for _, parent := range layoutWidgetParents(rawData) {
+		collectWidgetScope(parent, "Widgets", scope)
+	}
 	return scope
 }
 
@@ -2716,7 +2862,9 @@ func collectWidgetScopeInChildren(wDoc bson.D, scope map[string]model.ID) {
 		collectWidgetScope(wDoc, "Items", scope)
 	}
 	if controlBar := bsonnav.DGetDoc(wDoc, "ControlBar"); controlBar != nil {
-		collectWidgetScope(controlBar, "Items", scope)
+		for _, key := range controlBarItemKeys {
+			collectWidgetScope(controlBar, key, scope)
+		}
 	}
 	for _, l := range legacyGridItemLists(wDoc) {
 		collectWidgetScope(l.doc, l.key, scope)
@@ -3232,6 +3380,15 @@ func setRawWidgetPropertyMut(widget bson.D, propName string, value any) error {
 	if pages.PluggableKeyShadowsCoreName(propName) && pluggableDeclaresOwnKey(widget, propName) {
 		return setPluggableWidgetPropertyMut(widget, propName, value)
 	}
+	if typ := bsonnav.DGetString(widget, "$Type"); typ == "Forms$Title" || typ == "Pages$Title" {
+		switch strings.ToLower(propName) {
+		case "caption", "content", "captionparams", "contentparams":
+			// A page title shows its page's Title and stores no text of its
+			// own (ako/mxcli#2768).
+			return fmt.Errorf("a page title has no %s property — it shows the page's Title, which `alter page … { set (Title: '…'); }` "+
+				"changes; for heading text of its own replace it with a `dynamictext` (RenderMode: H2)", propName)
+		}
+	}
 	switch strings.ToLower(propName) {
 	case "caption":
 		return setWidgetCaptionMut(widget, value)
@@ -3254,6 +3411,8 @@ func setRawWidgetPropertyMut(widget bson.D, propName string, value any) error {
 			bsonnav.DSet(widget, "ButtonStyle", s)
 		}
 		return nil
+	case "tabindex":
+		return setWidgetTabIndexMut(widget, value)
 	case "class":
 		if appearance := bsonnav.DGetDoc(widget, "Appearance"); appearance != nil {
 			if s, ok := value.(string); ok {
@@ -3416,6 +3575,22 @@ func setRawWidgetPropertyMut(widget bson.D, propName string, value any) error {
 			return setScrollContainerLayoutModeMut(widget, value)
 		}
 		return setPluggableWidgetPropertyMut(widget, propName, value)
+	case "icon":
+		// A built-in widget's icon — a button's, above all — the element
+		// create page writes (mendixlabs/mxcli#2231). A pluggable widget's own
+		// `icon` key was routed above; any other widget keeps the pluggable
+		// path and its refusal.
+		if storesKey(widget, "Icon") && bsonnav.DGetString(widget, "$Type") != "CustomWidgets$CustomWidget" {
+			return setWidgetIconMut(widget, value)
+		}
+		return setPluggableWidgetPropertyMut(widget, propName, value)
+	case "formorientation", "labelwidth":
+		// A data view's "Form orientation", which IS its LabelWidth
+		// (mendixlabs/mxcli#2232, pages.DataView.ResolvedLabelWidth).
+		if typ := bsonnav.DGetString(widget, "$Type"); (typ == "Forms$DataView" || typ == "Pages$DataView") && storesKey(widget, "LabelWidth") {
+			return setDataViewLabelWidthMut(widget, propName, value)
+		}
+		return setPluggableWidgetPropertyMut(widget, propName, value)
 	case "readonlystyle":
 		// Stored on the built-in input widgets and the data view; a pluggable
 		// widget with its own "readOnlyStyle" key keeps that path (ako/mxcli#977).
@@ -3427,6 +3602,113 @@ func setRawWidgetPropertyMut(widget bson.D, propName string, value any) error {
 		// Try as pluggable widget property
 		return setPluggableWidgetPropertyMut(widget, propName, value)
 	}
+}
+
+// storesKey reports whether doc carries key at all, null included: a stored
+// null is how Mendix writes an optional element that is absent.
+func storesKey(doc bson.D, key string) bool {
+	for _, e := range doc {
+		if e.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+// setWidgetIconMut writes a built-in widget's Icon: the element create page
+// writes for the kind the author named (iconToGen: $ID, $Type and Image, or
+// Code for a glyph), or null to remove it. value is a *pages.Icon from ALTER
+// PAGE — nil to remove — or a plain string from `update widgets`, which can
+// only name a collection icon; "" and "none" remove.
+//
+// A stored icon of the same kind keeps its $ID, so changing the name changes
+// the name and nothing else.
+func setWidgetIconMut(widget bson.D, value any) error {
+	var icon *pages.Icon
+	switch v := value.(type) {
+	case *pages.Icon:
+		icon = v
+	case string:
+		name := strings.Trim(strings.TrimSpace(v), "'\"")
+		if name != "" && !strings.EqualFold(name, "none") {
+			icon = &pages.Icon{Kind: types.MenuIconCollection, Image: name}
+		}
+	case nil:
+	default:
+		return fmt.Errorf("Icon takes an icon reference ('Module.Collection.Name', image '…', glyph n) or none, got %v", value)
+	}
+	if icon == nil {
+		bsonnav.DSet(widget, "Icon", nil)
+		return nil
+	}
+	storage := types.MenuIconStorageType(icon.Kind)
+	if storage == "" {
+		return fmt.Errorf("unsupported icon kind %q", icon.Kind)
+	}
+	var id any
+	if old := bsonnav.DGetDoc(widget, "Icon"); old != nil && bsonnav.DGetString(old, "$Type") == storage {
+		id = bsonnav.DGet(old, "$ID")
+	}
+	if id == nil {
+		id = bsonutil.IDToBsonBinary(types.GenerateID())
+	}
+	doc := bson.D{{Key: "$ID", Value: id}, {Key: "$Type", Value: storage}}
+	if icon.Kind == types.MenuIconGlyph {
+		if icon.Code == 0 {
+			return fmt.Errorf("`Icon: glyph` needs a character code, e.g. `Icon: glyph 57377`")
+		}
+		doc = append(doc, bson.E{Key: "Code", Value: int32(icon.Code)})
+	} else {
+		if icon.Image == "" {
+			return fmt.Errorf("`Icon:` needs a qualified name, e.g. `Icon: 'Atlas_Core.Atlas_Filled.pencil'`")
+		}
+		doc = append(doc, bson.E{Key: "Image", Value: icon.Image})
+	}
+	bsonnav.DSet(widget, "Icon", doc)
+	return nil
+}
+
+// setDataViewLabelWidthMut writes a stored data view's LabelWidth from
+// `FormOrientation: Horizontal | Vertical` or `LabelWidth: n`, with create
+// page's meaning: Vertical is 0; Horizontal keeps a width already beside the
+// input and otherwise takes Mendix's default, 3; n is 0..12.
+func setDataViewLabelWidthMut(widget bson.D, propName string, value any) error {
+	var width int
+	if strings.EqualFold(propName, "FormOrientation") {
+		s, _ := value.(string)
+		switch {
+		case strings.EqualFold(s, string(pages.FormOrientationVertical)):
+			width = 0
+		case strings.EqualFold(s, string(pages.FormOrientationHorizontal)):
+			width = pages.DefaultLabelWidth
+			if cur, ok := bsonnav.DGet(widget, "LabelWidth").(int32); ok && cur > 0 {
+				width = int(cur)
+			}
+		default:
+			return fmt.Errorf("invalid FormOrientation %v (expected Horizontal or Vertical)", value)
+		}
+	} else {
+		switch v := value.(type) {
+		case int:
+			width = v
+		case int32:
+			width = int(v)
+		case int64:
+			width = int(v)
+		case float64:
+			if v != float64(int(v)) {
+				return fmt.Errorf("LabelWidth must be a whole number 0..12, got %v", v)
+			}
+			width = int(v)
+		default:
+			return fmt.Errorf("LabelWidth must be a whole number 0..12, got %v", value)
+		}
+		if width < 0 || width > 12 {
+			return fmt.Errorf("LabelWidth %d out of range (expected 0..12)", width)
+		}
+	}
+	bsonnav.DSet(widget, "LabelWidth", int32(width))
+	return nil
 }
 
 // setScrollContainerLayoutModeMut writes a stored scroll container's
@@ -3449,19 +3731,6 @@ func setScrollContainerLayoutModeMut(widget bson.D, value any) error {
 	return nil
 }
 
-// dynamicTextRenderModes are the values a Forms$DynamicText's RenderMode takes —
-// the same set CREATE PAGE writes from `dynamictext x (RenderMode: …)`.
-var dynamicTextRenderModes = []pages.TextRenderMode{
-	pages.TextRenderModeText,
-	pages.TextRenderModeParagraph,
-	pages.TextRenderModeH1,
-	pages.TextRenderModeH2,
-	pages.TextRenderModeH3,
-	pages.TextRenderModeH4,
-	pages.TextRenderModeH5,
-	pages.TextRenderModeH6,
-}
-
 // isDynamicTextWidget reports whether a stored widget is a dynamic text. Stored
 // documents carry Forms$DynamicText; Pages$DynamicText is the SDK spelling.
 func isDynamicTextWidget(widget bson.D) bool {
@@ -3479,19 +3748,17 @@ func isDynamicTextWidget(widget bson.D) bool {
 // Pro cannot open.
 func setDynamicTextRenderModeMut(widget bson.D, value any) error {
 	s, _ := value.(string)
-	for _, mode := range dynamicTextRenderModes {
-		if s != "" && strings.EqualFold(s, string(mode)) {
-			if !bsonnav.DSet(widget, "RenderMode", string(mode)) {
-				// Studio Pro writes RenderMode on every dynamic text; a document
-				// without it is not one this setter should guess a position for.
-				return fmt.Errorf("dynamic text %q has no stored RenderMode property to set",
-					bsonnav.DGetString(widget, "Name"))
-			}
-			return nil
+	if mode, ok := pages.CanonicalTextRenderMode(s); ok && s != "" {
+		if !bsonnav.DSet(widget, "RenderMode", string(mode)) {
+			// Studio Pro writes RenderMode on every dynamic text; a document
+			// without it is not one this setter should guess a position for.
+			return fmt.Errorf("dynamic text %q has no stored RenderMode property to set",
+				bsonnav.DGetString(widget, "Name"))
 		}
+		return nil
 	}
-	names := make([]string, len(dynamicTextRenderModes))
-	for i, mode := range dynamicTextRenderModes {
+	names := make([]string, len(pages.TextRenderModes))
+	for i, mode := range pages.TextRenderModes {
 		names[i] = string(mode)
 	}
 	return fmt.Errorf("invalid RenderMode %q for dynamic text %q: expected one of %s",
@@ -4070,6 +4337,49 @@ func setWidgetContentMut(widget bson.D, value any) error {
 // create page writes; and a widget with no label slot at all (a button) is
 // refused by name, as Caption is, instead of reporting "Altered page".
 func setWidgetLabelMut(widget bson.D, value any) error {
+	if err := writeWidgetLabelMut(widget, value); err != nil {
+		return err
+	}
+	if text, _ := value.(string); text != "" {
+		clearScreenReaderCaption(widget)
+	}
+	return nil
+}
+
+// clearScreenReaderCaption drops an input's screen-reader caption once it shows a
+// visible label. Mendix allows one or the other — both is CE6901 "Label caption
+// and Screen reader caption cannot be defined together" — and Studio Pro hides
+// the screen-reader caption as soon as a label is shown. A Studio Pro-authored
+// caption on a label-less input made `set (Label: …)` pass check and exec and
+// then fail the build (ako/mxcli#3218). The caption is written null, as create
+// page writes it for a labelled input; an empty template (Studio Pro's unset
+// caption) is left as stored.
+func clearScreenReaderCaption(widget bson.D) {
+	srl := bsonnav.DGetDoc(widget, "ScreenReaderLabel")
+	if srl == nil || !clientTemplateHasText(srl) {
+		return
+	}
+	bsonnav.DSet(widget, "ScreenReaderLabel", nil)
+}
+
+// clientTemplateHasText reports whether a Forms$ClientTemplate holds any
+// translation with text in its Template or Fallback.
+func clientTemplateHasText(tmpl bson.D) bool {
+	for _, k := range []string{"Template", "Fallback"} {
+		txt := bsonnav.DGetDoc(tmpl, k)
+		if txt == nil {
+			continue
+		}
+		for _, item := range bsonnav.DGetArrayElements(bsonnav.ToBsonA(bsonnav.DGet(txt, "Items"))) {
+			if tr, ok := item.(bson.D); ok && bsonnav.DGetString(tr, "Text") != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeWidgetLabelMut(widget bson.D, value any) error {
 	if tmpl := bsonnav.DGetDoc(widget, "LabelTemplate"); tmpl != nil {
 		return setTranslatableText(tmpl, "LabelTemplate", value)
 	}
@@ -4513,6 +4823,27 @@ func errExpressionNotAString(propName string, _ any) error {
 		propName, propName)
 }
 
+// PrimitiveParameterNames lists the stored document's primitive-typed
+// parameters (String, Integer, …) by name. ParamScope holds only the
+// entity-typed ones; ALTER's builder needs these too, or a `{1} = $Title`
+// template parameter is written unbound (ako/mxcli#2798).
+func (m *Mutator) PrimitiveParameterNames() []string {
+	var names []string
+	for _, el := range bsonnav.DGetArrayElements(bsonnav.DGet(m.rawData, "Parameters")) {
+		doc, ok := el.(bson.D)
+		if !ok {
+			continue
+		}
+		name := bsonnav.DGetString(doc, "Name")
+		pt := bsonnav.DGetDoc(doc, "ParameterType")
+		if name == "" || pt == nil || bsonnav.DGetString(pt, "$Type") == "DataTypes$ObjectType" {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
 // PageVariableNames lists the stored document's page variables (its
 // Forms$LocalVariable entries), by name.
 func (m *Mutator) PageVariableNames() []string {
@@ -4548,4 +4879,39 @@ func setColumnAttributeBinding(valDoc bson.D, propName, kind string, b backend.A
 		{Key: "EntityRef", Value: widgetobj.AttributeEntityRefBSON(b.Steps)},
 	})
 	return nil
+}
+
+// setWidgetTabIndexMut sets a widget's TabIndex, which every Forms$ widget
+// stores (ako/mxcli#3168). The stored integer width is kept: Studio Pro writes
+// int64 and older mxcli builds int32, and changing the width churns the unit.
+// A widget that stores no TabIndex is refused rather than given one.
+func setWidgetTabIndexMut(widget bson.D, value any) error {
+	var n int64
+	switch v := value.(type) {
+	case int:
+		n = int64(v)
+	case int32:
+		n = int64(v)
+	case int64:
+		n = v
+	case float64:
+		if v != float64(int64(v)) {
+			return fmt.Errorf("TabIndex must be a whole number, got %v", v)
+		}
+		n = int64(v)
+	default:
+		return fmt.Errorf("TabIndex must be a whole number, got %v", value)
+	}
+	for i := range widget {
+		if widget[i].Key != "TabIndex" {
+			continue
+		}
+		if _, ok := widget[i].Value.(int32); ok {
+			widget[i].Value = int32(n)
+		} else {
+			widget[i].Value = n
+		}
+		return nil
+	}
+	return fmt.Errorf("a %s stores no TabIndex", bsonnav.DGetString(widget, "$Type"))
 }

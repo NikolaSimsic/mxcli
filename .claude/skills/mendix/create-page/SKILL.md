@@ -12,15 +12,15 @@ description: "CREATE PAGE syntax reference — parameters, variables, layouts, a
 |---|---|
 | 28-43 | Reference files |
 | 44-46 | Overview |
-| 47-222 | Syntax |
-| 223-293 | Basic Examples |
-| 294-318 | Modifying Existing Pages |
-| 319-440 | Conditional Visibility and Editability |
-| 441-610 | Known Limitations |
-| 611-619 | Tips |
-| 620-646 | Related Commands |
-| 647-671 | PLUGGABLEWIDGET Escape Hatch |
-| 672-675 | See Also |
+| 47-231 | Syntax |
+| 232-302 | Basic Examples |
+| 303-327 | Modifying Existing Pages |
+| 328-453 | Conditional Visibility and Editability |
+| 454-623 | Known Limitations |
+| 624-632 | Tips |
+| 633-659 | Related Commands |
+| 660-684 | PLUGGABLEWIDGET Escape Hatch |
+| 685-688 | See Also |
 
 <!-- /skill-index -->
 # CREATE PAGE - MDL Syntax Guide
@@ -63,6 +63,13 @@ create [or replace] page Module.PageName
 }
 ```
 
+**Write a page URL without a leading slash: `url: 'tasks'`.** From Mendix 10 on a
+leading slash is CE0899 "The URL not must start with a slash." Mendix 9 requires the
+slash (CE0560), and mxcli adds it when it writes the page to a 9.x project, so the
+same script builds on both; `url: '/tasks'` is accepted on Mendix 9 too. Either way
+the app serves the page under `/p/tasks`. `mxcli check -p` applies the rule for the
+project's version (MDL122).
+
 **Parameter names are held to the platform's reserved words.** A page or snippet
 parameter named `Context`, `Type`, `Id`, `Owner`, `Object`, `CurrentUser` or a Java
 keyword (`Class`, `New`, …), in any case, is CE7247 "The name 'Context' is a reserved
@@ -102,11 +109,13 @@ Both are optional and can be changed later with `alter page … { set (Class: '�
 | Password field | `Password: true` | `textbox tbPw (attribute: Secret, Password: true)` |
 | Submit while typing | `SubmitBehaviour: WhileEditing` (+ `SubmitOnInputDelay: <ms>`) on textbox / textarea | `textbox tbSearch (attribute: Query, SubmitBehaviour: WhileEditing, SubmitOnInputDelay: 500)` — default `OnEndEditing` / `300` |
 | Native keyboard | `KeyboardType: EmailAddress` (`NumberPad`, `DecimalPad`, `PhonePad`, `URL`) on textbox | `textbox tbEmail (attribute: Email, KeyboardType: EmailAddress)` — default `Default` |
+| Accessibility / autofill | `AriaRequired: true` on textbox, textarea, datepicker, radiobuttons; `AutocompletePurpose: PostalCode` (`Off`, `Email`, `StreetAddressLine1`, …) and `Autocomplete: false` on textbox | `textbox tbZip (attribute: Zip, AriaRequired: true, AutocompletePurpose: PostalCode)` — defaults `false`, `On` |
 | Act on Enter | `OnEnterKeyPress: <action>` on a textbox only | `textbox tbSearch (attribute: Query, OnEnterKeyPress: call microflow Mod.ACT_Search(Query = $currentObject))` — Studio Pro's "On enter key press"; same action forms as `OnChange:`. No other widget has it (a textarea neither): refused there |
 | Focus in / out | `OnEnter: <action>`, `OnLeave: <action>` on any input widget | `datepicker dp (attribute: Due, OnLeave: call microflow Mod.ACT_Validate(Item = $currentObject))` — Studio Pro's "On enter" / "On leave"; focus, not the Enter key |
 | Layout grid width | `Width: FullWidth \| FixedWidth` on layoutgrid | `layoutgrid lg (Width: FixedWidth) { ... }` — default `FullWidth` |
 | Widget validation | `Validation: '<expr>'` + `ValidationMessage: '<text>'` | `Validation: 'length(toString($value)) > 0'` — quoted, not `[bracketed]` |
 | Variable binding | `datasource: $Var` | `dataview dv (datasource: $Product) { ... }` |
+| The enclosing row or object | `datasource: $currentObject` on a data view inside a list view, data view or gallery | `listview lv (datasource: database M.Thing) { dataview dv (datasource: $currentObject) { ... } }` — refused at page level (MDL-PAGE22) |
 | Action binding | `action: type` | `actionbutton btn (caption: 'Save', action: save changes)` |
 | Database source | `datasource: database entity` | `datagrid dg (datasource: database Module.Entity)` |
 | Database source over an association | `datasource: database from $Ctx/Assoc/Entity` — list view; on **Mendix 9** also a pluggable widget (repeater, gallery, grid), whose `where` must then be simple rows (`Attr op value` joined by `and`) | `repeater r (datasource: database from $Form/M.Item_Form/M.Item sort by Seq asc)` |
@@ -414,6 +423,10 @@ Mendix expressions have no roles function.
 > build rather than as a parse error. See the Mendix reference guide:
 > [XPath constraint functions](https://docs.mendix.com/refguide/xpath-constraint-functions/),
 > [XPath keywords](https://docs.mendix.com/refguide/xpath-keywords-and-system-variables/).
+>
+> **A page expression is a client expression:** `formatDecimal(value)` takes no format or language
+> tag there (it formats by the user's locale), and `parseDecimal(value [, default])` no format —
+> both CE0117 (`check` flags them as E006/E005). For a fixed pattern, fill a String attribute in a microflow.
 
 > **An unparseable conditional is an error, not a silent drop.** If the
 > expression in `visible:` / `editable:` can't be parsed, the

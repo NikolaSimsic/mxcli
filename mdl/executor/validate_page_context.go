@@ -258,7 +258,10 @@ func walkWidgetsWithContext(widgets []*ast.WidgetV3, paramNames map[string]bool,
 			case "parameter":
 				// Strip leading $ if present
 				paramRef := strings.TrimPrefix(ds.Reference, "$")
-				if paramRef != "" && !paramNames[paramRef] {
+				// A data view inside a data container takes the container's
+				// object (ako/mxcli#3316).
+				enclosing := strings.EqualFold(paramRef, "currentObject") && hasEntityContext && strings.EqualFold(w.Type, "dataview")
+				if paramRef != "" && !paramNames[paramRef] && !enclosing {
 					*errors = append(*errors,
 						fmt.Sprintf("widget '%s': parameter DataSource references '$%s' but no such parameter is declared in Params", w.Name, paramRef))
 				}
@@ -311,7 +314,7 @@ var alwaysNamedKinds = map[string]bool{
 	"linkbutton": true, "title": true, "label": true, "dynamictext": true, "statictext": true,
 	"snippetcall": true, "dataview": true, "listview": true, "datagrid": true, "gallery": true,
 	"container": true, "customcontainer": true, "groupbox": true, "tabcontainer": true,
-	"layoutgrid": true, "navigationlist": true, "staticimage": true, "dynamicimage": true,
+	"layoutgrid": true, "table": true, "navigationlist": true, "staticimage": true, "dynamicimage": true,
 	"image": true, "scrollcontainer": true, "navigationtree": true, "menubar": true,
 	"simplemenubar": true, "sidebartoggle": true, "layoutheader": true, "textfilter": true, "numberfilter": true, "dropdownfilter": true,
 	"datefilter": true, "dropdownsort": true,
@@ -332,7 +335,11 @@ func checkMissingWidgetNames(widgets []*ast.WidgetV3) []string {
 				nameless := false
 				switch kind {
 				case "row":
-					nameless = parent == "layoutgrid"
+					// A classic table's rows are nameless too (ako/mxcli#2622).
+					nameless = parent == "layoutgrid" || parent == "table"
+				case "cell":
+					// A table cell is addressed by position, never by name.
+					nameless = parent == "row"
 				case "column":
 					// A row's columns are layout grid columns, standalone row
 					// or not (buildContainerWithRowV3).

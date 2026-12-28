@@ -50,8 +50,8 @@ type FlowLayoutResult struct {
 	Objects int    // objects in the flow
 	Moved   int    // objects whose position or size changed
 	Flows   int    // sequence flows whose anchors or curve changed
-	// Restyled says the flow's @mxcli-layout documentation line changed: it is
-	// now laid out in a different style than the one it recorded.
+	// Restyled says an @mxcli-layout documentation line an older release wrote
+	// was removed (ako/mxcli#2635).
 	Restyled bool
 	Refused  string // why the flow was left alone; empty when it was laid out
 }
@@ -65,7 +65,9 @@ func (r FlowLayoutResult) Changed() bool { return r.Moved > 0 || r.Flows > 0 || 
 // A flow that cannot be laid out safely is reported in Refused, not as an
 // error: a batch over a module should skip it and carry on.
 func (e *Executor) LayoutFlow(kind string, name ast.QualifiedName, dryRun bool) (FlowLayoutResult, error) {
-	return layoutFlow(e.newExecContext(context.Background()), kind, name, dryRun)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return layoutFlow(ctx, kind, name, dryRun)
 }
 
 // Modules lists the connected project's modules.
@@ -108,7 +110,37 @@ func (e *Executor) ListFlowNames(moduleName string) (mfs []string, nfs []string,
 	return mfs, nfs, nil
 }
 
+// layoutFlow lays the flow out from the spelling of its end that moves less.
+// The stored graph does not say whether a body ended with `return;` or fell
+// through to its end, and the builder draws the two half a step apart, so a
+// flow written without the return read as moved on every run (describe
+// leaves such an end implicit for the same reason, flowLayoutKeep.implicitEnd).
+// The spellings differ only in that end, so the one that moves less is the one
+// that keeps it where it is.
 func layoutFlow(ctx *ExecContext, kind string, name ast.QualifiedName, dryRun bool) (FlowLayoutResult, error) {
+	explicit, err := layoutFlowSpelled(ctx, kind, name, true, false)
+	if err != nil {
+		return explicit, err
+	}
+	implicitEnd := false
+	if explicit.Refused == "" && (explicit.Moved > 0 || explicit.Flows > 0) {
+		implicit, err := layoutFlowSpelled(ctx, kind, name, true, true)
+		if err == nil && implicit.Refused == "" && implicit.Moved+implicit.Flows < explicit.Moved+explicit.Flows {
+			implicitEnd = true
+			if dryRun {
+				return implicit, nil
+			}
+		}
+	}
+	if dryRun {
+		return explicit, nil
+	}
+	return layoutFlowSpelled(ctx, kind, name, false, implicitEnd)
+}
+
+// layoutFlowSpelled is layoutFlow, with implicitEnd building the description
+// with its last top-level return left implicit (dropImplicitEnd).
+func layoutFlowSpelled(ctx *ExecContext, kind string, name ast.QualifiedName, dryRun, implicitEnd bool) (FlowLayoutResult, error) {
 	res := FlowLayoutResult{Kind: kind, Name: name.String()}
 	if !dryRun && !ctx.ConnectedForWrite() {
 		return res, mdlerrors.NewNotConnectedWrite()
@@ -118,7 +150,7 @@ func layoutFlow(ctx *ExecContext, kind string, name ast.QualifiedName, dryRun bo
 	if err != nil {
 		return res, err
 	}
-	rebuilt, err := rebuildFlowLayout(ctx, kind, name)
+	rebuilt, err := rebuildFlowLayout(ctx, kind, name, implicitEnd)
 	if err != nil {
 		res.Refused = err.Error()
 		return res, nil
@@ -141,14 +173,10 @@ func layoutFlow(ctx *ExecContext, kind string, name ast.QualifiedName, dryRun bo
 	}
 	patched := plan.apply(doc)
 	res.Moved, res.Flows = plan.movedObjects, plan.changedFlows
-	// The flow now records the style it was laid out in (flowlayout_config.go).
-	// Only the marker line changes; the rest of the documentation is the stored
-	// text, not the description's normal form of it.
-	style, err := ctx.ProjectFlowLayout()
-	if err != nil {
-		return res, fmt.Errorf("layout config: %w", err)
-	}
-	res.Restyled = setLayoutString(patched, "Documentation", withFlowLayoutMarker(stored.documentation, *style))
+	// A marker line an older release wrote goes (flowlayout_config.go). Only that
+	// line changes; the rest of the documentation is the stored text, not the
+	// description's normal form of it.
+	res.Restyled = setLayoutString(patched, "Documentation", withoutFlowLayoutMarker(stored.documentation))
 	if !res.Changed() || dryRun {
 		return res, nil
 	}
@@ -157,7 +185,11 @@ func layoutFlow(ctx *ExecContext, kind string, name ast.QualifiedName, dryRun bo
 	if err != nil {
 		return res, mdlerrors.NewBackend("encode "+kind+" "+name.String(), err)
 	}
-	if err := ctx.Backend.UpdateRawUnit(string(stored.id), out); err != nil {
+	// A patch of the stored bytes, not a rebuild: the loop boxes it fitted to
+	// their bodies are meant, and carrying the stored sizes back (as a rebuild
+	// is) kept every one at its old size while reporting it moved
+	// (ako/mxcli#2564).
+	if err := ctx.Backend.UpdateRawUnitPatch(string(stored.id), out); err != nil {
 		return res, mdlerrors.NewBackend("write "+kind+" "+name.String(), err)
 	}
 	return res, nil
@@ -210,8 +242,10 @@ func storedFlow(ctx *ExecContext, kind string, name ast.QualifiedName) (*layoutG
 }
 
 // rebuildFlowLayout describes the stored flow, strips its layout annotations and
-// builds it again the way CREATE would — without writing anything.
-func rebuildFlowLayout(ctx *ExecContext, kind string, name ast.QualifiedName) (*layoutGraph, error) {
+// builds it again the way CREATE would — without writing anything. With
+// implicitEnd the description's last top-level return, when it is the one a
+// body falling through to its end makes, is left out (dropImplicitEnd).
+func rebuildFlowLayout(ctx *ExecContext, kind string, name ast.QualifiedName, implicitEnd bool) (*layoutGraph, error) {
 	var mdl string
 	var err error
 	if kind == "nanoflow" {
@@ -235,6 +269,9 @@ func rebuildFlowLayout(ctx *ExecContext, kind string, name ast.QualifiedName) (*
 		switch s := stmt.(type) {
 		case *ast.CreateMicroflowStmt:
 			stripFlowLayout(s)
+			if implicitEnd {
+				s.Body = dropImplicitEnd(s.Body, s.ReturnType)
+			}
 			built, err := buildMicroflowFromStmt(ctx, s, opts)
 			if err != nil {
 				return nil, fmt.Errorf("rebuilding it from its description failed: %w", err)
@@ -243,6 +280,9 @@ func rebuildFlowLayout(ctx *ExecContext, kind string, name ast.QualifiedName) (*
 			return &layoutGraph{id: mf.ID, parameters: mf.Parameters, objects: mf.ObjectCollection}, nil
 		case *ast.CreateNanoflowStmt:
 			stripFlowLayout(s)
+			if implicitEnd {
+				s.Body = dropImplicitEnd(s.Body, s.ReturnType)
+			}
 			built, err := buildNanoflowFromStmt(ctx, s, opts)
 			if err != nil {
 				return nil, fmt.Errorf("rebuilding it from its description failed: %w", err)
@@ -252,6 +292,34 @@ func rebuildFlowLayout(ctx *ExecContext, kind string, name ast.QualifiedName) (*
 		}
 	}
 	return nil, fmt.Errorf("its description holds no %s definition", kind)
+}
+
+// dropImplicitEnd returns body without its last statement when that is a
+// top-level `return;` (a void flow) or `return $V;` of the flow's `returns …
+// as $V` variable: the end a body falling through to its end gets. The
+// full-layout description this pass rebuilds from prints that end as an
+// explicit return, and the builder draws an explicit return and a fall-through
+// end half a step apart, so a flow written without the return does not lay out
+// again from its description as it was written (ako/mxcli#1399). The graph
+// is the same either way; layoutFlow takes the spelling that moves less.
+func dropImplicitEnd(body []ast.MicroflowStatement, rt *ast.MicroflowReturnType) []ast.MicroflowStatement {
+	if len(body) == 0 {
+		return body
+	}
+	ret, ok := body[len(body)-1].(*ast.ReturnStmt)
+	if !ok {
+		return body
+	}
+	switch v := ret.Value.(type) {
+	case nil:
+	case *ast.VariableExpr:
+		if rt == nil || rt.Variable == "" || strings.TrimPrefix(rt.Variable, "$") != strings.TrimPrefix(v.Name, "$") {
+			return body
+		}
+	default:
+		return body
+	}
+	return body[:len(body)-1]
 }
 
 // stripFlowLayout clears every layout annotation in a CREATE MICROFLOW or
@@ -291,8 +359,15 @@ func clearLayoutAnnotations(v reflect.Value, seen map[uintptr]bool) {
 			ann.IteratorAnchor = nil
 			ann.BodyTailAnchor = nil
 			ann.Curve = nil
+			ann.TrueCurve = nil
+			ann.FalseCurve = nil
 			ann.Merge = nil
 			ann.Start = nil
+			// A loop's box and a merge's box are layout too (ako/mxcli#2369):
+			// kept, the rebuild drew every loop at its stored size, so a box
+			// too big for its body stayed that size (ako/mxcli#2564).
+			ann.Size = nil
+			ann.MergeSize = nil
 		}
 		clearLayoutAnnotations(v.Elem(), seen)
 	case reflect.Interface:

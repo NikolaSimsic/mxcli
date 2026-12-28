@@ -64,9 +64,11 @@ func (p *parserImpl) Parse(src string, ctx Context) (RobustExpr, []Hint) {
 	hs = append(hs, checkValueLiterals(expr, ctx)...)
 	hs = append(hs, checkSlotKind(expr, ctx)...)
 	hs = append(hs, checkCallArgumentKind(expr, ctx)...)
+	hs = append(hs, checkMemberKind(expr, ctx)...)
 	hs = append(hs, checkTargetKind(expr, ctx)...)
 	hs = append(hs, checkBareIdentifierValue(expr, ctx)...)
 	hs = append(hs, checkStringFuncsComparedWithEmpty(expr, nil, ctx)...)
+	hs = append(hs, checkBlankGuards(expr, ctx)...)
 	return expr, hs
 }
 
@@ -253,7 +255,85 @@ func parseCmp(s *Stream, ctx Context) (RobustExpr, []Hint) {
 	if op == "=" || op == "!=" {
 		hints = append(hints, checkEnumComparedToString(left, right, ctx, opTok)...)
 	}
+	hints = append(hints, checkComparisonKinds(left, right, op, ctx, opTok)...)
+	hints = append(hints, checkOperandKinds(left, right, op, ctx, opTok)...)
 	return &BinExpr{Op: op, L: left, R: right}, hints
+}
+
+// comparisonClass is the class MxBuild compares operands in: Integer, Long and
+// Decimal compare with each other, and every other kind only with itself. "" for
+// a kind this check does not judge (unknown, empty, enumeration, object, list,
+// binary).
+func comparisonClass(k TypeKind) string {
+	switch k {
+	case KindInteger, KindLong, KindDecimal:
+		return "a number"
+	case KindString:
+		return "a String"
+	case KindBoolean:
+		return "a Boolean"
+	case KindDateTime:
+		return "a DateTime"
+	}
+	return ""
+}
+
+// checkComparisonKinds emits E018 for a comparison of two operands MxBuild cannot
+// compare. Found by the check-gap parity sweep (f26), measured on MxBuild 11.16.1:
+// a DateTime, Integer or Boolean against a string literal, and a String against a
+// number, are CE0117 "Error(s) in expression." whether the operator is = or <;
+// a DateTime against [%CurrentDateTime%] and an Integer against 1.5 are clean.
+//
+// Both operands must be typed — argKind types literals, tokens, variables in scope
+// and, with a catalog, attribute paths — so an operand of unknown kind is never
+// reported. An enumeration against a string literal is E001's.
+func checkComparisonKinds(left, right RobustExpr, op string, ctx Context, opTok Token) []Hint {
+	lk, rk := argKind(left, ctx), argKind(right, ctx)
+	if h := booleanComparedWithEmpty(lk, rk, op, ctx, opTok); h != nil {
+		return h
+	}
+	lc, rc := comparisonClass(lk), comparisonClass(rk)
+	if lc == "" || rc == "" || lc == rc {
+		return nil
+	}
+	return []Hint{{
+		Code:     "E018",
+		Slug:     "comparison-kind-mismatch",
+		Severity: hints.SeverityError,
+		Where:    hintsLocation(ctx, opTok.Pos),
+		YouWrote: op,
+		Problem: "Comparing " + lc + " with " + rc + ": Mendix compares only values of the same kind " +
+			"(any two numbers count as one kind), and mxbuild rejects this with CE0117 \"Error(s) in expression.\"",
+		Fix: "Compare like with like: convert one side (toString(), parseInteger(), parseDateTime()) " +
+			"or compare with a value of the right kind.",
+	}}
+}
+
+// booleanComparedWithEmpty reports a Boolean compared with `empty`
+// (ako/mxcli#3057). A Boolean variable or attribute is always true or false —
+// Mendix has no empty Boolean — and MxBuild rejects `$Obj/Flag != empty` and
+// `$Flag = empty` with CE0117 "Error(s) in expression.", where `empty` against
+// any other kind (a DateTime, a String, an object) is clean. Same code as the
+// other comparisons MxBuild cannot make, so every tier that reports E018 reports
+// this too.
+func booleanComparedWithEmpty(lk, rk TypeKind, op string, ctx Context, opTok Token) []Hint {
+	if op != "=" && op != "!=" {
+		return nil
+	}
+	if !(lk == KindBoolean && rk == KindEmpty) && !(lk == KindEmpty && rk == KindBoolean) {
+		return nil
+	}
+	return []Hint{{
+		Code:     "E018",
+		Slug:     "comparison-kind-mismatch",
+		Severity: hints.SeverityError,
+		Where:    hintsLocation(ctx, opTok.Pos),
+		YouWrote: op + " empty",
+		Problem: "Comparing a Boolean with empty: a Boolean is always true or false, never empty, " +
+			"and mxbuild rejects this with CE0117 \"Error(s) in expression.\"",
+		Fix: "Compare with true or false, or use the Boolean itself as the condition " +
+			"(write $Flag, or not($Flag), instead of $Flag != empty).",
+	}}
 }
 
 // neverEmptyStringFuncs are the String built-ins whose result is never
@@ -418,49 +498,98 @@ func neverEmptyCallAgainstEmpty(side, other RobustExpr) *CallExpr {
 // nothing else. A comparison has no slot: the only thing that says "this is an
 // enumeration" is the other operand, which means resolving an attribute path.
 // It is the shape the proposal opens with (`if $Order/Status = 'Open'`) and the
-// one a person actually writes.
+// one a person actually writes. An enumeration variable or parameter
+// (`if $Status = 'Open'`) is the same defect and is resolved the same way.
 //
 // Same code and message as the slot form on purpose: one defect should not have
 // two names depending on where it was spotted.
 func checkEnumComparedToString(left, right RobustExpr, ctx Context, opTok Token) []Hint {
-	lit, path := pairEnumPathWithStringLit(left, right)
-	if lit == nil || path == nil {
+	lit, other := pairStringLitWithOperand(left, right)
+	if lit == nil {
 		return nil
 	}
-	enumQN, ok := attributePathEnumQN(path, ctx)
-	if !ok {
+	var enumQN, attrName, what string
+	switch n := other.(type) {
+	case *AttributePathExpr:
+		qn, ok := attributePathEnumQN(n, ctx)
+		if !ok {
+			return nil
+		}
+		enumQN, attrName, what = qn, n.Path[len(n.Path)-1], "attribute"
+	case *VariableExpr:
+		// An enumeration variable or parameter against a literal is the same
+		// CE0117 (measured on 11.14.0, ako/mxcli#3092); only the attribute
+		// path was paired before.
+		qn, ok := variableEnumQN(n, ctx)
+		if !ok {
+			return nil
+		}
+		enumQN, what = qn, "variable"
+	default:
 		return nil
 	}
-	vals, _ := ctx.Catalog.EnumCases(enumQN)
+	var vals []string
+	fix := "Write the value as <Module>.<Enumeration>." + lit.Value
+	if enumQN != "" {
+		vals, _ = ctx.Catalog.EnumCases(enumQN)
+		fix = enumQN + "." + lit.Value
+	}
 	return []Hint{{
 		Code:     "E001",
 		Slug:     "enum-string-mismatch",
 		Severity: hints.SeverityError,
 		Where:    hintsLocation(ctx, opTok.Pos),
 		YouWrote: "'" + lit.Value + "'",
-		Problem: "Comparing or assigning an Enumeration attribute against " +
+		Problem: "Comparing or assigning an Enumeration " + what + " against " +
 			"a string literal. In Mendix expressions, enumeration values " +
 			"must be written as Module.Enum.Value, never as a quoted string.",
-		Fix: enumQN + "." + lit.Value,
+		Fix: fix,
 		Reference: &hints.Reference{
 			Enum:          enumQN,
 			EnumValues:    vals,
-			AttributeName: path.Path[len(path.Path)-1],
+			AttributeName: attrName,
 		},
 	}}
 }
 
-// pairEnumPathWithStringLit returns the operands when one side is a string
-// literal and the other an attribute path, in either order.
-func pairEnumPathWithStringLit(left, right RobustExpr) (*StringLit, *AttributePathExpr) {
-	if lit, ok := left.(*StringLit); ok {
-		if path, ok := right.(*AttributePathExpr); ok {
-			return lit, path
+// variableEnumQN reports whether a variable holds an enumeration, and which
+// one when that is known. A parameter declared `enum M.E` is recorded in the
+// entity scope by its enumeration's name and resolved through the catalog
+// (exprEnumQN); a variable the kind scope calls an Enumeration — a DECLARE
+// written `enum M.E` — is one even when the catalog does not know M.E yet,
+// because the script creates it.
+func variableEnumQN(v *VariableExpr, ctx Context) (string, bool) {
+	if qn := exprEnumQN(v, ctx); qn != "" {
+		return qn, true
+	}
+	if ctx.Scope == nil {
+		return "", false
+	}
+	if k, ok := ctx.Scope.Lookup(v.Name); !ok || k != KindEnumeration {
+		return "", false
+	}
+	if ctx.Entities != nil && ctx.Catalog != nil {
+		if qn, ok := ctx.Entities.VariableEntity(v.Name); ok {
+			if _, known := ctx.Catalog.EnumCases(qn); known {
+				return qn, true
+			}
 		}
 	}
-	if lit, ok := right.(*StringLit); ok {
-		if path, ok := left.(*AttributePathExpr); ok {
-			return lit, path
+	return "", true
+}
+
+// pairStringLitWithOperand returns the string literal and the other operand
+// when exactly one side is a string literal, in either order.
+func pairStringLitWithOperand(left, right RobustExpr) (*StringLit, RobustExpr) {
+	l, r := unwrapParens(left), unwrapParens(right)
+	if lit, ok := l.(*StringLit); ok {
+		if _, both := r.(*StringLit); !both {
+			return lit, r
+		}
+	}
+	if lit, ok := r.(*StringLit); ok {
+		if _, both := l.(*StringLit); !both {
+			return lit, l
 		}
 	}
 	return nil, nil
@@ -494,6 +623,9 @@ func parseAdd(s *Stream, ctx Context) (RobustExpr, []Hint) {
 					Fix: "Wrap the non-String operand in toString().",
 				})
 			}
+			hs = append(hs, checkPlusOperands(left, right, ctx, opTok)...)
+		} else {
+			hs = append(hs, checkArithmeticOperands(left, right, opTok.Text, ctx, opTok)...)
 		}
 		left = &BinExpr{Op: opTok.Text, L: left, R: right}
 	}
@@ -510,10 +642,12 @@ func parseMul(s *Stream, ctx Context) (RobustExpr, []Hint) {
 		if t.Kind != TokStar && t.Kind != TokColon && !isDivMod {
 			break
 		}
-		op := s.Consume().Text
+		opTok := s.Consume()
+		op := opTok.Text
 		right, h := parseUnary(s, ctx)
-		left = &BinExpr{Op: op, L: left, R: right}
 		hints = append(hints, h...)
+		hints = append(hints, checkArithmeticOperands(left, right, op, ctx, opTok)...)
+		left = &BinExpr{Op: op, L: left, R: right}
 	}
 	return left, hints
 }
@@ -595,10 +729,21 @@ func parseIdentLed(s *Stream, ctx Context) (RobustExpr, []Hint) {
 	t := s.Consume()
 	name := t.Text
 	switch strings.ToLower(name) {
-	case "true":
-		return &BoolLit{baseNode: baseNode{P: t.Pos}, Value: true}, nil
-	case "false":
-		return &BoolLit{baseNode: baseNode{P: t.Pos}, Value: false}, nil
+	case "true", "false":
+		// XPath writes a Boolean as `true()` / `false()`. Returning the literal
+		// before the call check left `()` on the stream, so the parse ended
+		// there and dropped everything after it — `[A = false() or B]` read as
+		// `A = false` (ako/mxcli#2398).
+		if ctx.XPath && s.Peek().Kind == TokLParen {
+			mark := s.Mark()
+			s.Consume()
+			if s.Peek().Kind == TokRParen {
+				s.Consume()
+			} else {
+				s.Reset(mark)
+			}
+		}
+		return &BoolLit{baseNode: baseNode{P: t.Pos}, Value: strings.EqualFold(name, "true")}, nil
 	case "empty":
 		return &EmptyExpr{baseNode: baseNode{P: t.Pos}}, nil
 	case "null":
@@ -823,7 +968,9 @@ func parseIfThenElse(s *Stream, ctx Context, p Position) (RobustExpr, []Hint) {
 	if matchKeyword(s, "else") {
 		els, h3 = parseOr(s, ctx)
 	}
-	return &IfThenElseExpr{baseNode: baseNode{P: p}, Cond: cond, Then: thn, Else: els}, append(append(h1, h2...), h3...)
+	hs := append(append(h1, h2...), h3...)
+	hs = append(hs, checkIfThenElse(cond, thn, els, ctx, p)...)
+	return &IfThenElseExpr{baseNode: baseNode{P: p}, Cond: cond, Then: thn, Else: els}, hs
 }
 
 func matchKeyword(s *Stream, kw string) bool {
@@ -848,26 +995,33 @@ func matchKeyword(s *Stream, kw string) bool {
 // function argument or a condition is an operand, not the value; the
 // comparison form of the enum mistake has its own check
 // (checkEnumComparedToString), which resolves the other operand instead.
+//
+// The literal that IS the whole expression is told apart (bare): in a
+// CREATE/CHANGE member exec rewrites exactly that one to the qualified value.
 func checkValueLiterals(expr RobustExpr, ctx Context) []Hint {
+	return checkValueLiteralsAt(expr, ctx, true)
+}
+
+func checkValueLiteralsAt(expr RobustExpr, ctx Context, bare bool) []Hint {
 	switch n := expr.(type) {
 	case *StringLit:
-		return checkValueStringLit(n, ctx)
+		return checkValueStringLit(n, ctx, bare)
 	case *ParenExpr:
-		return checkValueLiterals(n.Inner, ctx)
+		return checkValueLiteralsAt(n.Inner, ctx, false)
 	case *IfThenElseExpr:
 		var hs []Hint
 		if n.Then != nil {
-			hs = append(hs, checkValueLiterals(n.Then, ctx)...)
+			hs = append(hs, checkValueLiteralsAt(n.Then, ctx, false)...)
 		}
 		if n.Else != nil {
-			hs = append(hs, checkValueLiterals(n.Else, ctx)...)
+			hs = append(hs, checkValueLiteralsAt(n.Else, ctx, false)...)
 		}
 		return hs
 	}
 	return nil
 }
 
-func checkValueStringLit(node *StringLit, ctx Context) []Hint {
+func checkValueStringLit(node *StringLit, ctx Context, bare bool) []Hint {
 	var hs []Hint
 	v := node.Value
 	if v == "true" || v == "false" || v == "True" || v == "False" {
@@ -886,14 +1040,14 @@ func checkValueStringLit(node *StringLit, ctx Context) []Hint {
 			})
 		}
 	}
-	return append(hs, checkStringLitVsSlot(node, ctx)...)
+	return append(hs, checkStringLitVsSlot(node, ctx, bare)...)
 }
 
-func checkStringLitVsSlot(node *StringLit, ctx Context) []Hint {
+func checkStringLitVsSlot(node *StringLit, ctx Context, bare bool) []Hint {
 	if ctx.Catalog == nil || ctx.SlotPath == "" {
 		return nil
 	}
-	_, qual := splitSlotQual(ctx.SlotPath)
+	base, qual := splitSlotQual(ctx.SlotPath)
 	entity, attr := splitEntityAttr(qual)
 	if entity == "" || attr == "" {
 		return nil
@@ -903,7 +1057,10 @@ func checkStringLitVsSlot(node *StringLit, ctx Context) []Hint {
 		return nil
 	}
 	enumQN, _ := ctx.Catalog.AttributeEnumQN(entity, attr)
-	vals, _ := ctx.Catalog.EnumCases(enumQN)
+	vals, known := ctx.Catalog.EnumCases(enumQN)
+	if bare && (base == "ChangeItem.Value" || base == "CreateItem.Value") {
+		return checkBareEnumMemberLiteral(node, ctx, entity, attr, enumQN, vals, known)
+	}
 	return []Hint{{
 		Code:     "E001",
 		Slug:     "enum-string-mismatch",
@@ -914,6 +1071,55 @@ func checkStringLitVsSlot(node *StringLit, ctx Context) []Hint {
 			"a string literal. In Mendix expressions, enumeration values " +
 			"must be written as Module.Enum.Value, never as a quoted string.",
 		Fix: enumQN + "." + node.Value,
+		Reference: &hints.Reference{
+			Enum:          enumQN,
+			EnumValues:    vals,
+			AttributeName: attr,
+			EntityType:    entity,
+		},
+	}}
+}
+
+// checkBareEnumMemberLiteral judges `Attr = 'Value'` as a whole CREATE/CHANGE
+// member value on an enumeration attribute. That form is not a String: exec
+// stores it as the qualified value (memberExpressionToString writes the
+// attribute's enumeration + "." + the literal), and measured on Mendix 11.14.0
+// it builds clean. What exec does not do is check the literal is one of the
+// enumeration's values, so 'Opne' is stored as M.Enum.Opne and the build fails
+// with CE1613 "The selected enumeration value … no longer exists". Refuse
+// exactly that one, naming the values. Unknown cases (the enumeration is not in
+// the catalog) cannot be judged, and are left alone.
+func checkBareEnumMemberLiteral(node *StringLit, ctx Context, entity, attr, enumQN string, vals []string, known bool) []Hint {
+	if !known || len(vals) == 0 {
+		return nil
+	}
+	fix := ""
+	for _, v := range vals {
+		if v == node.Value {
+			return nil
+		}
+		if fix == "" && strings.EqualFold(v, node.Value) {
+			fix = enumQN + "." + v
+		}
+	}
+	if fix == "" {
+		qualified := make([]string, len(vals))
+		for i, v := range vals {
+			qualified[i] = enumQN + "." + v
+		}
+		fix = "one of " + strings.Join(qualified, ", ")
+	}
+	return []Hint{{
+		Code:     "E001",
+		Slug:     "enum-string-mismatch",
+		Severity: hints.SeverityError,
+		Where:    hintsLocation(ctx, node.P),
+		YouWrote: "'" + node.Value + "'",
+		Problem: "'" + node.Value + "' is not a value of enumeration " + enumQN +
+			" (attribute " + attr + " of " + entity + "). A quoted value here is stored as " +
+			enumQN + "." + node.Value + ", which does not exist, so the build fails with CE1613. " +
+			"Valid values: " + strings.Join(vals, ", ") + ".",
+		Fix: fix,
 		Reference: &hints.Reference{
 			Enum:          enumQN,
 			EnumValues:    vals,
@@ -1020,7 +1226,9 @@ func inferKind(e RobustExpr, ctx Context) TypeKind {
 		return KindString
 	case *AttributePathExpr:
 		return attributePathKind(n, ctx)
-	case *QNameExpr, *ConstantRef, *RecoveredExpr:
+	case *ConstantRef:
+		return constantKind(n, ctx)
+	case *QNameExpr, *RecoveredExpr:
 		return KindUnknown
 	}
 	return KindUnknown

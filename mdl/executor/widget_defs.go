@@ -22,8 +22,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/mendixlabs/mxcli/mdl/types"
 	"github.com/mendixlabs/mxcli/sdk/widgets/mpk"
@@ -79,7 +81,7 @@ func RefreshWidgetDefinitions(projectPath string, force bool, output io.Writer) 
 	// from the project; the built-in def overrides any .mpk-derived one.
 	builtinRegistry, _ := NewWidgetRegistry()
 
-	widgets, unparseable := scanProjectWidgets(matches)
+	widgets, unparseable := scanProjectWidgets(matches, builtinWidgetKeywords(builtinRegistry))
 	stats.Skipped += unparseable
 
 	for _, w := range widgets {
@@ -130,6 +132,7 @@ func RefreshWidgetDefinitions(projectPath string, force bool, output io.Writer) 
 		if err := writeDefinitionFile(outPath, freshData); err != nil {
 			return stats, fmt.Errorf("failed to write %s: %w", outPath, err)
 		}
+		removeRenamedDefinitions(outputDir, outPath, mpkDef.ID)
 		if output != nil {
 			kind := "custom"
 			if mpkDef.IsPluggable {
@@ -165,7 +168,13 @@ type projectWidget struct {
 // are both KEYBOARDSHORTCUT. Each overwrote the other's definition on every
 // refresh, so one widget had none and every refresh rewrote both (#1848).
 // Everything that maps a widget to its definition file must name it here.
-func scanProjectWidgets(mpkPaths []string) ([]projectWidget, int) {
+//
+// A keyword reserved for another widget — an embedded definition's or a
+// built-in Forms widget's, in reserved — is taken as well: List View
+// Controls' DropDownFilter derived DROPDOWNFILTER, the Data grid 2 drop-down
+// filter's keyword, and the registry then refused the definition on every
+// load (ako/mxcli#2707).
+func scanProjectWidgets(mpkPaths []string, reserved map[string]string) ([]projectWidget, int) {
 	var widgets []projectWidget
 	unparseable := 0
 	seenID := map[string]bool{}
@@ -186,11 +195,24 @@ func scanProjectWidgets(mpkPaths []string) ([]projectWidget, int) {
 		}
 	}
 
-	byName := map[string][]int{}
 	taken := map[string]bool{}
+	for name := range reserved {
+		taken[name] = true
+	}
+	for _, w := range widgets {
+		taken[w.mdlName] = true
+	}
+	for i, w := range widgets {
+		if owner, ok := reserved[w.mdlName]; ok && owner != w.def.ID {
+			widgets[i].mdlName = qualifiedMDLName(w.def, taken)
+			taken[widgets[i].mdlName] = true
+			log.Printf("info: widget %s derives %s, a built-in keyword; it is registered as %s",
+				w.def.ID, w.mdlName, widgets[i].mdlName)
+		}
+	}
+	byName := map[string][]int{}
 	for i, w := range widgets {
 		byName[w.mdlName] = append(byName[w.mdlName], i)
-		taken[w.mdlName] = true
 	}
 	names := make([]string, 0, len(byName))
 	for name, idx := range byName {
@@ -223,7 +245,55 @@ func scanProjectWidgets(mpkPaths []string) ([]projectWidget, int) {
 
 // genericIDSegments are widget-ID segments that say nothing about whose widget
 // it is, so they do not make a name distinct.
-var genericIDSegments = map[string]bool{"com": true, "mendix": true, "widget": true, "widgets": true, "web": true, "native": true}
+var genericIDSegments = map[string]bool{"com": true, "mendix": true, "widget": true, "widgets": true, "web": true, "native": true,
+	// com.mendix.widget.custom.<package>.<Widget>: the package names it
+	// (ako/mxcli#2707: listviewcontrols.DropDownFilter).
+	"custom": true}
+
+// builtinWidgetKeywords are the keywords no project widget may derive, each
+// with the widget it belongs to: the embedded definitions' (DROPDOWNFILTER is
+// the Data grid 2 drop-down filter's) and the built-in Forms widgets', which
+// belong to none ("").
+func builtinWidgetKeywords(reg *WidgetRegistry) map[string]string {
+	out := map[string]string{}
+	for k := range builderOwnedWidgetKeywords {
+		out[strings.ToUpper(k)] = ""
+	}
+	if reg != nil {
+		for k, id := range reg.embeddedIDs {
+			out[k] = id
+		}
+	}
+	return out
+}
+
+// removeRenamedDefinitions deletes a definition an earlier run generated for
+// widgetID under another name: renaming a widget off a taken keyword would
+// otherwise leave the old file, and the registry would keep warning about it.
+// Only a generated file (it carries generatorVersion) for the same widget is
+// removed; a hand-written one is the author's.
+func removeRenamedDefinitions(dir, keep, widgetID string) {
+	files, _ := filepath.Glob(filepath.Join(dir, "*.def.json"))
+	for _, f := range files {
+		if f == keep {
+			continue
+		}
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var stamp struct {
+			WidgetID         string `json:"widgetId"`
+			GeneratorVersion int    `json:"generatorVersion"`
+		}
+		if json.Unmarshal(data, &stamp) != nil || stamp.WidgetID != widgetID || stamp.GeneratorVersion == 0 {
+			continue
+		}
+		if err := os.Remove(f); err == nil {
+			log.Printf("info: removed %s, the definition of %s under its former name", filepath.Base(f), widgetID)
+		}
+	}
+}
 
 // qualifiedMDLName names a widget whose derived name another widget keeps: its
 // vendor segment in front (itvisors.keyboardshortcut.KeyboardShortcut →
@@ -349,7 +419,9 @@ func saveWidgetState(projectDir string) {
 //
 // The temporary file does not end in .def.json, so a directory scan never
 // reads it. Where the rename cannot replace the file (Windows, while a reader
-// holds it open), it falls back to the plain write.
+// holds it open), it is retried for renameRetryWindow before falling back to
+// the plain write: a reader holds a definition for milliseconds, and the
+// immediate fallback truncated the file under it (ako/mxcli#2983).
 func writeDefinitionFile(path string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
@@ -360,13 +432,38 @@ func writeDefinitionFile(path string, data []byte) error {
 	cerr := tmp.Close()
 	if werr == nil && cerr == nil {
 		if err := os.Chmod(tmpPath, 0644); err == nil {
-			if err := os.Rename(tmpPath, path); err == nil {
+			if err := renameRetrying(tmpPath, path); err == nil {
 				return nil
 			}
 		}
 	}
 	_ = os.Remove(tmpPath)
 	return os.WriteFile(path, data, 0644)
+}
+
+// renameRetryWindow is how long writeDefinitionFile keeps retrying a refused
+// rename. Only Windows refuses one for an open reader; elsewhere a refusal
+// will not clear, so it falls back at once.
+var renameRetryWindow = func() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 2 * time.Second
+	}
+	return 0
+}()
+
+// renameFile is os.Rename; a variable so a test can refuse it.
+var renameFile = os.Rename
+
+// renameRetrying renames from over to, retrying a refusal for renameRetryWindow.
+func renameRetrying(from, to string) error {
+	deadline := time.Now().Add(renameRetryWindow)
+	for {
+		err := renameFile(from, to)
+		if err == nil || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // RefreshStaleWidgetDefinitions makes a project's `.mxcli/widgets/*.def.json`
@@ -612,6 +709,31 @@ func GenerateDefJSON(mpkDef *mpk.WidgetDefinition, mdlName string) *WidgetDefini
 				Description: p.Description,
 				MdlAliases:  aliases,
 			})
+		case "image":
+			// A top-level image property, by its own key — the native Image's
+			// `imageObject` and `defaultImageDynamic`. It had no mapping, so it
+			// drew MDL-WIDGET06 and the generic pass stored the collection entry's
+			// name in PrimitiveValue, where mx reads no image ("No image
+			// selected.") and describe printed it back as if it were set
+			// (ako/mxcli#2921).
+			def.PropertyMappings = append(def.PropertyMappings, PropertyMapping{
+				PropertyKey: p.Key,
+				Operation:   "image",
+				Description: p.Description,
+				MdlAliases:  propertyAliases[mpkDef.ID][p.Key],
+			})
+		case "file":
+			// A top-level file property — the Document Viewer's `file`. It had
+			// no mapping, so it drew MDL-WIDGET06, nothing was stored, and mx
+			// failed CE0642 "Property 'Document' is required." It binds the
+			// object in context, stored as the image property's EntityRef
+			// (ako/mxcli#3106).
+			def.PropertyMappings = append(def.PropertyMappings, PropertyMapping{
+				PropertyKey: p.Key,
+				Operation:   "file",
+				Description: p.Description,
+				MdlAliases:  propertyAliases[mpkDef.ID][p.Key],
+			})
 		case "boolean", "integer", "decimal", "string", "enumeration":
 			m := PropertyMapping{
 				PropertyKey: p.Key,
@@ -781,6 +903,12 @@ var propertyAliases = map[string]map[string][]string{
 	"com.mendix.widget.web.heatmap.HeatMap": {
 		"seriesValueAttribute": {"ValueAttribute"},
 	},
+	// `Image:` is the web Image widget's spelling for the same property
+	// (ako/mxcli#2921); the package's second image property,
+	// `defaultImageDynamic`, keeps its own key only.
+	"com.mendix.widget.native.image.Image": {
+		"imageObject": {"Image"},
+	},
 }
 
 // makeObjectListMapping converts an MPK object-list PropertyDef (e.g. Accordion
@@ -905,6 +1033,8 @@ func operationForType(t string) string {
 		return "action"
 	case "image":
 		return "image"
+	case "file":
+		return "file"
 	case "boolean", "integer", "decimal", "string", "enumeration":
 		return "primitive"
 	}
@@ -974,7 +1104,7 @@ func RegenerateWidgetDocs(projectPath string) (int, error) {
 	// A bundled .mpk (e.g. Charts.mpk) contains many widgetFiles; every one is
 	// documented, not just the first (issue #679, bug 9a). The names are the
 	// ones the definitions were written under.
-	widgets, _ := scanProjectWidgets(matches)
+	widgets, _ := scanProjectWidgets(matches, builtinWidgetKeywords(registry))
 	for _, w := range widgets {
 		mpkDef, mdlName := w.def, w.mdlName
 		filename := strings.ToLower(mdlName) + ".md"

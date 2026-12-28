@@ -26,6 +26,7 @@ package testrunner
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
@@ -39,6 +40,17 @@ type CheckedSource struct {
 	// Problems are the things the MDL cannot carry: annotations that claim to
 	// assert something and cannot.
 	Problems []SourceProblem
+	// Verifies are the tests' @verify queries. The MDL cannot carry them — a
+	// query is not a statement — so a caller with a project resolves their
+	// names itself (executor.OQLQueryReferenceErrors).
+	Verifies []VerifyQuery
+}
+
+// VerifyQuery is one @verify's query, with the line its tag is on.
+type VerifyQuery struct {
+	Line  int
+	Test  string
+	Query string
 }
 
 // SourceProblem is one problem found in a test file's annotations.
@@ -96,9 +108,13 @@ func CheckSource(content, path string) (CheckedSource, error) {
 	}
 
 	var problems []SourceProblem
+	var verifies []VerifyQuery
 	for i, tc := range tests {
 		for _, msg := range tc.AssertionErrors {
 			problems = append(problems, SourceProblem{Line: tc.Line, Test: tc.Name, Message: msg})
+		}
+		for j, line := range verifyLines(lines, tc) {
+			verifies = append(verifies, VerifyQuery{Line: line, Test: tc.Name, Query: tc.Verify[j].Query})
 		}
 		body := strings.Split(tc.MDL, "\n")
 		if tc.MDL == "" || tc.BodyLine <= 0 {
@@ -125,11 +141,90 @@ func CheckSource(content, path string) (CheckedSource, error) {
 		if callerAppliesEntityAccess(tc) {
 			wrapper = applyEntityAccessAnnotation + " " + wrapper
 		}
+		// The run calls each @setup microflow — the header's, then the test's
+		// own — before the body (writeSetupBlock, writeSetupCalls), so check
+		// resolves them as the calls they are: a misspelt setup flow passed
+		// check and failed only the run (ako/mxcli#3089). They go on the
+		// wrapper's line, so no body line moves.
+		for _, flow := range tc.Setups {
+			wrapper += fmt.Sprintf(" CALL MICROFLOW %s();", flow)
+		}
 		place(out, first-1, wrapper)
-		place(out, first+len(body), "END;")
+		place(out, first+len(body), expectChecks(tc)+"END;")
 	}
 
-	return CheckedSource{MDL: strings.Join(out, "\n"), Problems: problems}, nil
+	return CheckedSource{MDL: strings.Join(out, "\n"), Problems: problems, Verifies: verifies}, nil
+}
+
+// verifyTagPattern is a @verify tag opening its comment line.
+var verifyTagPattern = regexp.MustCompile(`^\s*(?:/\*\*)?\s*\*?\s*@verify\b(.*)$`)
+
+// verifyLines returns the source line of each of tc's @verify annotations, in
+// the order of tc.Verify. The annotation is found in the doc comment ahead of
+// the body by the text it starts with; one that cannot be placed is given the
+// test's own line rather than another annotation's.
+func verifyLines(lines []string, tc TestCase) []int {
+	out := make([]int, len(tc.Verify))
+	used := map[int]bool{}
+	end := tc.BodyLine - 1
+	if end <= 0 || end > len(lines) {
+		end = len(lines)
+	}
+	start := tc.Line - 1
+	if start < 0 {
+		start = 0
+	}
+	for j, v := range tc.Verify {
+		out[j] = tc.Line
+		for k := start; k < end; k++ {
+			m := verifyTagPattern.FindStringSubmatch(lines[k])
+			if m == nil || used[k] {
+				continue
+			}
+			first := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(m[1]), "*/"))
+			if strings.HasPrefix(v.Raw, first) {
+				out[j] = k + 1
+				used[k] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+// expectChecks renders a test's @expect conditions as the run evaluates them:
+// after the body, the list aggregates first (as writeExpectAggregates), then each
+// condition. ParseExpect only reads an assertion's shape; the names and types in
+// it were resolved by nothing before the build, so a misspelt variable, a
+// misspelt enumeration value or a Boolean compared with a number passed check
+// (ako/mxcli#3088). As a Boolean declare each condition is checked by the same
+// rules as the body — MDL098 for an undefined variable, E018 for a mismatched
+// comparison, the reference pass for an enumeration value. It shares the line
+// of the closing END, the separator's, so the body keeps its lines.
+//
+// The variables are named for what they are, since a diagnostic quotes the
+// declare: "declare '$MxTestExpect1'" points at the first @expect.
+func expectChecks(tc TestCase) string {
+	if len(tc.Expects) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	seen := map[string]bool{}
+	for _, exp := range tc.Expects {
+		for _, agg := range exp.Aggregates {
+			if !seen[agg.Var] {
+				seen[agg.Var] = true
+				// The statement form, which is canonical under every language
+				// version: the call form writeExpectAggregates emits is
+				// MDL-DEPR004, and this text is checked as the author's.
+				fmt.Fprintf(&b, "%s = %s %s; ", agg.Var, agg.Op, agg.List)
+			}
+		}
+	}
+	for i, exp := range tc.Expects {
+		fmt.Fprintf(&b, "DECLARE $MxTestExpect%d Boolean = (%s); ", i+1, exp.Condition)
+	}
+	return b.String()
 }
 
 // checkFlowName names the wrapper after the test, because that name is what a

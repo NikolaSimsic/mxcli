@@ -14,8 +14,8 @@ description: "The warm Docker-free dev loop, `mxcli run --local` — model chang
 | 48-60 | When to Use This Skill |
 | 61-127 | Usage |
 | 128-140 | How apply is chosen |
-| 141-231 | Prerequisites |
-| 232-249 | The intended loop |
+| 141-230 | Prerequisites |
+| 231-249 | The intended loop |
 | 250-277 | Editing themes (SCSS) — rebuild, never clear caches |
 | 278-304 | `--watch` waits for a write to finish before it builds |
 | 305-333 | "My edit didn't show up" — stale process, not stale cache |
@@ -192,12 +192,11 @@ association catalog only at startup; behavioural changes are hot-reloaded.
   The Mendix CDN publishes **Linux archives only** (the URL varies by architecture,
   not by OS), so a cached download on a Mac is a Linux `aarch64` ELF — the arch
   matches, which is why it looks fine until exec.
-- `--mxbuild-path` overrides both. It is honoured by the local loop (#916) *and*
-  accepted by `run --local` (#1125) — between those two fixes the skill said the
-  first and the command rejected the flag, so the advertised workaround did not
-  exist on the platform that needed it. `test --local` takes the same flag
-  (#1086), and `MXCLI_MXBUILD_PATH` sets the override for both from the
-  environment; the flag wins when both are set.
+- `--mxbuild-path` (or `MXCLI_MXBUILD_PATH`; the flag wins) overrides both, for
+  `run --local` and `test --local`. The `mx` beside the chosen mxbuild resolves Java
+  dependencies, and an install outside `~/.mxcli` with a `runtime/` (Studio Pro's)
+  supplies the runtime (#2800). A cached binary built for another OS, or a cache
+  folder not named as a version, is never used.
 
 If nothing runnable is found, the command says so up front instead of failing with
 `fork/exec …: exec format error`:
@@ -239,10 +238,11 @@ mxcli run --local --watch --detach -p app.mpr
 mxcli exec add-page.mdl -p app.mpr && mxcli run wait -p app.mpr
 ```
 
-`--watch` observes two source trees and rebuilds when either changes: the **model
-source** (`.mpr` + `mprcontents/`, v1 and v2 layouts) and the **theme source**
-(`theme/` and `themesource/<module>/web/` — SCSS/CSS/JS). It ignores build output
-(`deployment/`, `theme-cache/`, `.mendix-cache/`, `.mxcli/`). Both signals are mtime
+`--watch` rebuilds when the **model** (`.mpr`, `mprcontents/`), the **theme** (`theme/`,
+`themesource/<module>/web/`) or the **Java source** changes (`javasource/**/*.java`, `userlib/` and
+`vendorlib/` jars: a body-only `create or modify java action` or a hand edit rebuilds, applied by a
+restart, so a body that failed to compile needs no `run restart`). It ignores build output
+(`deployment/`, `theme-cache/`, `.mendix-cache/`, `.mxcli/`), generated and build-rewritten Java. All three are mtime
 polling, so they work on container filesystems where inotify is silent. Each apply is
 logged with a build-generation counter (`build #2`, …) so you can confirm a change
 landed.
@@ -304,8 +304,8 @@ Practical consequences:
 
 ## "My edit didn't show up" — stale process, not stale cache
 
-`run --local` refuses to boot when its ports (8080/8090/6543) are already answering,
-because a leftover `run --local` / `mxbuild --serve` / runtime would otherwise be
+`run --local` refuses to boot when its **app or admin** port (8080/8090) is already
+answering, because a leftover `run --local` / runtime would otherwise be
 silently adopted and keep serving old output (it looks like a cache but is a stale
 **process**). If a background `run --local` died while its serve+runtime kept serving,
 **the refusal names the pid** — on Linux it resolves the listener through `/proc`, so
@@ -343,7 +343,7 @@ run's process session), and `run status` reports them. Do **not**
 | `--web-client-timeout` | `$MXCLI_WEB_CLIENT_TIMEOUT`, else `5m` | Limit for one web client bundle build; on timeout the tail of `deployment/log/web-client-build.log` is printed |
 | `--ensure-db` | off | Provision local Postgres + app database if missing |
 | `--db-admin-user` / `--db-admin-password` | postgres / — | Superuser login for `--ensure-db` when it has a password (Windows); only with `--ensure-db` |
-| `--app-port` / `--admin-port` / `--serve-port` | 8080 / 8090 / 6543 | Ports |
+| `--app-port` / `--admin-port` / `--serve-port` | 8080 / 8090 / 6543 | Ports. The serve port is the only one that moves on its own: unset, a run keeps 6543 when it can and takes a free port when another run holds it, so a second app needs no flag for it |
 | `--listen-addr` | `127.0.0.1` | IP the app binds to. `0.0.0.0` (or `::`) makes it reachable from other machines; the network URLs are printed once it runs. If the app builds absolute URLs (SSO redirects, email links), pair it with `--runtime-setting ApplicationRootUrl=http://<host>:<port>/` (or a real host in the configuration): the runtime does not derive one from the bind address — a warning says so. The M2EE admin API always stays on loopback |
 | `--db-host` / `--db-name` / `--db-user` / `--db-password` | 127.0.0.1:5432 / derived / mendix / mendix | Database; bracket IPv6 endpoints (`[::1]:5432`). Never type a real password: `--db-password @env:VAR` or `@file:path` (owner-only) keeps it out of `ps`, history and run state, and `run restart` still works; same for `--db-admin-password`, `--screenshot-password`, `--hub-secret`, `--debug-pass` |
 | `--db-type` | `postgresql` | `hsqldb` runs on the runtime's built-in file database: no database server, no `--ensure-db`, works offline. Data lives in `<project>/deployment/data/database/hsqldb/`. Refused together with `--db-host`/`--db-user`/`--db-password`/`--ensure-db`. Local development only |
@@ -718,7 +718,7 @@ rather than adding to it, and at boot there is nothing to fall back on for
 
 ## Warm local dev loop (`mxcli run --local [--watch] [--screenshot]`)
 
-Docker-free `mxbuild --serve` + standalone runtime, hot `reload_model` for behavioural changes and restart+DDL for structural ones (chosen from the serve build's `restartRequired`). Bundles the browser client (`web/dist/` via mxbuild's rollup runner, which the serve Deploy target skips) so Mendix 11.x apps render in a browser. `--watch` keeps an incremental rollup bundler hot (CHOKIDAR_USEPOLLING for container fs; ~3-4s page re-bundle, skipped for model-only edits) and watches only model source (`.mpr`+`mprcontents/`). `--ensure-db` provisions the local Postgres + app database if missing; `--setup` does the non-blocking prerequisites (cache mxbuild+runtime, ensure DB) and exits — `mxcli init` wires it into a Claude Code SessionStart hook so a fresh/reaped web session self-bootstraps, and `docs-site/src/tools/bootstrap-prompt.md` is the empty-repo seed prompt. `--screenshot` captures a Playwright PNG each change (pixel-perfect page loop), with `--screenshot-url` deep links (repeatable for multi-page sets, one PNG per page) and `--screenshot-user`/`--screenshot-password` form login (session saved as Playwright storage state, reused via `screenshot --load-storage`). See `docs/11-proposals/PROPOSAL_mxcli_dev_warm_loop.md`
+Docker-free `mxbuild --serve` + standalone runtime, hot `reload_model` for behavioural changes and restart+DDL for structural ones (chosen from the serve build's `restartRequired`). Bundles the browser client (`web/dist/` via mxbuild's rollup runner, which the serve Deploy target skips) so Mendix 11.x apps render in a browser. `--watch` keeps an incremental rollup bundler hot (CHOKIDAR_USEPOLLING for container fs; ~3-4s page re-bundle, skipped for model-only edits) and watches the model, theme and Java source (`.mpr`+`mprcontents/`, `theme/`+`themesource/`, `javasource/`+`userlib/`+`vendorlib/`). `--ensure-db` provisions the local Postgres + app database if missing; `--setup` does the non-blocking prerequisites (cache mxbuild+runtime, ensure DB) and exits — `mxcli init` wires it into a Claude Code SessionStart hook so a fresh/reaped web session self-bootstraps, and `docs-site/src/tools/bootstrap-prompt.md` is the empty-repo seed prompt. `--screenshot` captures a Playwright PNG each change (pixel-perfect page loop), with `--screenshot-url` deep links (repeatable for multi-page sets, one PNG per page) and `--screenshot-user`/`--screenshot-password` form login (session saved as Playwright storage state, reused via `screenshot --load-storage`). See `docs/11-proposals/PROPOSAL_mxcli_dev_warm_loop.md`
 
 ## External browser preview (`mxcli run --hub <url>` + `mxcli tunnel-hub`)
 

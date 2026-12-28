@@ -3,6 +3,7 @@
 package linter
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -177,6 +178,14 @@ func (r *StarlarkRule) convertViolation(v starlark.Value) *Violation {
 			viol.Message = string(str)
 		}
 	}
+	// A finding's own severity, where the rule grades its findings: CONV017
+	// warns for a calculation that queries the database and informs for one
+	// that derives a value (ako/mxcli#2779). "" keeps the rule's.
+	if sev, err := s.Attr("severity"); err == nil {
+		if str, ok := sev.(starlark.String); ok && str != "" {
+			viol.Severity = ParseSeverity(string(str))
+		}
+	}
 
 	if loc, err := s.Attr("location"); err == nil {
 		if locStruct, ok := loc.(*starlarkstruct.Struct); ok {
@@ -226,7 +235,7 @@ var communityBuiltins = []string{
 // any builtin whose answer differs and is not listed here.
 var fullBuiltins = []string{
 	"refs_to", "refs_from",
-	"widgets", "xpath_expressions", "activities_for", "flows_for",
+	"widgets", "widget_objects", "widget_actions", "xpath_expressions", "activities_for", "flows_for", "expressions_for",
 	"permissions", "permissions_for",
 	"strings",
 }
@@ -420,19 +429,22 @@ func (r *StarlarkRule) buildPredeclared() starlark.StringDict {
 		"queues":                starlark.NewBuiltin("queues", r.builtinQueues),
 
 		// Catalog tables with a typed projection (mendixlabs/mxcli#1265).
-		"associations":              starlark.NewBuiltin("associations", r.builtinAssociations),
-		"entity_event_handlers":     starlark.NewBuiltin("entity_event_handlers", r.builtinEntityEventHandlers),
-		"navigation_menu_items":     starlark.NewBuiltin("navigation_menu_items", r.builtinNavigationMenuItems),
-		"jar_dependencies":          starlark.NewBuiltin("jar_dependencies", r.builtinJarDependencies),
-		"strings":                   starlark.NewBuiltin("strings", r.builtinStrings),
-		"layouts":                   starlark.NewBuiltin("layouts", r.builtinLayouts),
-		"published_rest_operations": starlark.NewBuiltin("published_rest_operations", r.builtinPublishedRestOperations),
-		"workflows":                 starlark.NewBuiltin("workflows", r.builtinWorkflows),
-		"workflow_activities":       starlark.NewBuiltin("workflow_activities", r.builtinWorkflowActivities),
-		"modules":                   starlark.NewBuiltin("modules", r.builtinModules),
-		"folders":                   starlark.NewBuiltin("folders", r.builtinFolders),
-		"annotations":               starlark.NewBuiltin("annotations", r.builtinAnnotations),
-		"jar_files":                 starlark.NewBuiltin("jar_files", r.builtinJarFiles),
+		"associations":                     starlark.NewBuiltin("associations", r.builtinAssociations),
+		"entity_event_handlers":            starlark.NewBuiltin("entity_event_handlers", r.builtinEntityEventHandlers),
+		"navigation_menu_items":            starlark.NewBuiltin("navigation_menu_items", r.builtinNavigationMenuItems),
+		"jar_dependencies":                 starlark.NewBuiltin("jar_dependencies", r.builtinJarDependencies),
+		"strings":                          starlark.NewBuiltin("strings", r.builtinStrings),
+		"layouts":                          starlark.NewBuiltin("layouts", r.builtinLayouts),
+		"published_rest_operations":        starlark.NewBuiltin("published_rest_operations", r.builtinPublishedRestOperations),
+		"published_web_services":           starlark.NewBuiltin("published_web_services", r.builtinPublishedWebServices),
+		"published_web_service_operations": starlark.NewBuiltin("published_web_service_operations", r.builtinPublishedWebServiceOperations),
+		"workflows":                        starlark.NewBuiltin("workflows", r.builtinWorkflows),
+		"workflow_activities":              starlark.NewBuiltin("workflow_activities", r.builtinWorkflowActivities),
+		"modules":                          starlark.NewBuiltin("modules", r.builtinModules),
+		"mendix_version":                   starlark.NewBuiltin("mendix_version", r.builtinMendixVersion),
+		"folders":                          starlark.NewBuiltin("folders", r.builtinFolders),
+		"annotations":                      starlark.NewBuiltin("annotations", r.builtinAnnotations),
+		"jar_files":                        starlark.NewBuiltin("jar_files", r.builtinJarFiles),
 
 		// Graph-analysis facts (populated by `refresh catalog communities`).
 		"community_of":         starlark.NewBuiltin("community_of", r.builtinCommunityOf),
@@ -451,6 +463,10 @@ func (r *StarlarkRule) buildPredeclared() starlark.StringDict {
 		"rest_operations":      starlark.NewBuiltin("rest_operations", r.builtinRestOperations),
 		"activities_for":       starlark.NewBuiltin("activities_for", r.builtinActivitiesFor),
 		"flows_for":            starlark.NewBuiltin("flows_for", r.builtinFlowsFor),
+		"microflow_parameters": starlark.NewBuiltin("microflow_parameters", r.builtinMicroflowParameters),
+		"widget_objects":       starlark.NewBuiltin("widget_objects", r.builtinWidgetObjects),
+		"widget_actions":       starlark.NewBuiltin("widget_actions", r.builtinWidgetActions),
+		"expressions_for":      starlark.NewBuiltin("expressions_for", r.builtinExpressionsFor),
 
 		// Project-level queries
 		"user_roles":       starlark.NewBuiltin("user_roles", r.builtinUserRoles),
@@ -1225,8 +1241,9 @@ func microflowToStarlark(mf Microflow) starlark.Value {
 		"document_noun_title": starlark.String(mf.DocumentNounTitle()),
 		// "Exclude from project": a guideline rule usually skips such a flow,
 		// and could not tell it apart (ako/mxcli#1453).
-		"excluded":            starlark.Bool(mf.Excluded),
-		"apply_entity_access": starlark.Bool(mf.ApplyEntityAccess),
+		"excluded":             starlark.Bool(mf.Excluded),
+		"apply_entity_access":  starlark.Bool(mf.ApplyEntityAccess),
+		"return_variable_name": starlark.String(mf.ReturnVariableName),
 	})
 }
 
@@ -1356,7 +1373,29 @@ func widgetToStarlark(w Widget) starlark.Value {
 		"has_confirmation": starlark.Bool(w.HasConfirmation),
 		"caption":          starlark.String(w.Caption),
 		"tooltip":          starlark.String(w.Tooltip),
+		"alternative_text": starlark.String(w.AlternativeText),
+		"image_source":     starlark.String(w.ImageSource),
+		"properties":       jsonPropertiesToStarlark(w.Properties),
+		"object_id":        starlark.String(w.ObjectID),
+		"slot":             starlark.String(w.Slot),
 	})
+}
+
+// jsonPropertiesToStarlark turns the catalog's Properties JSON (a flat object
+// of strings) into a dict with sorted keys; an empty dict for anything else.
+func jsonPropertiesToStarlark(s string) *starlark.Dict {
+	var m map[string]string
+	_ = json.Unmarshal([]byte(s), &m)
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	d := starlark.NewDict(len(keys))
+	for _, k := range keys {
+		_ = d.SetKey(starlark.String(k), starlark.String(m[k]))
+	}
+	return d
 }
 
 // attributeToStarlark converts an Attribute to a Starlark struct.
@@ -1373,6 +1412,7 @@ func attributeToStarlark(a Attribute) starlark.Value {
 		"is_required":           starlark.Bool(a.IsRequired),
 		"default_value":         starlark.String(a.DefaultValue),
 		"is_calculated":         starlark.Bool(a.IsCalculated),
+		"calculated_microflow":  starlark.String(a.CalculatedMicroflow),
 		"description":           starlark.String(a.Description),
 	})
 }
@@ -1507,6 +1547,11 @@ func activityToStarlark(a Activity) starlark.Value {
 		"with_events":              starlark.Bool(a.WithEvents),
 		"retrieve_source":          starlark.String(a.RetrieveSource),
 		"queue_ref":                starlark.String(a.QueueRef),
+		"output_variable":          starlark.String(a.OutputVariable),
+		"uses_return_value":        starlark.Bool(a.UsesReturnValue),
+		"input_variable":           starlark.String(a.InputVariable),
+		"background_color":         starlark.String(a.BackgroundColor),
+		"return_value":             starlark.String(a.ReturnValue),
 		"x":                        starlark.MakeInt(a.X),
 		"y":                        starlark.MakeInt(a.Y),
 		"width":                    starlark.MakeInt(a.Width),
@@ -1641,7 +1686,18 @@ func (r *StarlarkRule) builtinParseXPath(_ *starlark.Thread, _ *starlark.Builtin
 	parser := exprcheck.NewParser()
 	ctx := exprcheck.NewSyntaxContext("", "")
 	ctx.XPath = true
-	ast, _ := parser.Parse(inner, ctx)
+	ast, hs := parser.Parse(inner, ctx)
+	// A parse that stopped before the end (E014, trailing tokens) is a
+	// partial tree that looks whole; a rule over it judged a fragment of the
+	// constraint (ako/mxcli#2398). Hand the rule a recovered root instead.
+	for _, h := range hs {
+		if h.Code == "E014" {
+			return robustExprToStarlark(&exprcheck.RecoveredExpr{
+				SourceFragment: inner,
+				Reason:         "unexpected '" + h.YouWrote + "' after the expression: the constraint did not parse to its end",
+			}), nil
+		}
+	}
 	return robustExprToStarlark(ast), nil
 }
 
@@ -1650,19 +1706,27 @@ func builtinViolation(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tup
 	var message starlark.String
 	var location starlark.Value = starlark.None
 	var suggestion starlark.String
+	var severity starlark.String
 
 	if err := starlark.UnpackArgs("violation", args, kwargs,
 		"message", &message,
 		"location?", &location,
 		"suggestion?", &suggestion,
+		"severity?", &severity,
 	); err != nil {
 		return nil, err
+	}
+	switch string(severity) {
+	case "", "error", "warning", "info", "hint":
+	default:
+		return nil, fmt.Errorf("violation: severity must be error, warning, info or hint, not %q", string(severity))
 	}
 
 	return starlarkstruct.FromStringDict(starlark.String("violation"), starlark.StringDict{
 		"message":    message,
 		"location":   location,
 		"suggestion": suggestion,
+		"severity":   severity,
 	}), nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/mendixlabs/mxcli/cmd/mxcli/testrunner"
+	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/backend"
 	modelsdkbackend "github.com/mendixlabs/mxcli/mdl/backend/modelsdk"
 	"github.com/mendixlabs/mxcli/mdl/executor"
@@ -63,8 +64,9 @@ earlier statements already written, since exec is not transactional. Those are
 reported as MDL-ORDER01 (and MDL-PAGE01 for a widget's page reference).
 
 Given a project it also type-checks the expressions in the script's microflows
-and nanoflows: comparing an enumeration attribute to a string literal (in a
-create/change member, or in a condition such as: if $obj/Status = 'Open'),
+and nanoflows: comparing an enumeration to a string literal (in a condition
+such as: if $obj/Status = 'Open'), a quoted create/change member value that is
+not one of its enumeration's values (a value is fine: exec qualifies it),
 operand and argument type mismatches, and the like. Attribute paths resolve
 through associations too, so $Order/Sales.Order_Customer/Name is typed.
 These need the project to answer what an attribute's type is and which values an
@@ -264,6 +266,7 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 	// (mendixlabs/mxcli#1103).
 	source := string(content)
 	var testProblems []linter.Violation
+	var testVerifies []testrunner.VerifyQuery
 	if testrunner.IsTestFile(filePath) {
 		checked, terr := testrunner.CheckSource(source, filePath)
 		if terr != nil {
@@ -271,6 +274,7 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 			return 1
 		}
 		source = checked.MDL
+		testVerifies = checked.Verifies
 		// A rendering with nothing in it means the file declares no @test
 		// block. That is not #618's "the parser could not begin reading it"
 		// — the parser was handed an empty rendering, not the author's text
@@ -324,8 +328,8 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 	//
 	// `source`, not `content`: for a test file they differ, and the message
 	// names a line from whichever text the parser was actually given.
-	if line, bad := unparsableInput(source, len(prog.Statements)); bad {
-		fmt.Fprintln(os.Stderr, unparsableInputError(filePath, line))
+	if line, bad := visitor.UnparsableInput(source, len(prog.Statements)); bad {
+		fmt.Fprintln(os.Stderr, visitor.UnparsableInputError(filePath, line))
 		return 1
 	}
 	if !isStructured {
@@ -384,6 +388,10 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 			// one table (executor.statementVersionGates), so check -p no
 			// longer passes a script exec refuses for the version (#1434).
 			violations = append(violations, exec.CheckVersionGates(prog)...)
+			// A @verify's query is not MDL, so nothing above read its names;
+			// the run reports an unknown entity or attribute in one as an
+			// ERROR (follow-up to ako/mxcli#3088).
+			violations = append(violations, verifyReferenceViolations(exec, prog, testVerifies)...)
 		}
 	}
 	violations = executor.ApplyDeprecationPolicy(violations, depPolicy)
@@ -540,11 +548,20 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 		// mdl 0, and an alter whose patch fails is refused under both. They
 		// run the verdict exec and diff run, so the three agree.
 		projectViolations := exec.CheckEntityMemberDrops(prog)
+		// MDL108 (MxBuild CE1613/CE0161): a drop of an attribute, entity,
+		// association, microflow, nanoflow, page or enumeration that something
+		// still uses. exec applied it with at most a warning and the project
+		// stopped building (ako/mxcli#2456, #2915). Opens the full catalog, and only for a
+		// script that has such a drop.
+		projectViolations = append(projectViolations, exec.CheckDroppedMemberReferences(prog)...)
 		// MDL-ODATA10: a call external action argument whose stored Associations
 		// to include a create or modify keeps because the statement does not
 		// write the clause (ako/mxcli#1914) — the omitted-clause warning exec
 		// prints, said before the write.
 		projectViolations = append(projectViolations, exec.CheckCarriedIncludedAssociations(prog)...)
+		// MDL-REST06: a create or modify of a stored published REST service
+		// that removes operations it does not list (ako/mxcli#2449).
+		projectViolations = append(projectViolations, exec.CheckPublishedRestOperationDrops(prog)...)
 		projectViolations = append(projectViolations, exec.TypeCheckProgram(prog)...)
 		flowReport := exec.CheckFlowVerdictsReport(prog)
 		projectViolations = append(projectViolations, flowReport.Violations...)
@@ -553,6 +570,14 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 		// reported shape was drop + create in separate runs, which loses the
 		// roles that `create or modify` keeps.
 		projectViolations = append(projectViolations, exec.CheckFlowAccess(prog)...)
+		// MDL-NATIVEBAR02: a NativePhone bottom bar item whose page no user
+		// role may view is hidden, and with none left the bar is not shown —
+		// which nothing else reports (ako/mxcli#2565).
+		projectViolations = append(projectViolations, exec.CheckNativeBottomBarRoles(prog)...)
+		// MDL-CDC01 (MxBuild CE1583): a change data capture service that tracks
+		// an association without the entity at its other end, or an owner Both
+		// association from one side only (ako/mxcli#2613).
+		projectViolations = append(projectViolations, exec.CheckCdcAssociations(prog)...)
 		// MDL-SEC22 (MxBuild CE0114): a microflow that does not apply entity
 		// access calling a microflow or rule that does (mendixlabs/mxcli#1500).
 		// A consistency rule between two documents, not a reference, so the
@@ -585,7 +610,7 @@ func runCheckFileAgainst(cmd *cobra.Command, filePath, against string) int {
 			if len(flowReport.Unpredicted) > 0 {
 				flows = "no predicted flow change exec would refuse"
 			}
-			fmt.Printf("✓ Expression types OK, no unstated member drops, %s, no used flow left without access, no entity-access call mismatch\n", flows)
+			fmt.Printf("✓ Expression types OK, no unstated member drops, no drop of anything still in use, %s, no used flow left without access, no entity-access call mismatch\n", flows)
 		}
 		// A flow change whose verdict depends on what earlier statements
 		// create is not predicted; say so rather than let the line above
@@ -798,6 +823,24 @@ func parseScriptSet(files []string) []setScript {
 			}
 		}
 		out = append(out, sc)
+	}
+	return out
+}
+
+// verifyReferenceViolations resolves the entities and attributes each @verify
+// query names against the project, as MDL-TEST01 on the @verify's own line.
+func verifyReferenceViolations(exec *executor.Executor, prog *ast.Program, verifies []testrunner.VerifyQuery) []linter.Violation {
+	var out []linter.Violation
+	for _, v := range verifies {
+		for _, msg := range exec.OQLQueryReferenceErrors(prog, v.Query) {
+			out = append(out, linter.Violation{
+				RuleID:   "MDL-TEST01",
+				Severity: linter.SeverityError,
+				Message: fmt.Sprintf("line %d: test %q: @verify %s: %s — the run reports this @verify as an ERROR",
+					v.Line, v.Test, v.Query, msg),
+				Location: linter.Location{DocumentType: "test", DocumentName: v.Test},
+			})
+		}
 	}
 	return out
 }

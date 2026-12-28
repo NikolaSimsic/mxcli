@@ -79,7 +79,9 @@ func (e *Executor) CheckFlowVerdictsReport(prog *ast.Program) FlowVerdictReport 
 	}
 	defer e.enterLanguage(prog.LanguageVersion)()
 	defer e.CacheUnitReads()()
-	return checkFlowVerdicts(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return checkFlowVerdicts(ctx, prog)
 }
 
 // CheckFlowVerdicts is the ExecContext-level entry point. A disconnected
@@ -317,6 +319,17 @@ func flowModifyViolations(ctx *ExecContext, d *flowDecl) (_ []linter.Violation, 
 		return nil, "", apply
 	}
 	loc := linter.Location{Module: d.name.Module, DocumentType: d.kind(), DocumentName: d.name.Name}
+	if v.rebuild {
+		// exec rebuilds it and reports why; nothing drawn is lost, so this
+		// is a note, not a warning, and exec's pre-flight does not stop on it.
+		return []linter.Violation{{
+			RuleID:   FlowRebuildRule,
+			Severity: linter.SeverityInfo,
+			Message: fmt.Sprintf("exec rebuilds %s %s as a whole: %v. It is laid out exactly as mxcli draws it, "+
+				"so the rebuild resets nothing drawn by hand", d.kind(), d.name, v.why),
+			Location: loc,
+		}}, "", nil
+	}
 	if v.refused {
 		return []linter.Violation{{
 			RuleID:   FlowRebuildRule,

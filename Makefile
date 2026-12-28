@@ -36,7 +36,7 @@ GO_BUILD_FLAGS = -trimpath
 # Clean version for VS Code extension (must be valid semver: major.minor.patch)
 VSCE_VERSION = $(shell echo "$(VERSION)" | sed 's/^v//; s/-.*//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$$' || echo "0.0.0")
 
-.PHONY: build build-debug size release clean test ci-local test-mdl check-mdl check-skill-mdl check-conformance conformance-shrink gen-migration-reference check-migration-reference check-skill-pack-js check-findings check-wiki-pages digest-status diag-coverage mask-matrix check-tunnel-deps check-test-timeouts check-widget-versions test-integration test-integration-executor test-integration-roundtrip test-integration-parity test-integration-upgrade test-integration-other grammar completions sync-skills sync-skill-packs sync-commands sync-mods sync-lint-rules sync-changelog sync-all docs documentation docs-site docs-serve vscode-ext vscode-install source-tree sbom sbom-report lint lint-go lint-ts fmt fmt-check vet skill-index check-skill-index bench bench-trend
+.PHONY: build build-debug size release clean test ci-local test-mdl check-mdl check-skill-mdl check-conformance conformance-shrink gen-migration-reference check-migration-reference check-skill-pack-js check-findings check-wiki-pages digest-status diag-coverage mask-matrix check-tunnel-deps check-windows-test-build check-test-timeouts check-widget-versions test-integration test-integration-executor test-integration-roundtrip test-integration-parity test-integration-upgrade test-integration-other grammar completions sync-skills sync-skill-packs sync-commands sync-mods sync-lint-rules sync-changelog sync-all docs documentation docs-site docs-serve vscode-ext vscode-install source-tree sbom sbom-report lint lint-go lint-ts fmt fmt-check vet skill-index check-skill-index bench bench-trend
 
 # Helper: copy file only if content differs (avoids mtime updates that invalidate go build cache)
 # Usage: $(call copy-if-changed,src,dst)
@@ -236,19 +236,6 @@ test: grammar sync-all
 check-mdl: build
 	@FAILED=0; \
 	for f in mdl-examples/doctype-tests/*.mdl mdl-examples/bug-tests/*.mdl mdl-examples/deprecated-aliases/*.mdl; do \
-		case "$$f" in \
-			*/116-datagrid2-column-name-mismatch.mdl|\
-			*/343-list-attribute-find-filter.mdl|\
-			*/352-java-action-return-type-inference.mdl|\
-			*/352-retrieve-compact-reverse-association.mdl|\
-			*/360-import-mapping-result-type.mdl|\
-			*/367-retrieve-sort-indirect-entity-ref.mdl|\
-			*/369-rest-mapping-result-cardinality.mdl|\
-			*/373-change-action-items-storage-list.mdl|\
-			*/552-npe-reserved-words.mdl) \
-				echo "SKIP: $$(basename "$$f") (pre-existing — tracked separately)"; \
-				continue ;; \
-		esac; \
 		NAME=$$(basename "$$f"); \
 		case "$$f" in *.fail.mdl|*.fail.test.mdl) \
 			if ./$(BUILD_DIR)/$(BINARY_NAME) check "$$f" > /dev/null 2>&1; then \
@@ -515,7 +502,7 @@ lint: lint-go lint-ts check-conformance check-test-timeouts
 # `make test-integration` runs those.
 # A step added to the job belongs here too.
 ci-local: fmt-check check-findings check-wiki-pages check-skill-index check-test-timeouts \
-		build vet test check-tunnel-deps check-mdl check-skill-pack-js check-skill-mdl \
+		build vet check-windows-test-build test check-tunnel-deps check-mdl check-skill-pack-js check-skill-mdl \
 		check-conformance check-migration-reference
 	@echo "ci-local passed (build-and-test, without govulncheck)"
 
@@ -573,6 +560,16 @@ fmt:
 #
 # Vet only type-checks here — it does not run a single integration test — so this
 # costs a few seconds and needs no mx, no JDK and no Docker.
+# Compile every test binary for Windows without running it. The ubuntu job
+# never builds a _test.go for another OS, so a POSIX-only call in a test (the
+# syscall.Kill of ako/mxcli#2979) broke `go test` and `go vet` on Windows for
+# the whole package, unseen. Runs nothing: -exec true stands in for the binary.
+check-windows-test-build:
+	@out=$$(CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -timeout 10m -count=1 -run '^$$' -exec true ./... 2>&1) || { \
+		echo "$$out" | grep -v '^ok\|no test files'; \
+		echo "FAIL: a test package does not compile for Windows (above)"; exit 1; }
+	@echo "every test package compiles for Windows"
+
 vet:
 	@for tags in "" "integration"; do \
 		out=$$(CGO_ENABLED=0 go vet -tags "$$tags" ./... 2>&1 | grep -v 'grammar/parser/' | grep -v 'mdl-grammar/parser/'); \

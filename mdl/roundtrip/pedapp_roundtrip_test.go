@@ -7,6 +7,7 @@ package roundtrip
 import (
 	"bytes"
 	"fmt"
+	"github.com/mendixlabs/mxcli/internal/testutil"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,9 +35,9 @@ type fixture struct {
 	// the enumeration broke, and a harness that looks at nothing passes.
 	minDocs       int
 	knownFailures map[string]knownFailure
-	// optional fixtures (a git submodule) skip with this message when absent
-	// instead of failing.
-	skipIfMissing string
+	// submodule is the git submodule an optional fixture lives in; absent,
+	// the test skips (testutil.SubmoduleMissing) instead of failing.
+	submodule string
 }
 
 // pedApp is PedApp (Mendix 11.13), authored in Studio Pro from marketplace
@@ -59,7 +60,7 @@ var testApp = fixture{
 	mpr:           "TestApp.mpr",
 	minDocs:       100,
 	knownFailures: testAppKnownFailures,
-	skipIfMissing: "the TestApp fixture is a git submodule that is not initialised; run `git submodule update --init testdata/testapp` to round-trip it",
+	submodule:     "testdata/testapp",
 }
 
 // law names one way a document can fail the round trip. A document's outcome is
@@ -269,9 +270,13 @@ type harness struct {
 	fixture map[string][]byte // the committed fixture, by path relative to its root
 	dir     string            // the working copy
 	mpr     string
-	exe     *executor.Executor
-	out     *bytes.Buffer
-	orig    snapshot // the fixture as committed
+	// scriptDir is the directory of the script being executed, which a
+	// relative path inside it is read against (Executor.SetScriptDir), as
+	// under `mxcli exec`. Empty for the documents' describe output.
+	scriptDir string
+	exe       *executor.Executor
+	out       *bytes.Buffer
+	orig      snapshot // the fixture as committed
 }
 
 type outcome struct {
@@ -314,8 +319,8 @@ func newFixtureHarness(t *testing.T, fx fixture) *harness {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(src, fx.mpr)); err != nil {
-		if fx.skipIfMissing != "" {
-			t.Skipf("%s: %s (%v)", fx.name, fx.skipIfMissing, err)
+		if fx.submodule != "" {
+			testutil.SubmoduleMissing(t, fx.submodule, err)
 		}
 		t.Fatalf("fixture missing: %v", err)
 	}
@@ -357,6 +362,7 @@ func (h *harness) restore() {
 	h.out = &bytes.Buffer{}
 	h.exe = executor.New(h.out)
 	h.exe.SetQuiet(true)
+	h.exe.SetScriptDir(h.scriptDir)
 	h.exe.SetBackendFactory(func() backend.FullBackend { return modelsdkbackend.New() })
 	if err := h.exe.Execute(&ast.ConnectStmt{Path: h.mpr}); err != nil {
 		h.t.Fatalf("connect to fixture copy: %v", err)
@@ -599,6 +605,7 @@ var unitKeywords = map[string]string{
 	"Forms$Snippet":                        "snippet",
 	"Forms$Layout":                         "layout",
 	"Forms$BuildingBlock":                  "building block",
+	"Forms$PageTemplate":                   "page template",
 	"Enumerations$Enumeration":             "enumeration",
 	"Constants$Constant":                   "constant",
 	"JavaActions$JavaAction":               "java action",

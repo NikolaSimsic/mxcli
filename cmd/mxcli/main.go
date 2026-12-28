@@ -9,12 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/backend"
 	"github.com/mendixlabs/mxcli/mdl/diaglog"
 	"github.com/mendixlabs/mxcli/mdl/executor"
-	"github.com/mendixlabs/mxcli/mdl/repl"
 	"github.com/mendixlabs/mxcli/mdl/visitor"
 	mpr "github.com/mendixlabs/mxcli/modelsdk/mpr"
 	"github.com/spf13/cobra"
@@ -241,14 +241,8 @@ beta language; --mdl 0 starts them in the alpha language, and in the REPL an
 			logger := diaglog.Init(version, "repl")
 			defer logger.Close()
 
-			r := repl.New(os.Stdin, os.Stdout)
+			r := newSessionREPL(os.Stdin, os.Stdout, os.Stderr)
 			r.SetLanguage(mdlFlag(cmd))
-			// Honor --mcp in interactive mode; the REPL ignored it and used its
-			// own local backend. The unified factory routes writes to the model
-			// engine or to a live Studio Pro as configured. Must precede the
-			// auto-connect below, since CONNECT consumes the factory.
-			r.SetBackendFactory(newBackendFactory())
-			r.SetTracer(mcpTracer())
 			r.SetLogger(logger)
 			defer r.Close()
 
@@ -384,9 +378,51 @@ func executeMDL(projectPath, mdlCmd string, setup ...func(*executor.Executor)) {
 	}
 }
 
+// devVersionFromBuildInfo derives a version string from Go's automatic VCS
+// build stamping, which `go build`/`go run` populate from the surrounding git
+// checkout even when no -ldflags -X main.Version=... was passed (`make build`'s
+// LDFLAGS sets Version explicitly via `git describe` for release-style builds;
+// this is the fallback for a bare `go build ./cmd/mxcli` during local mxcli
+// development). Without this, an unstamped build silently fell back to the
+// literal "0.1.0" below, which is indistinguishable from a real release and
+// carries no git identity at all — a real gap surfaced by
+// native-pwa-migrator's mxcli version-check tests expecting to trace a binary
+// back to a source revision. Returns "" if no VCS revision is available (e.g.
+// building outside a git checkout), leaving the "0.1.0" fallback as an
+// explicitly-unidentifiable last resort.
+func devVersionFromBuildInfo() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return ""
+	}
+	var revision string
+	var modified bool
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value == "true"
+		}
+	}
+	if revision == "" {
+		return ""
+	}
+	short := revision
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	if modified {
+		return "0.0.0-dev+g" + short + ".dirty"
+	}
+	return "0.0.0-dev+g" + short
+}
+
 func init() {
 	if Version != "" {
 		version = Version
+	} else if dev := devVersionFromBuildInfo(); dev != "" {
+		version = dev
 	}
 	if BuildTime != "" {
 		rootCmd.Version = version + " (" + BuildTime + ")"
@@ -417,7 +453,7 @@ func init() {
 		"Check syntax and the no-model rules only: do not auto-detect the .mpr in the current directory (conflicts with -p, --references, --post-migration)")
 
 	// Diff command flags
-	diffCmd.Flags().StringP("format", "f", "unified", "Output format: unified, side, struct")
+	diffCmd.Flags().StringP("format", "f", "unified", "Output format: unified, side, struct, json")
 	diffCmd.Flags().BoolP("color", "", false, "Use colored output")
 	diffCmd.Flags().IntP("width", "w", 120, "Terminal width for side-by-side format")
 	diffCmd.Flags().Bool("no-check", false, "Skip exec's pre-flight checks, as exec --no-check does")
@@ -464,6 +500,7 @@ func init() {
 	lintCmd.Flags().Bool("show-accepted", false, "List the findings that decisions in the project brain accept (they are not counted)")
 	lintCmd.Flags().String("baseline", "", "Report only findings not recorded in this baseline file (exit code follows the new ones)")
 	lintCmd.Flags().Bool("update-baseline", false, "Record the current findings in the --baseline file instead of comparing")
+	lintCmd.Flags().Bool("accept-errors", false, "With --update-baseline, record errors the baseline does not already hold (without it, recording them is refused)")
 
 	// Report command flags
 	reportCmd.Flags().StringP("format", "f", "markdown", "Output format: markdown, json, html")
@@ -480,6 +517,7 @@ func init() {
 
 	// Test command flags
 	testRunCmd.Flags().BoolP("list", "l", false, "List tests without executing")
+	testRunCmd.Flags().Bool("testflows", false, "Run the project's native Mendix testflows (11.18+) through the runtime's /dev/tests_run; arguments are testflow or module names, none runs them all")
 	testRunCmd.Flags().StringP("junit", "j", "", "Write JUnit XML results to file")
 	testRunCmd.Flags().Bool("require-assertions", false,
 		"Report a test that asserts nothing as an ERROR instead of a pass")

@@ -205,6 +205,25 @@ func (v *microflowValidator) buildsAsAProducer(s ast.MicroflowStatement) bool {
 	return !(stringOverloadedListOp(lo.Operation) && v.varKinds[lo.InputVariable] == exprcheck.KindString)
 }
 
+// fragmentCannotJudge reports, for an alter fragment, a statement whose
+// output MDL063's exemptions decide from types the fragment does not have: a
+// code-action or flow call (void or not is the called action's, unread here)
+// and a String contains/find (a Change Variable when its input is a String
+// declared outside the fragment). Left out rather than guessed, so a fragment
+// is never refused for a duplicate it does not have (mendixlabs/mxcli#1914).
+func (v *microflowValidator) fragmentCannotJudge(s ast.MicroflowStatement) bool {
+	if !v.fragment {
+		return false
+	}
+	switch st := s.(type) {
+	case *ast.CallJavaActionStmt, *ast.CallJavaScriptActionStmt, *ast.CallMicroflowStmt, *ast.CallNanoflowStmt:
+		return v.voids == nil
+	case *ast.ListOperationStmt:
+		return stringOverloadedListOp(st.Operation)
+	}
+	return false
+}
+
 // stringOverloadedListOp reports whether a list operation shares its name with a
 // String function, so the same MDL spells both. Read by the builder, which
 // rewrites these into a Change Variable, and by MDL063, which must stay silent
@@ -255,6 +274,15 @@ func (v *microflowValidator) checkDuplicateVariableNames(params []ast.MicroflowP
 			"redundant definition: %s already creates '$%s', and an activity always creates "+
 			"its own output variable rather than writing into an existing one",
 			prev.label, p.name)
+		if p.label == "call microflow" || p.label == "call nanoflow" {
+			// A call does re-assign a variable it can see (ako/mxcli#1257); this
+			// one reached here because the earlier definition is not in scope at
+			// the call, is a loop iterator, or the call has an `on error` clause.
+			suggestion += fmt.Sprintf(". A call re-assigns '$%s' only where the earlier one is in scope "+
+				"(declared before it, not inside a branch or loop the call is outside of), is not a loop "+
+				"iterator, and the call has no `on error` clause — declare '$%s' before the branches to "+
+				"re-assign it in each", p.name, p.name)
+		}
 		if p.label == "create" {
 			// The conditional-create idiom: `declare $X M.E = empty` then a create
 			// per branch, or the same create name in both branches. Both are CE0111
@@ -284,7 +312,7 @@ func (v *microflowValidator) checkDuplicateVariableNames(params []ast.MicroflowP
 			// A call to a void Java/JavaScript action keeps an output name in
 			// the model and declares nothing: two of them build clean, and so
 			// does a later declare of the same name (#953, mxbuild 11.13.0).
-			if v.buildsAsAProducer(s) && !v.voids.callIsVoid(s) {
+			if !v.fragmentCannotJudge(s) && v.buildsAsAProducer(s) && !v.voids.callIsVoid(s) {
 				for _, p := range statementProducedVars(s) {
 					report(p)
 				}

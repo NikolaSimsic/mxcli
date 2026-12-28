@@ -60,6 +60,10 @@ type PageSignals struct {
 	// set by `playwright check` when it signed in; empty for an anonymous load.
 	// It is not measured, only used to word a page the user was refused.
 	SignedInAs string `json:"-"`
+	// Anonymous is set by `playwright check --anonymous`: the page was loaded
+	// signed out on purpose, so a refusal means the page requires a sign-in,
+	// not that the check lacked credentials.
+	Anonymous bool `json:"-"`
 	// TextFound and Counts answer the probe's text / count queries, index-aligned
 	// with ProbeOptions.Texts and ProbeOptions.CountSelectors.
 	TextFound []bool `json:"textFound"`
@@ -82,6 +86,61 @@ type PageSignals struct {
 	// With one present the verdict always reports rows — rows=0 included — so
 	// an empty list does not read the same as a page that has none.
 	DataWidgets int `json:"dataWidgets"`
+	// Contrast is the contrast walk's result, when ProbeOptions.Contrast asked
+	// for it (`mxcli report ui`).
+	Contrast *ContrastResult `json:"contrast,omitempty"`
+	// ContrastDark is the same walk with the page switched to dark mode, when
+	// ProbeOptions.Dark asked for it.
+	ContrastDark *ContrastResult `json:"contrastDark,omitempty"`
+	// Palette and PaletteDark are the palette walk's results, when
+	// ProbeOptions.Palette asked for them.
+	Palette     *PaletteResult `json:"palette,omitempty"`
+	PaletteDark *PaletteResult `json:"paletteDark,omitempty"`
+	// Layout is the layout walk at each width ProbeOptions.Layout named.
+	Layout []LayoutResult `json:"layout,omitempty"`
+	// Score is the score walk's measures, in light mode at the window's
+	// width, when ProbeOptions.Score asked for them: kept raw, for the report
+	// to score (projectreport.UIScoreMeasures).
+	Score json.RawMessage `json:"score,omitempty"`
+	// Wcag is the WCAG walk's findings, in light mode, when ProbeOptions.Wcag
+	// asked for them: kept raw, in the report's shape (projectreport.UIWcag).
+	Wcag json.RawMessage `json:"wcag,omitempty"`
+	// Evidence is the crops ProbeOptions.Evidence asked for, failures first;
+	// EvidenceSkipped the findings past the cap, EvidenceError why the crops
+	// failed.
+	Evidence        []EvidenceShot `json:"evidence,omitempty"`
+	EvidenceSkipped int            `json:"evidenceSkipped,omitempty"`
+	EvidenceError   string         `json:"evidenceError,omitempty"`
+	// PageShot is the page's screenshot ProbeOptions.PageShot asked for: light
+	// mode, at the window's width, made as tall as its content; PageShotError
+	// why it failed.
+	PageShot      *PageShot `json:"pageShot,omitempty"`
+	PageShotError string    `json:"pageShotError,omitempty"`
+	// FirstScreen is the page's first screen, PNG base64, at 1280×720 in
+	// light mode, unmasked, when ProbeOptions.FirstScreen asked for it.
+	FirstScreen string `json:"firstScreen,omitempty"`
+	// LayoutStretched is, at each width, what the layout walk finds only
+	// once the page's text is 40% longer, when ProbeOptions.StretchText asked
+	// for it; StretchError says why it is missing.
+	LayoutStretched []LayoutResult `json:"layoutStretched,omitempty"`
+	StretchError    string         `json:"stretchError,omitempty"`
+	// Columns is the column balance walk at each Layout width, when
+	// ProbeOptions.Columns asked for it.
+	Columns []ColumnResult `json:"columns,omitempty"`
+	// Load is how the page loaded (Load in ProbeOptions).
+	Load *PageLoad `json:"load,omitempty"`
+	// Dialogs are the pop-ups the page opened, one per DialogTarget, in
+	// order (ako/mxcli#2918).
+	Dialogs []DialogProbe `json:"dialogs,omitempty"`
+}
+
+// PageShot is a page's screenshot, PNG base64, and its size in CSS px; Cut is
+// set when the content was taller than the 6000 px it is cut at.
+type PageShot struct {
+	PNG    string `json:"png"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Cut    bool   `json:"cut,omitempty"`
 }
 
 // pageProbeJS runs in node with Playwright. It reports signals and never
@@ -100,9 +159,15 @@ const req = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
   const b = await chromium.launch(launch);
   const ctxOpts = req.storage ? { storageState: req.storage } : {};
   const ctx = await b.newContext(ctxOpts);
+  // Room for every request a page makes: the browser keeps 250 by default.
+  await ctx.addInitScript(() => { try { performance.setResourceTimingBufferSize(2000); } catch (e) {} });
   const results = [];
   for (const target of req.pages) {
     const p = await ctx.newPage();
+    // One context is one runtime session; a colour mode is switched on the
+    // page, not by a new context (an unlicensed runtime refuses new sessions
+    // after a handful).
+    if (req.colorScheme) await p.emulateMedia({ colorScheme: req.colorScheme });
     const consoleErrors = [];
     const httpErrors = [];
     const origin = (() => { try { return new URL(target.url).origin; } catch (e) { return ''; } })();
@@ -151,6 +216,7 @@ const req = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
       textFound: [], counts: [], screenshot: '',
       unsettled: false, pendingRequests: [], waitedMs: 0, dataWidgets: 0 };
     try {
+      const started = Date.now();
       const resp = await p.goto(target.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
       out.status = resp ? resp.status() : 0;
       // Wait for the Mendix client to mount a page (or the login form), then
@@ -166,7 +232,7 @@ const req = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
       await p.waitForSelector('.mx-page, #usernameInput', { timeout: 20000 }).catch(() => {});
       const mounted = Date.now();
       const deadline = mounted + (req.waitMs || 15000);
-      let last = -1, stable = 0, settled = false;
+      let last = -1, stable = 0, settled = false, changed = Date.now();
       while (Date.now() < deadline) {
         const st = await p.evaluate(() => ({
           len: (document.body && document.body.innerText || '').length,
@@ -177,61 +243,385 @@ const req = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
         if (st.len === last && st.busy === 0 && quiet) {
           if (++stable >= 3) { settled = true; break; }
         } else { stable = 0; }
+        if (st.len !== last || st.busy > 0) changed = Date.now();
         last = st.len;
         await p.waitForTimeout(250);
       }
       out.unsettled = !settled;
       out.waitedMs = Date.now() - mounted;
       out.pendingRequests = [...inflight.values()].slice(0, 3);
-      out.finalUrl = p.url();
-      out.title = await p.title();
-      out.loginForm = (await p.locator('#usernameInput').count()) > 0;
-      // The demo-user switcher (development mode) has its own "Select user"
-      // heading, which is not the page's.
-      out.headings = await p.$$eval('h1,h2', ns => ns.filter(n => !n.closest('.mx-demouserswitcher'))
-        .map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
-      // An information dialog is how the client explains a redirect it made
-      // itself — "The page you requested was not found" for an unknown /p/ URL
-      // (ako/mxcli#998) — so it is shown, though it fails nothing.
-      out.alerts = await p.$$eval('.alert-danger,.alert-warning,.mx-validation-message,.mx-dialog-info .mx-dialog-body',
-        ns => ns.map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
-      out.errorAlerts = await p.$$eval('.alert-danger,.mx-dialog-error .mx-dialog-body',
-        ns => ns.map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
-      const body = (await p.$eval('body', n => n.innerText || '')).trim();
-      out.textLen = body.length;
-      // Data rows only: a list view's "No items found" placeholder is an <li>
-      // too, and a data grid 2 header row is a role=row without grid cells.
-      out.rows = await p.$$eval('.mx-datagrid tbody tr, .mx-listview > ul > li:not(.mx-listview-empty), [role="row"]:has([role="gridcell"])', ns => ns.length);
-      out.dataWidgets = await p.$$eval('.mx-listview, .mx-datagrid, .widget-datagrid, .widget-gallery', ns => ns.length);
-      out.textFound = (req.texts || []).map(t => body.includes(t));
-      for (const sel of (req.countSelectors || [])) {
-        out.counts.push(await p.locator(sel).count().catch(() => -1));
+      if (req.load && settled) {
+        // Before any walk resizes, recolours or scrolls the page. Ready is
+        // the later of its last request and its last change of text.
+        out.load = await p.evaluate(loadWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+        out.load.readyMs = Math.max(lastNet, changed) - started;
+        if (results.length === 0) out.load.cold = true;
       }
-      if (target.screenshot) {
-        await p.screenshot({ path: target.screenshot, fullPage: true });
-        out.screenshot = target.screenshot;
-      }
+      await measurePage(p, req, out, target);
+      if (settled && (target.dialogs || []).length) out.dialogs = await probeDialogs(p, req, target);
     } catch (e) {
       out.consoleErrors.push('probe: ' + String(e && e.message || e).split('\n')[0]);
     }
     results.push(out);
     await p.close();
   }
+  // The session the pages ran in, for signing it out (an anonymous check's
+  // guest session); a failure to save only means it is not signed out.
+  if (req.saveStorage) await ctx.storageState({ path: req.saveStorage }).catch(() => {});
   console.log(JSON.stringify(results));
   await b.close();
 })().catch(e => { process.stderr.write(String(e && e.stack || e) + '\n'); process.exit(1); });
+`
+
+// measurePageJS measures the page that is open, once it has settled: the
+// same walks whether the probe loaded it by URL or a journey script clicked
+// its way there (ako/mxcli#2894). target is the URL entry, or {} for a
+// journey's page.
+const measurePageJS = `
+async function measurePage(p, req, out, target) {
+  out.finalUrl = p.url();
+  out.title = await p.title();
+  out.loginForm = (await p.locator('#usernameInput').count()) > 0;
+  // The demo-user switcher (development mode) has its own "Select user"
+  // heading, which is not the page's.
+  out.headings = await p.$$eval('h1,h2', ns => ns.filter(n => !n.closest('.mx-demouserswitcher'))
+    .map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
+  // An information dialog is how the client explains a redirect it made
+  // itself — "The page you requested was not found" for an unknown /p/ URL
+  // (ako/mxcli#998) — so it is shown, though it fails nothing.
+  out.alerts = await p.$$eval('.alert-danger,.alert-warning,.mx-validation-message,.mx-dialog-info .mx-dialog-body',
+    ns => ns.map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
+  out.errorAlerts = await p.$$eval('.alert-danger,.mx-dialog-error .mx-dialog-body',
+    ns => ns.map(n => (n.innerText||'').trim()).filter(Boolean).slice(0, 3));
+  const body = (await p.$eval('body', n => n.innerText || '')).trim();
+  out.textLen = body.length;
+  // Data rows only: a list view's "No items found" placeholder is an <li>
+  // too, and a data grid 2 header row is a role=row without grid cells.
+  out.rows = await p.$$eval('.mx-datagrid tbody tr, .mx-listview > ul > li:not(.mx-listview-empty), [role="row"]:has([role="gridcell"])', ns => ns.length);
+  out.dataWidgets = await p.$$eval('.mx-listview, .mx-datagrid, .widget-datagrid, .widget-gallery', ns => ns.length);
+  out.textFound = (req.texts || []).map(t => body.includes(t));
+  for (const sel of (req.countSelectors || [])) {
+    out.counts.push(await p.locator(sel).count().catch(() => -1));
+  }
+  if (req.contrast) {
+    // remember: the dark walk compares each text run with itself here.
+    out.contrast = await p.evaluate(contrastWalk, { remember: !!req.dark }).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+  }
+  if (target.screenshot) {
+    await p.screenshot({ path: target.screenshot, fullPage: true });
+    out.screenshot = target.screenshot;
+  }
+  if (req.palette) {
+    out.palette = await p.evaluate(paletteWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+    await paletteSources(p, out.palette).catch(e => { out.palette.error = 'attributing colours: ' + String(e && e.message || e).split('\n')[0]; });
+  }
+  if (req.score) {
+    out.score = await p.evaluate(scoreWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+  }
+  if (req.wcag) {
+    out.wcag = await p.evaluate(wcagWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+  }
+  if (req.layout && req.layout.length) {
+    // Each width on the loaded page, then back: a resize is a reflow, not
+    // a reload, so every width sees the same data in the same session.
+    const vp = p.viewportSize();
+    out.layout = [];
+    for (const w of req.layout) {
+      await p.setViewportSize({ width: w, height: vp ? vp.height : 720 });
+      await p.waitForTimeout(300);
+      await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      out.layout.push(await p.evaluate(layoutWalk, {}).catch(e => ({ width: w, error: String(e && e.message || e).split('\n')[0] })));
+      if (req.columns) {
+        out.columns = out.columns || [];
+        const c = await p.evaluate(columnWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+        c.width = w;
+        out.columns.push(c);
+      }
+    }
+    if (vp) {
+      await p.setViewportSize(vp);
+      await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    }
+  }
+  if (req.stretchText) {
+    // The layout walk again with the page's text 40% longer, at each
+    // layout width or the window's: only what breaks that did not before.
+    // The text is put back before anything else runs.
+    const vp = p.viewportSize() || { width: 1280, height: 720 };
+    out.layoutStretched = await stretchLayout(p, req.layout && req.layout.length ? req.layout : [vp.width])
+      .catch(e => { out.stretchError = String(e && e.message || e).split('\n')[0]; return undefined; });
+  }
+  if (req.wcag && out.wcag && !out.wcag.error) {
+    // WCAG's layout criteria on the loaded page, after the layout walk.
+    // Reflow (1.4.10): the page must not scroll sideways at 320 px.
+    // Text spacing (1.4.12): with WCAG's overrides set, no text may be cut
+    // off or painted over that was not already; at each layout width, or
+    // the window's. The overrides come off again before anything else runs.
+    await wcagLayout(p, out.wcag, req.layout).catch(e => { out.wcag.layoutError = String(e && e.message || e).split('\n')[0]; });
+  }
+  if (req.wcag && req.focus && out.wcag && !out.wcag.error) {
+    // The keyboard walk, after every walk that reads the page at rest:
+    // it moves focus and scrolls, and puts both back when it is done.
+    const f = await focusWalk(p, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+    if (f.error) out.wcag.focusError = f.error;
+    else {
+      out.wcag.findings = (out.wcag.findings || []).concat(f.findings);
+      out.wcag.checked.focusable = f.focusable;
+      out.wcag.focusWalked = true;
+      if (f.stopped) out.wcag.focusStopped = f.stopped;
+    }
+  }
+  if ((req.contrast || req.palette) && req.dark) {
+    // Dark mode on the loaded page: the same data in both modes, and no
+    // new runtime session. Transitions are switched off first, or a theme
+    // that fades its colours is measured half-way.
+    await p.evaluate(() => {
+      const s = document.createElement('style');
+      s.id = 'mxcli-no-transitions';
+      s.textContent = '*,*::before,*::after{transition:none!important;animation:none!important}';
+      document.head.appendChild(s);
+      document.documentElement.classList.add('theme-dark');
+    });
+    await p.emulateMedia({ colorScheme: 'dark' });
+    await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    if (req.contrast) {
+      out.contrastDark = await p.evaluate(contrastWalk, { compare: true }).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+    }
+    if (req.palette) {
+      out.paletteDark = await p.evaluate(paletteWalk, {}).catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+      await paletteSources(p, out.paletteDark).catch(e => { out.paletteDark.error = 'attributing colours: ' + String(e && e.message || e).split('\n')[0]; });
+    }
+  }
+  if (req.evidence > 0) {
+    // Last: it scrolls, resizes and switches the page back to light mode.
+    const ev = await evidence(p, out, { max: req.evidence, dark: !!((req.contrast || req.palette) && req.dark) })
+      .catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+    if (ev.error) out.evidenceError = ev.error;
+    else {
+      if (ev.shots.length) out.evidence = ev.shots;
+      if (ev.skipped) out.evidenceSkipped = ev.skipped;
+    }
+  }
+  if (req.pageShot || req.firstScreen) {
+    // The very last: light mode, the window's width, scrolled to the start.
+    const dark = !!((req.contrast || req.palette) && req.dark) && !(req.evidence > 0);
+    const ps = await pageShot(p, { mask: req.pageShotMask || [], dark, width: 1280, height: 720, first: !!req.firstScreen, tall: !!req.pageShot })
+      .catch(e => ({ error: String(e && e.message || e).split('\n')[0] }));
+    if (ps.error) out.pageShotError = ps.error;
+    else {
+      if (ps.first) out.firstScreen = ps.first;
+      if (ps.png) out.pageShot = { png: ps.png, width: ps.width, height: ps.height, cut: ps.cut };
+    }
+  }
+}
+`
+
+// probeScript is the probe with the walks defined in front of it, as
+// contrastWalk and so on, for page.evaluate.
+func probeScript() string {
+	return walksScript() + pageProbeJS
+}
+
+// walksScript defines the walks and measurePage: everything the probe runs
+// on a page, without the loop that loads pages (the journey probe has none).
+func walksScript() string {
+	return "const contrastWalk = " + strings.TrimSpace(contrastWalkJS) + ";\n" +
+		"const paletteWalk = " + strings.TrimSpace(paletteWalkJS) + ";\n" +
+		"const layoutWalk = " + strings.TrimSpace(layoutWalkJS) + ";\n" +
+		"const scoreWalk = " + strings.TrimSpace(scoreWalkJS) + ";\n" +
+		"const wcagWalk = " + strings.TrimSpace(wcagWalkJS) + ";\n" +
+		"const focusWalk = " + strings.TrimSpace(focusWalkJS) + ";\n" +
+		"const evidence = " + strings.TrimSpace(evidenceJS) + ";\n" +
+		"const pageShot = " + strings.TrimSpace(pageShotJS) + ";\n" +
+		"const stretchLayout = " + strings.TrimSpace(stretchJS) + ";\n" +
+		"const columnWalk = " + strings.TrimSpace(columnWalkJS) + ";\n" +
+		"const loadWalk = " + strings.TrimSpace(loadWalkJS) + ";\n" +
+		paletteSourcesJS + wcagLayoutJS + measurePageJS + settleOpenPageJS + dialogProbeJS
+}
+
+// wcagLayoutJS runs the layout walk for WCAG's layout criteria and adds what
+// it finds to the WCAG walk's findings: reflow (1.4.10) at 320 px, and text
+// spacing (1.4.12), the text cut off or painted over only once WCAG's spacing
+// overrides are set. The walk is run in pairs, without and with the
+// overrides, at a cap high enough that a long list does not hide a
+// difference.
+const wcagLayoutJS = `
+async function wcagLayout(p, w, widths) {
+  const settle = () => p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const vp = p.viewportSize() || { width: 1280, height: 720 };
+  const seen = {};
+  const add = (f) => {
+    const k = f.check + '|' + f.widget;
+    if (seen[k]) { seen[k].count++; if (f.width && !seen[k].widths.includes(f.width)) seen[k].widths.push(f.width); return; }
+    f.count = 1; f.widths = f.width ? [f.width] : [];
+    seen[k] = f; w.findings.push(f);
+  };
+  w.findings = w.findings || [];
+  w.checked = w.checked || {};
+  const cap = { max: 400 };
+  // Reflow at 320 px.
+  await p.setViewportSize({ width: 320, height: vp.height });
+  await p.waitForTimeout(300);
+  await settle();
+  const r = await p.evaluate(layoutWalk, cap);
+  w.checked.reflow = 1;
+  if (r.hscroll) {
+    const wd = r.hscroll.widest || {};
+    add({ check: 'reflow', criterion: '1.4.10', widget: wd.widget || wd.tag || 'page', tag: wd.tag || 'html',
+      detail: 'the page scrolls sideways at 320 px: ' + r.hscroll.scrollWidth + ' px wide in a ' + r.hscroll.clientWidth + ' px window' });
+  }
+  // Text spacing at each width.
+  const lost = (l) => (l.cut || []).map(t => ({ t, how: 'cut off by \'' + t.by + '\'' }))
+    .concat((l.covered || []).map(t => ({ t, how: 'painted over by \'' + t.under + '\'' })));
+  w.checked.spacing = 0;
+  for (const width of (widths && widths.length ? widths : [vp.width])) {
+    await p.setViewportSize({ width, height: vp.height });
+    await p.waitForTimeout(300);
+    await settle();
+    const before = await p.evaluate(layoutWalk, cap);
+    await p.evaluate(() => {
+      const s = document.createElement('style');
+      s.setAttribute('data-mxcli-spacing', '');
+      s.textContent = '*{line-height:1.5!important;letter-spacing:0.12em!important;word-spacing:0.16em!important}p{margin-bottom:2em!important}';
+      document.head.appendChild(s);
+    });
+    await settle();
+    const after = await p.evaluate(layoutWalk, cap);
+    await p.evaluate(() => { const s = document.querySelector('style[data-mxcli-spacing]'); if (s) s.remove(); });
+    await settle();
+    w.checked.spacing++;
+    const had = new Set(lost(before).map(x => x.t.widget + '|' + x.t.text));
+    for (const x of lost(after)) {
+      if (had.has(x.t.widget + '|' + x.t.text)) continue;
+      add({ check: 'spacing', criterion: '1.4.12', widget: x.t.widget || 'page', tag: '', text: x.t.text,
+        detail: 'fits at the default spacing; with WCAG\'s text-spacing overrides it is ' + x.how, width });
+    }
+  }
+  await p.setViewportSize(vp);
+  await settle();
+  for (const f of w.findings) {
+    if (f.widths && f.widths.length) f.detail += ' (at ' + f.widths.join(', ') + ' px)';
+    delete f.widths; delete f.width;
+  }
+}
+`
+
+// paletteSourcesJS asks the browser's DevTools which declaration set each
+// off-palette colour the palette walk marked: the cascade, specificity,
+// !important and inheritance are the browser's to resolve. A colour inherited
+// by text is traced to the ancestor that declares it.
+const paletteSourcesJS = `
+async function paletteSources(p, res) {
+  if (!res || res.error || !res.off || !res.off.length) return;
+  const cdp = await p.context().newCDPSession(p);
+  const sheets = {};
+  cdp.on('CSS.styleSheetAdded', e => { sheets[e.header.styleSheetId] = e.header.sourceURL || ''; });
+  await cdp.send('DOM.enable');
+  await cdp.send('CSS.enable');
+  const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+  const PROPS = {
+    color: ['color'],
+    background: ['background-color', 'background'],
+    border: ['border-top-color', 'border-color', 'border-top', 'border', 'border-right-color', 'border-bottom-color', 'border-left-color', 'border-right', 'border-bottom', 'border-left'],
+  };
+  const decl = (style, names, important) => {
+    for (const c of ((style && style.cssProperties) || [])) {
+      if (!c.disabled && c.value && names.includes(c.name) && !!c.important === important && c.parsedOk !== false) return c;
+    }
+    return null;
+  };
+  // winner applies the cascade to one element's own declarations: inline
+  // !important, rule !important, inline, rule — a later rule beats an earlier.
+  const winner = (inline, rules, names) => {
+    for (const imp of [true, false]) {
+      const i = decl(inline, names, imp);
+      if (imp && i) return { kind: 'inline', value: i.value };
+      for (const r of (rules || []).slice().reverse()) {
+        const d = decl(r.rule.style, names, imp);
+        if (d) {
+          const src = (sheets[r.rule.styleSheetId] || '').replace(/^https?:\/\/[^/]+/, '').replace(/\?.*$/, '');
+          return { kind: r.rule.origin === 'user-agent' ? 'default' : 'rule', value: d.value, selector: r.rule.selectorList.text, sheet: src };
+        }
+      }
+      if (!imp && i) return { kind: 'inline', value: i.value };
+    }
+    return null;
+  };
+  for (const c of res.off) {
+    for (const ex of c.examples) {
+      const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: '[data-mxcli-pal="' + ex.mark + '"]' });
+      if (!nodeId) { ex.source = { kind: 'unknown' }; delete ex.mark; continue; }
+      const m = await cdp.send('CSS.getMatchedStylesForNode', { nodeId });
+      const names = PROPS[ex.prop] || [ex.prop];
+      let src = winner(m.inlineStyle, m.matchedCSSRules, names);
+      let level = 0;
+      if (!src && ex.prop === 'color') {
+        // Inherited: the nearest ancestor that declares it.
+        for (const [i, inh] of (m.inherited || []).entries()) {
+          src = winner(inh.inlineStyle, inh.matchedCSSRules, names);
+          if (src) { src.inherited = true; level = i + 1; break; }
+        }
+      }
+      src = src || { kind: 'unknown' };
+      src.widget = await p.evaluate(([mark, lvl]) => {
+        let e = document.querySelector('[data-mxcli-pal="' + mark + '"]');
+        for (let k = 0; k < lvl && e && e.parentElement; k++) e = e.parentElement;
+        for (; e; e = e.parentElement) {
+          const n = [...(e.classList || [])].find(x => x.startsWith('mx-name-'));
+          if (n) return n.slice('mx-name-'.length);
+        }
+        return '';
+      }, [ex.mark, level]);
+      ex.source = src;
+      delete ex.mark;
+    }
+  }
+  await p.evaluate(() => document.querySelectorAll('[data-mxcli-pal]').forEach(e => e.removeAttribute('data-mxcli-pal')));
+  await cdp.detach();
+}
 `
 
 // PageTarget is one page to probe.
 type PageTarget struct {
 	URL        string `json:"url"`
 	Screenshot string `json:"screenshot,omitempty"` // PNG path; empty = none
+	// Dialogs are pop-ups to open from the page once it is measured: each
+	// is opened from a fresh load, measured, and closed.
+	Dialogs []DialogTarget `json:"dialogs,omitempty"`
+}
+
+// DialogTarget is a widget that opens a pop-up page: the probe clicks the
+// first visible .mx-name-<Widget>.
+type DialogTarget struct {
+	Widget string `json:"widget"`
+	Page   string `json:"page"`
+	// Flow is the microflow or nanoflow the widget calls (ako/mxcli#2946);
+	// then the dialog must be titled Title, the page's title in the model.
+	Flow  string `json:"flow,omitempty"`
+	Title string `json:"title,omitempty"`
+}
+
+// DialogProbe is what the probe measured in a pop-up: only the dialog, the
+// page behind it hidden. The walks that act on a page (focus, stretched
+// text) and the baseline screenshot are left out, as for a journey's page.
+type DialogProbe struct {
+	Widget string `json:"widget"`
+	Page   string `json:"page"`
+	Flow   string `json:"flow,omitempty"`
+	// NotOpened is true when the click opened no dialog, or another one
+	// than the page's: for a flow, its logic, not a defect of the page.
+	NotOpened bool         `json:"notOpened,omitempty"`
+	Signals   *PageSignals `json:"signals,omitempty"`
+	Error     string       `json:"error,omitempty"`
 }
 
 // ProbeOptions configures ProbePages.
 type ProbeOptions struct {
 	Pages   []PageTarget
 	Storage string // Playwright storage-state file, for pages behind a login
+	// SaveStorage, when set, is where the browser's storage state is written
+	// after the last page: the session it ended with, for signing it out.
+	SaveStorage string
 	// WaitMs caps how long a page may keep loading and changing after it mounts
 	// (default DefaultPageWaitMs). A page that settles sooner is measured then;
 	// one that has not settled by the cap is reported as still loading.
@@ -240,8 +630,48 @@ type ProbeOptions struct {
 	// back index-aligned in PageSignals.TextFound / Counts.
 	Texts          []string
 	CountSelectors []string
-	Timeout        time.Duration // whole run; default 60s + (30s + WaitMs) per page
-	MxBuildPath    string        // node fallback when none is on PATH
+	// Contrast runs the contrast walk on every page once it has settled.
+	Contrast bool
+	// ColorScheme is emulated before each page loads: "light", "dark", or
+	// empty for the browser's default (light).
+	ColorScheme string
+	// Dark, with Contrast, also measures each page in dark mode: after the
+	// light walk the loaded page is switched (prefers-color-scheme: dark and
+	// theme-dark on <html>, the two ways an mxcli theme turns dark) and walked
+	// again, so both modes see the same data and no new session is opened.
+	Dark bool
+	// Palette compares every colour each page paints with the theme's colour
+	// tokens, in light mode and, with Dark, in dark mode.
+	Palette bool
+	// Layout lists viewport widths (CSS px) at which each page is resized and
+	// the layout walk run, in light mode; empty runs none.
+	Layout []int
+	// Score runs the score walk in light mode at the window's width.
+	Score bool
+	// Wcag runs the WCAG walk in light mode.
+	Wcag bool
+	// Focus adds the focus walk to the WCAG walk: the page is tabbed through.
+	Focus bool
+	// Evidence is the most crops taken per page, of the findings the walks
+	// made; 0 takes none.
+	Evidence int
+	// PageShot takes a screenshot of each page, last; PageShotMask lists
+	// selectors painted over in it (what changes every run).
+	PageShot     bool
+	PageShotMask []string
+	// FirstScreen takes a screenshot of each page's first screen, last.
+	FirstScreen bool
+	// StretchText runs the layout walk again at each Layout width (or the
+	// window's) with the page's text 40% longer, and keeps what breaks only
+	// then (PageSignals.LayoutStretched).
+	StretchText bool
+	// Columns runs the column balance walk at each Layout width.
+	Columns bool
+	// Load reads how each page loaded, once it has settled and before the
+	// walks: timings, layout shift, requests and bytes (PageSignals.Load).
+	Load        bool
+	Timeout     time.Duration // whole run; default 60s + (30s + WaitMs) per page
+	MxBuildPath string        // node fallback when none is on PATH
 }
 
 // DefaultPageWaitMs is how long a page may take to settle before the probe
@@ -256,10 +686,26 @@ const DefaultPageWaitMs = 15000
 type probeRequest struct {
 	Pages          []PageTarget `json:"pages"`
 	Storage        string       `json:"storage,omitempty"`
+	SaveStorage    string       `json:"saveStorage,omitempty"`
 	WaitMs         int          `json:"waitMs"`
 	Texts          []string     `json:"texts"`
 	CountSelectors []string     `json:"countSelectors"`
 	ExecutablePath string       `json:"executablePath,omitempty"`
+	Contrast       bool         `json:"contrast,omitempty"`
+	ColorScheme    string       `json:"colorScheme,omitempty"`
+	Dark           bool         `json:"dark,omitempty"`
+	Palette        bool         `json:"palette,omitempty"`
+	Layout         []int        `json:"layout,omitempty"`
+	Score          bool         `json:"score,omitempty"`
+	Wcag           bool         `json:"wcag,omitempty"`
+	Focus          bool         `json:"focus,omitempty"`
+	Evidence       int          `json:"evidence,omitempty"`
+	PageShot       bool         `json:"pageShot,omitempty"`
+	PageShotMask   []string     `json:"pageShotMask,omitempty"`
+	FirstScreen    bool         `json:"firstScreen,omitempty"`
+	StretchText    bool         `json:"stretchText,omitempty"`
+	Columns        bool         `json:"columns,omitempty"`
+	Load           bool         `json:"load,omitempty"`
 }
 
 // CheckPage loads url and returns its signals. storage is an optional Playwright
@@ -294,9 +740,13 @@ func ProbePages(opts ProbeOptions) ([]PageSignals, error) {
 		waitMs = DefaultPageWaitMs
 	}
 	req := probeRequest{
-		Pages: opts.Pages, Storage: opts.Storage, WaitMs: waitMs,
+		Pages: opts.Pages, Storage: opts.Storage, SaveStorage: opts.SaveStorage, WaitMs: waitMs,
 		Texts: opts.Texts, CountSelectors: opts.CountSelectors,
 		ExecutablePath: headlessShellPath(),
+		Contrast:       opts.Contrast, ColorScheme: opts.ColorScheme, Dark: opts.Dark, Palette: opts.Palette, Layout: opts.Layout,
+		Score: opts.Score, Wcag: opts.Wcag, Focus: opts.Focus, Evidence: opts.Evidence,
+		PageShot: opts.PageShot, PageShotMask: opts.PageShotMask, FirstScreen: opts.FirstScreen,
+		StretchText: opts.StretchText, Columns: opts.Columns, Load: opts.Load,
 	}
 	reqJSON, _ := json.Marshal(req)
 	reqPath := filepath.Join(dir, "request.json")
@@ -305,7 +755,7 @@ func ProbePages(opts ProbeOptions) ([]PageSignals, error) {
 	if err := os.WriteFile(reqPath, reqJSON, 0o600); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(scriptPath, []byte(pageProbeJS), 0o600); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(probeScript()), 0o600); err != nil {
 		return nil, err
 	}
 
@@ -534,6 +984,14 @@ func (s PageSignals) wrongPage() (requested, landed string, home bool) {
 		where = s.FinalURL
 	}
 	return req.Path, where, sameOrigin && pathOrRoot(fin.Path) == "/"
+}
+
+// WrongPage reports a /p/ URL the browser did not stay on: the client sent it
+// to another page (usually the home page), so what rendered is not the page
+// asked for.
+func (s PageSignals) WrongPage() bool {
+	requested, _, _ := s.wrongPage()
+	return requested != ""
 }
 
 // locations parses the requested and final URLs; ok is false when either is

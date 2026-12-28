@@ -167,6 +167,7 @@ func init() {
 			"DROP MICROFLOW Module.Name;\n" +
 			"DROP NANOFLOW Module.Name;\n" +
 			"DROP RULE Module.Name;\n" +
+			"DROP TESTFLOW Module.Name;\n" +
 			"DROP JAVA ACTION Module.Name;\n" +
 			"DROP JAVASCRIPT ACTION Module.Name;\n" +
 			"DROP WORKFLOW Module.Name;\n" +
@@ -175,6 +176,8 @@ func init() {
 			"-- Pages and resources\n" +
 			"DROP PAGE Module.Name;\n" +
 			"DROP SNIPPET Module.Name;\n" +
+			"DROP BUILDING BLOCK Module.Name;\n" +
+			"DROP PAGE TEMPLATE Module.Name;\n" +
 			"DROP LAYOUT Module.Name;\n" +
 			"DROP MENU Module.Name;\n" +
 			"DROP IMAGE COLLECTION Module.Name;\n\n" +
@@ -184,6 +187,8 @@ func init() {
 			"DROP CONSUMED REST SERVICE Module.Name;\n" +
 			"DROP PUBLISHED REST SERVICE Module.Name;\n" +
 			"DROP BUSINESS EVENT SERVICE Module.Name;\n" +
+			"DROP AUTHENTICATION Module.Name;\n" +
+			"DROP CHANGE DATA CAPTURE SERVICE Module.Name;\n" +
 			"DROP DATABASE CONNECTION Module.Name;\n" +
 			"DROP JSON STRUCTURE Module.Name;\n" +
 			"DROP MESSAGE DEFINITION COLLECTION Module.Name;\n" +
@@ -243,7 +248,7 @@ func init() {
 			"-- workflow, image collection, json structure, message definition\n" +
 			"-- collection, import/export mapping, rest client, published rest\n" +
 			"-- service, data transformer, model, consumed mcp service, knowledge\n" +
-			"-- base, agent, configuration, folder.\n" +
+			"-- base, agent, configuration, authentication, folder.\n" +
 			"--\n" +
 			"-- A missing target -- or a missing module -- is reported as skipped\n" +
 			"-- instead of stopping the script. Any other failure still errors. The\n" +
@@ -522,10 +527,10 @@ DISCONNECT;`,
 -- resolved like any image reference by check --references and by exec; NONE
 -- clears it. OMITTED, both stay as stored (ako/mxcli#1756).
 --
--- A NATIVE profile's flow home is HOME NANOFLOW; mxcli writes its home pages
--- and SYNC block only and refuses a { } block (the bottom bar), LOGIN PAGE,
--- NOT FOUND PAGE, ON SYNC ERROR, PROGRESSIVE WEB APP, APP TITLE and APP ICON
--- on it.
+-- A NATIVE profile's flow home is HOME NANOFLOW; mxcli writes its home pages,
+-- its SYNC block and its { } block (the bottom bar, below), and refuses LOGIN
+-- PAGE, NOT FOUND PAGE, ON SYNC ERROR, PROGRESSIVE WEB APP, APP TITLE and APP
+-- ICON on it.
 
 -- FOR takes a USER role, written BARE (FOR Administrator). User roles are
 -- project-level and have no module part; a module role is a different thing
@@ -542,10 +547,11 @@ DISCONNECT;`,
 -- Browse the available names with:
 --   LIST ICON COLLECTIONS  /  DESCRIBE ICON COLLECTION Module.Name
 --
--- <profile> is one of Mendix's fixed web kinds, and the profile is CREATED if
--- the project does not have it yet:
---   Responsive  Phone  Tablet                       online
---   ResponsiveOffline  PhoneOffline  TabletOffline  offline
+-- <profile> is one of Mendix's fixed web or native kinds, and the profile is
+-- CREATED if the project does not have it yet:
+--   Responsive  Phone  Tablet                       online (web)
+--   ResponsiveOffline  PhoneOffline  TabletOffline  offline (web)
+--   NativePhone                                     native
 --
 -- SYNC configures offline synchronization, and an offline profile downloads
 -- NOTHING until its entities have one -- a profile with no SYNC block builds,
@@ -595,7 +601,20 @@ DISCONNECT;`,
 --
 -- An OFFLINE profile restricts every page it can reach -- an attribute may be
 -- bound across at most ONE association hop (CE6206). Creating one reports the
--- documents in the project that already exceed that.`,
+-- documents in the project that already exceed that.
+--
+-- A NATIVE profile (Navigation$NativeNavigationProfile, no Kind property) has
+-- a { } block too -- its bottom bar -- but it is FLAT and PAGE-ONLY
+-- (NativePages$BottomBarItem): no nested MENU groups, no OnClick other than
+-- SHOW PAGE. Its icon is a numeric glyph code -- Icon: GLYPH <code> -- not a
+-- qualified name; a collection or image icon is unconfirmed for a native
+-- bottom bar item and rejected. check reports each of these as
+-- MDL-NATIVEBAR01, with no project needed. A home page (or a role's) whose
+-- layout has "Bottom bar" enabled must appear in this block, or Mendix reports
+-- CE6108; check -p and exec refuse it, reading the layout from the script or
+-- the project. An item shows only to a user whose roles may view its page, and
+-- a bar with no item left is not shown at all: check -p warns MDL-NATIVEBAR02
+-- (grant view on page … to a module role that is in a user role).`,
 		Example: `mdl 1;
 CREATE OR MODIFY NAVIGATION Responsive
   APP TITLE 'Order Desk'
@@ -615,6 +634,12 @@ CREATE OR MODIFY NAVIGATION TabletOffline
   HOME PAGE Maintenance.Request_Overview
   {
     MENU ITEM 'Requests' ( OnClick: SHOW PAGE Maintenance.Request_Overview )
+  };
+
+CREATE OR MODIFY NAVIGATION NativePhone
+  HOME PAGE MyModule.Home_Native
+  {
+    MENU ITEM 'Home' ( OnClick: SHOW PAGE MyModule.Home_Native, Icon: GLYPH 57377 )
   };`,
 		SeeAlso: []string{"navigation.show"},
 	})
@@ -627,6 +652,7 @@ CREATE OR MODIFY NAVIGATION TabletOffline
 			"add menu item", "insert menu item", "remove menu item", "drop menu item",
 			"move menu item", "rename menu item", "menu item caption", "drop login page",
 			"drop not found page", "clear login page", "drop home page", "role home page",
+			"set sync", "drop sync", "offline sync", "sync mode",
 		},
 		Syntax: `ALTER NAVIGATION <profile> {
   INSERT BEFORE | AFTER | INTO <item> { <menu items> }
@@ -641,6 +667,9 @@ CREATE OR MODIFY NAVIGATION TabletOffline
   DROP HOME PAGE FOR <UserRole>
   SET LOGIN PAGE Module.Page          DROP LOGIN PAGE
   SET NOT FOUND PAGE Module.Page      DROP NOT FOUND PAGE
+
+  SET SYNC Module.Entity ONLINE | ALL | NEVER | NONE [PRESERVE DATA] | WHERE [xpath]
+  DROP SYNC Module.Entity
 };
 
 <item> is the caption DESCRIBE prints, as a path written outer to inner:
@@ -671,6 +700,12 @@ LIST NAVIGATION MENU <profile> prints every item's shortest address.
 -- first; DROP HOME PAGE without FOR (a web profile needs one, CE0527) -- SET
 -- HOME PAGE changes it; a native profile (its bottom bar is not written by
 -- mxcli); a profile the project lacks (CREATE OR MODIFY NAVIGATION adds one).
+--
+-- SET SYNC / DROP SYNC edit one line of the profile's SYNC ( ... ) block and
+-- leave the other lines and every other clause as stored -- on a native
+-- profile too, where they are the only operations allowed. SET changes a
+-- listed entity's mode in place or appends it; DROP of an entity the block
+-- does not list is refused.
 --
 -- Caption: writes the project's default language and keeps the others, as
 -- ALTER PAGE does; an address matches the caption DESCRIBE prints, which is
@@ -721,14 +756,18 @@ ALTER NAVIGATION Responsive {
 			"translations", "translate", "language", "languages", "i18n",
 			"localisation", "localization", "multilingual", "nl_NL", "de_DE",
 		},
-		Syntax: `DESCRIBE TRANSLATIONS [IN <Module> | WITHOUT MARKETPLACE] FOR <lang>;
-CREATE [OR MODIFY|REPLACE] TRANSLATIONS [IN <Module> | WITHOUT MARKETPLACE] FOR <lang> (
+		Syntax: `DESCRIBE TRANSLATIONS [IN <Module>[.<Document>] | WITHOUT MARKETPLACE] FOR <lang>;
+CREATE [OR MODIFY|REPLACE] TRANSLATIONS [IN <Module>[.<Document>] | WITHOUT MARKETPLACE] FOR <lang> (
     '<source>' AS '<translation>',
     ...
 );
 
 Entries use AS, not a colon: a translation maps a user-provided name to
 another name, the same shape CUSTOM NAME map uses.
+
+IN <Module>.<Document> limits the run to one page, snippet, microflow or
+other document: the same source text elsewhere, with another meaning or
+another translation, is left alone.
 
 The thing that exists is the LANGUAGE, so the three verbs read directly:
 
@@ -809,11 +848,15 @@ create or modify translations in Administration for nl_NL (
 			"optimistic locking", "concurrency", "lost update",
 			"workflow group", "workflow groups", "add group", "task assignment",
 			"web ui", "webui", "react client", "optimized client", "classic client", "theme module order", "theme order", "jvm parameters", "proxy",
+			"string behavior", "new string behavior", "cw0700",
+			"custom setting", "custom settings", "custom runtime setting", "kafka", "bootstrap servers", "cdc",
 		},
 		Syntax: `ALTER SETTINGS RUNTIME (<key>: <value>, ...);
 ALTER SETTINGS CONFIGURATION '<name>' (<key>: <value>, ...);
 ALTER SETTINGS CONSTANT @<qualifiedName> VALUE '<value>' IN CONFIGURATION '<name>';
 ALTER SETTINGS DROP CONSTANT @<qualifiedName> IN CONFIGURATION '<name>';
+ALTER SETTINGS CUSTOM '<setting>' VALUE '<value>' [IN CONFIGURATION '<name>'];
+ALTER SETTINGS DROP CUSTOM '<setting>' [IN CONFIGURATION '<name>'];
 ALTER SETTINGS LANGUAGE (DefaultLanguageCode: '<code>');
 ALTER SETTINGS LANGUAGE ADD '<code>' [(CheckCompleteness: true, CustomDateFormat: '<fmt>')];
 ALTER SETTINGS LANGUAGE ADD OR MODIFY '<code>' [(...)];
@@ -825,6 +868,7 @@ ALTER SETTINGS WORKFLOWS MODIFY GROUP '<name>' (Description: '<text>');
 ALTER SETTINGS WORKFLOWS DROP GROUP '<name>';
 ALTER SETTINGS WEBUI (OptimizedClient: 'Yes' | 'No' | 'MigrationMode');
 ALTER SETTINGS WEBUI (ThemeModuleOrder: ('<module>', ...));
+ALTER SETTINGS WEBUI (EnableNewStringBehavior: true | false);
 CREATE [OR MODIFY] CONFIGURATION '<name>' [(<key>: <value>, ...)];
 DROP CONFIGURATION '<name>';
 
@@ -839,6 +883,11 @@ ALTER SETTINGS CONFIGURATION 'Default' (
   DatabaseName: 'mydb'
 );
 ALTER SETTINGS CONSTANT @BusinessEvents.ServerUrl VALUE 'kafka:9092'
+  IN CONFIGURATION 'Default';
+-- Configuration > Custom: a runtime setting passed through by name, e.g. the
+-- Kafka brokers entity change data capture publishes to. Without IN
+-- CONFIGURATION the first configuration is changed.
+ALTER SETTINGS CUSTOM 'Kafka.BootstrapServers' VALUE 'localhost:9092'
   IN CONFIGURATION 'Default';
 CREATE CONFIGURATION 'Production' (
   DatabaseType: 'PostgreSql',
@@ -860,6 +909,11 @@ ALTER SETTINGS WEBUI (OptimizedClient: 'Yes');
 -- default place. An empty order (the default) has no statement.
 ALTER MODULE BrandTheme SET (UIResources: true);
 ALTER SETTINGS WEBUI (ThemeModuleOrder: ('Atlas_Core', 'DataWidgets', 'BrandTheme'));
+
+-- EnableNewStringBehavior is Runtime > "Use new string behavior" (Mendix 11.6+).
+-- A project converted from 10.x stores it off, and mx check -d then reports
+-- CW0700 (a blocker in Mendix 12). A version that does not store it is refused.
+ALTER SETTINGS WEBUI (EnableNewStringBehavior: true);
 
 -- LANGUAGE ADD/REMOVE change the ENABLED languages — the list under App
 -- Settings > Languages, and the only languages a build emits anything for. A
@@ -1332,11 +1386,13 @@ LIST FOLDERS IN MyModule;`,
 			"rename", "rename microflow", "rename nanoflow", "rename page", "rename snippet",
 			"rename entity", "rename enumeration", "rename association",
 			"rename constant", "rename java action", "rename workflow",
+			"rename import mapping", "rename export mapping", "rename json structure",
 			"rename module", "dry run", "refactor", "update references",
 		},
 		Syntax: `RENAME <target> Module.OldName TO NewName [DRY RUN];
 -- target: ENTITY | MICROFLOW | NANOFLOW | PAGE | SNIPPET | ENUMERATION
 --         | ASSOCIATION | CONSTANT | JAVA ACTION | WORKFLOW
+--         | IMPORT MAPPING | EXPORT MAPPING | JSON STRUCTURE
 RENAME MODULE OldModule TO NewModule [DRY RUN];
 
 -- The new name is BARE: the element stays in its module (use MOVE to change
@@ -1347,7 +1403,8 @@ RENAME MODULE OldModule TO NewModule [DRY RUN];
 -- rewritten (Module.Old -> Module.New, Module.Old.Attr -> Module.New.Attr).
 -- That covers calls, page and microflow parameters, show-page actions,
 -- snippet calls (in pages, layouts and snippets), navigation, security,
--- attribute types, association ends.
+-- attribute types, association ends, import/export mapping activities, and
+-- the JSON structure a mapping or REST operation is built on.
 -- Inside an expression or XPath, a constant (@Module.Old) and an enumeration
 -- value (Module.Old.Value) are rewritten too; text in a string literal is not.
 -- Any other name inside free text is left as it was; build or
@@ -1367,7 +1424,8 @@ RENAME MODULE OldModule TO NewModule [DRY RUN];
 -- From the shell, the same statement for one element:
 --   mxcli rename -p app.mpr <type> Module.OldName NewName [--dry-run]
 --   type: entity | microflow | nanoflow | page | snippet | enumeration
---         | association | constant | java-action | workflow | module
+--         | association | constant | java-action | workflow
+--         | import-mapping | export-mapping | json-structure | module
 --   (it also updates docs/brain/ anchors; see 'mxcli help rename')`,
 		Example: `mdl 1;
 -- See what would change first
@@ -1383,6 +1441,9 @@ RENAME ASSOCIATION Shop.Order_Customer TO Order_Client;
 RENAME CONSTANT Shop.ApiUrl TO ServiceUrl;
 RENAME JAVA ACTION Shop.JA_Old TO JA_Hash;
 RENAME WORKFLOW Shop.WF_Old TO WF_Approve;
+RENAME EXPORT MAPPING Shop.EMP_Order TO EXM_Order;
+RENAME IMPORT MAPPING Shop.IMP_Order TO IMM_Order;
+RENAME JSON STRUCTURE Shop.Order TO JSON_Order;
 RENAME MODULE Shop TO Store;`,
 		SeeAlso: []string{"move", "domain-model.entity.alter", "domain-model.enumeration"},
 	})

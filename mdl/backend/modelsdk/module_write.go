@@ -4,6 +4,7 @@ package modelsdkbackend
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,9 +24,15 @@ func init() {
 	codec.RegisterTypeDefaults("DomainModels$DomainModel", codec.TypeDefaults{
 		MandatoryLists: []string{"Annotations", "Entities", "Associations", "CrossAssociations"},
 	})
+	// ModuleRoles holds the module roles themselves (parts), not references to
+	// them, so it is marker 3 like every part list, empty or not: 8/8 in a
+	// Studio Pro-made project. Marker 1 (the by-name lists, e.g.
+	// UserRole.ModuleRoles) made Studio Pro rewrite the unit on first open
+	// (ako/mxcli#2467). Registered per owner/key, so a stored 1 is corrected too.
 	codec.RegisterTypeDefaults("Security$ModuleSecurity", codec.TypeDefaults{
-		MandatoryListMarkers: map[string]int32{"ModuleRoles": 1}, // by-name role list
+		MandatoryListMarkers: map[string]int32{"ModuleRoles": 3},
 	})
+	codec.RegisterPropertyListMarker("Security$ModuleSecurity", "ModuleRoles", 3)
 	codec.RegisterTypeDefaults("Projects$ModuleSettings", codec.TypeDefaults{
 		MandatoryListMarkers: map[string]int32{"JarDependencies": 2},
 	})
@@ -192,14 +199,19 @@ func (b *Backend) DeleteModuleWithCleanup(id model.ID, moduleName string) error 
 	if err := b.DeleteModule(id); err != nil {
 		return err
 	}
-	b.removeModuleSourceDirs(moduleName)
-	return nil
+	return b.removeModuleSourceDirs(moduleName)
 }
 
 // removeModuleSourceDirs removes a module's source folders beside the model.
-func (b *Backend) removeModuleSourceDirs(moduleName string) {
+//
+// Every file in a folder is journaled before the folder goes, so a rolled-back
+// exec (or the next run after a killed one) restores the files, and the folders
+// with them. The journal covered only single source files, so a failed exec
+// rolled back a DROP MODULE in the model and left its source deleted
+// (ako/mxcli#2848). A folder whose files cannot all be journaled is left alone.
+func (b *Backend) removeModuleSourceDirs(moduleName string) error {
 	if b.path == "" {
-		return
+		return nil
 	}
 	projectDir := filepath.Dir(b.path)
 	lower := strings.ToLower(moduleName)
@@ -212,6 +224,9 @@ func (b *Backend) removeModuleSourceDirs(moduleName string) {
 		{filepath.Join(projectDir, "javascriptsource", lower), "module JavaScript source"},
 	} {
 		if stat, err := os.Stat(d.dir); err == nil && stat.IsDir() {
+			if err := journalTree(d.dir); err != nil {
+				return fmt.Errorf("DeleteModule: %s: %w", d.what, err)
+			}
 			// Recorded only once gone: a folder that is still there needs no
 			// staging. On a case-insensitive filesystem the two javascriptsource
 			// spellings are one folder, and the second stat finds nothing.
@@ -220,6 +235,22 @@ func (b *Backend) removeModuleSourceDirs(moduleName string) {
 			}
 		}
 	}
+	return nil
+}
+
+// journalTree records every regular file under dir in the open write journal,
+// if there is one. Rollback recreates a restored file's folders, so the files
+// are all it needs. An empty folder is not recorded and stays deleted.
+func journalTree(dir string) error {
+	return filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if e.Type().IsRegular() {
+			return mmpr.JournalFile(p)
+		}
+		return nil
+	})
 }
 
 // collectDescendantUnitIDs returns every unit ID transitively contained under

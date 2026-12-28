@@ -46,12 +46,18 @@ func execShow(ctx *ExecContext, s *ast.ShowStmt) error {
 		return listNanoflows(ctx, s.InModule)
 	case ast.ShowRules:
 		return listRules(ctx, s.InModule)
+	case ast.ShowTestflows:
+		return listTestflows(ctx, s.InModule)
+	case ast.ShowAuthentications:
+		return listAuthentications(ctx, s.InModule)
 	case ast.ShowPages:
 		return listPages(ctx, s.InModule)
 	case ast.ShowSnippets:
 		return listSnippets(ctx, s.InModule)
 	case ast.ShowBuildingBlocks:
 		return listBuildingBlocks(ctx, s.InModule)
+	case ast.ShowPageTemplates:
+		return listPageTemplates(ctx, s.InModule)
 	case ast.ShowLayouts:
 		return listLayouts(ctx, s.InModule)
 	case ast.ShowJavaActions:
@@ -124,6 +130,8 @@ func execShow(ctx *ExecContext, s *ast.ShowStmt) error {
 		return listBusinessEventClients(ctx, s.InModule)
 	case ast.ShowBusinessEvents:
 		return listBusinessEvents(ctx, s.InModule)
+	case ast.ShowChangeDataCaptureServices:
+		return listChangeDataCaptureServices(ctx, s.InModule)
 	case ast.ShowSettings:
 		return listSettings(ctx)
 	case ast.ShowLanguages:
@@ -247,11 +255,21 @@ func describeByKind(ctx *ExecContext, s *ast.DescribeStmt) error {
 	case ast.DescribeAssociation:
 		return describeAssociation(ctx, s.Name)
 	case ast.DescribeMicroflow:
+		if s.WithLayout {
+			defer withExplicitFlowLayout(ctx)()
+		}
 		return describeMicroflowMode(ctx, s.Name, describeMicroflowOptions{Normalized: s.Normalized, Handles: s.WithHandles})
 	case ast.DescribeNanoflow:
+		if s.WithLayout {
+			defer withExplicitFlowLayout(ctx)()
+		}
 		return describeNanoflow(ctx, s.Name)
 	case ast.DescribeRule:
 		return describeRule(ctx, s.Name)
+	case ast.DescribeTestflow:
+		return describeTestflow(ctx, s.Name)
+	case ast.DescribeAuthentication:
+		return describeAuthentication(ctx, s.Name)
 	case ast.DescribeModule:
 		return describeModule(ctx, s.Name.Module, s.WithAll)
 	case ast.DescribePage:
@@ -260,6 +278,8 @@ func describeByKind(ctx *ExecContext, s *ast.DescribeStmt) error {
 		return describeSnippet(ctx, s.Name)
 	case ast.DescribeBuildingBlock:
 		return describeBuildingBlock(ctx, s.Name)
+	case ast.DescribePageTemplate:
+		return describePageTemplate(ctx, s.Name)
 	case ast.DescribeQueue:
 		// Queues and scheduled events carry their own statement types rather
 		// than a DescribeStmt kind, so bare `DESCRIBE Module.Name` reaches them
@@ -300,6 +320,8 @@ func describeByKind(ctx *ExecContext, s *ast.DescribeStmt) error {
 		return describeWorkflow(ctx, s.Name)
 	case ast.DescribeBusinessEventService:
 		return describeBusinessEventService(ctx, s.Name)
+	case ast.DescribeChangeDataCaptureService:
+		return describeChangeDataCaptureService(ctx, s.Name)
 	case ast.DescribeDatabaseConnection:
 		return describeDatabaseConnection(ctx, s.Name)
 	case ast.DescribeSettings:
@@ -388,6 +410,10 @@ func describeObjectTypeLabel(t ast.DescribeObjectType) string {
 		return "nanoflow"
 	case ast.DescribeRule:
 		return "rule"
+	case ast.DescribeTestflow:
+		return "testflow"
+	case ast.DescribeAuthentication:
+		return "authentication"
 	case ast.DescribeModule:
 		return "module"
 	case ast.DescribePage:
@@ -396,6 +422,8 @@ func describeObjectTypeLabel(t ast.DescribeObjectType) string {
 		return "snippet"
 	case ast.DescribeBuildingBlock:
 		return "buildingblock"
+	case ast.DescribePageTemplate:
+		return "pagetemplate"
 	case ast.DescribeLayout:
 		return "layout"
 	case ast.DescribeConstant:
@@ -424,6 +452,8 @@ func describeObjectTypeLabel(t ast.DescribeObjectType) string {
 		return "workflow"
 	case ast.DescribeBusinessEventService:
 		return "businesseventservice"
+	case ast.DescribeChangeDataCaptureService:
+		return "changedatacaptureservice"
 	case ast.DescribeDatabaseConnection:
 		return "databaseconnection"
 	case ast.DescribeSettings:

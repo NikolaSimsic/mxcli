@@ -83,10 +83,11 @@ def check():
 			o.microflowFields = fields
 		}
 	}
-	// The fixture holds three kinds of each; seeing fewer means the fixture or
-	// the iterator dropped rows, and every assertion below would be vacuous.
-	if len(o.entityTypes) != 3 || len(o.microflowTypes) != 3 {
-		t.Fatalf("observed entity types %v and microflow types %v, want three of each",
+	// The fixture holds three entity kinds and four flow kinds; seeing fewer
+	// means the fixture or the iterator dropped rows, and every assertion below
+	// would be vacuous.
+	if len(o.entityTypes) != 3 || len(o.microflowTypes) != 4 {
+		t.Fatalf("observed entity types %v and microflow types %v, want three and four",
 			o.entityTypes, o.microflowTypes)
 	}
 	return o
@@ -119,11 +120,12 @@ func everyKindFixtureDB(t *testing.T) catalog.CatalogDB {
 			Id TEXT, Name TEXT, QualifiedName TEXT, ModuleName TEXT, Folder TEXT,
 			MicroflowType TEXT, Description TEXT, ReturnType TEXT,
 			ParameterCount INTEGER, ActivityCount INTEGER, TotalActivityCount INTEGER DEFAULT 0, Complexity INTEGER,
-			Excluded INTEGER DEFAULT 0, ApplyEntityAccess INTEGER DEFAULT 0)`,
+			Excluded INTEGER DEFAULT 0, ApplyEntityAccess INTEGER DEFAULT 0, ReturnVariableName TEXT DEFAULT '')`,
 		`INSERT INTO microflows (Id, Name, QualifiedName, ModuleName, Folder, MicroflowType, Description, ReturnType, ParameterCount, ActivityCount, TotalActivityCount, Complexity) VALUES
 			('f1','MF','Sales.MF','Sales','','MICROFLOW','','',0,0,0,1),
 			('f2','NF','Sales.NF','Sales','','NANOFLOW','','',0,0,0,1),
-			('f3','RU','Sales.RU','Sales','','RULE','','',0,0,0,1)`,
+			('f3','RU','Sales.RU','Sales','','RULE','','',0,0,0,1),
+			('f4','TF','Sales.TF','Sales','','TESTFLOW','','',0,0,0,1)`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {

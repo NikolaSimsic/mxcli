@@ -12,18 +12,18 @@ description: "Create and manage JSON structures, import mappings and export mapp
 |---|---|
 | 33-110 | Key Concepts |
 | 111-122 | Export Mappings |
-| 123-187 | JSON Structures |
-| 188-234 | Message Definitions |
-| 235-398 | Import Mappings |
-| 399-496 | Export Mappings |
-| 497-514 | Starting a Mapping Below the Payload Root |
-| 515-598 | Microflow Actions |
-| 599-611 | Browse |
-| 612-659 | Export Workflow: PE → NPE → JSON |
-| 660-666 | Realistic Example: Countries REST API |
-| 667-690 | Placing Documents in Folders |
-| 691-706 | Documentation |
-| 707-721 | Common Mistakes |
+| 123-188 | JSON Structures |
+| 189-234 | Message Definitions |
+| 235-400 | Import Mappings |
+| 401-498 | Export Mappings |
+| 499-516 | Starting a Mapping Below the Payload Root |
+| 517-600 | Microflow Actions |
+| 601-613 | Browse |
+| 614-661 | Export Workflow: PE → NPE → JSON |
+| 662-668 | Realistic Example: Countries REST API |
+| 669-692 | Placing Documents in Folders |
+| 693-708 | Documentation |
+| 709-724 | Common Mistakes |
 
 <!-- /skill-index -->
 # JSON Structures, Import Mappings & Export Mappings
@@ -174,6 +174,7 @@ this structure carries, and it is one of the two names a member resolves by.
 - A root-level array has no key: `item of 'Root' as 'Entry'`.
 - An entry whose key is not in the snippet is an error (`MDL-JSON01`), as is
   `item of` on something that is not an array (`MDL-JSON02`).
+- A custom name is ASCII letters, digits and `_`, not starting with a digit, and not a reserved word in any case (`Owner`, `Type`, `Id`, `class`, ...): else `MDL-JSON03` (CE9524).
 
 ### Browse
 
@@ -230,7 +231,6 @@ create import mapping Sales.IMM_Order with message definition Sales.OrderMessage
 The full vocabulary, the ALTER statements, inherited attributes and what mxcli
 deliberately does not guess:
 [reference/message-definitions.md](reference/message-definitions.md).
-
 
 ## Import Mappings
 
@@ -389,7 +389,9 @@ create import mapping Module.IMM_Embed
 
 Using `parameter` without declaring one is refused — the build reports it as
 CE0279. The declared entity must match the microflow's parameter type, which the
-build checks as CE0282.
+build checks as CE0282. A handler's `P: member` is checked the same way: a
+String parameter takes any member, a Decimal parameter also an Integer, a Long
+parameter an Integer, and every other type only its own (CE0282, `check` MDL107).
 
 The **activity** that calls such a mapping passes the object in its settings
 list, `(Parameter: $Obj)` — see "Settings" under Import from Mapping below.
@@ -549,7 +551,7 @@ activity.
 
 ```sql
 $Pets = import from mapping Module.IMM_Pets($Json) all;            -- All (the default)
-$Pet  = import from mapping Module.IMM_Pets($Json) first;          -- First: ONE object
+$Pet  = import from mapping Module.IMM_Pets($Json) first;          -- First: ONE object; `single` = Studio Pro's Force single occurrence (keep it on a rebuild, #3002)
 $Page = import from mapping Module.IMM_Pets($Json) limit 10;       -- Custom
 $Page = import from mapping Module.IMM_Pets($Json) limit 10 offset 5;
 ```
@@ -562,11 +564,11 @@ Two things the range does **not** do:
 - **It does not change what the mapping returns.** An object-rooted mapping
   binds an object under every range — `all` on one is Studio Pro's own default,
   and the blank app ships one (`FeedbackModule.SUB_Feedback_PostToAppInsights`).
-  Only `first` narrows a list mapping to a single object.
+  Only `first` and `single` narrow a list mapping to a single object.
 - **`offset` is not accepted everywhere.** Mendix rejects it with
   **CE6100** ("This entity does not support offset") unless the mapping's root
   is a list; `limit` alone is fine either way. Verified on mxbuild 11.6.6.
-- **`first` is not for an object-rooted mapping.** It narrows a list; on a
+- **`first` (and `single`) is not for an object-rooted mapping.** It narrows a list; on a
   mapping that already returns one object it builds clean (`mx check`: 0
   errors) and the activity **throws at runtime**. `mxcli check` refuses it,
   and `offset` on such a mapping, as **MDL-MAP04** — drop the range.
@@ -719,3 +721,4 @@ create or modify import mapping Sales.IMM_Order
 | `Param: parameter` with no `parameter Module.Entity` on the header | Declare the mapping's input object, or the build reports CE0279 |
 | `parameter` on an EXPORT mapping | Export mappings have no input object — their parameter is the root object |
 | Arrays in import with container entity | Import arrays map directly to item entity, no container |
+| A value's JSON type differs from the attribute's (MDL127) | Import converts any member into a String attribute and an integer into a Decimal; export a String attribute into any member and an Integer/Long into a decimal. Anything else: match the types or convert in a microflow (CE6099 / CE0227) |

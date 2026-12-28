@@ -45,24 +45,38 @@ func InferArgumentKind(src string, ctx Context) TypeKind {
 
 // BuiltinCallHints parses src and returns the built-in signature hints — E006
 // (wrong argument count) and E005 (an argument of the wrong kind) — for every
-// built-in call in it, typing variables from vars (names without the '$').
+// built-in call in it, and E018 for a comparison of operands of different kinds,
+// typing variables from vars (names without the '$').
 //
 // It is the no-project entry point: what it can type is literals, the variables
 // in vars and the result kinds of nested built-in calls. Anything else infers
 // Unknown and is never refused; the catalog-backed tier, which can type
 // attribute paths, runs the same checkCallExpr with more to go on.
 func BuiltinCallHints(src string, vars map[string]TypeKind) []Hint {
+	return builtinCallHints(src, vars, false)
+}
+
+// BuiltinClientCallHints is BuiltinCallHints for a client expression — a page
+// or a nanoflow — where a few built-ins take fewer arguments than in a
+// microflow (clientFuncTable, ako/mxcli#3219).
+func BuiltinClientCallHints(src string, vars map[string]TypeKind) []Hint {
+	return builtinCallHints(src, vars, true)
+}
+
+func builtinCallHints(src string, vars map[string]TypeKind, client bool) []Hint {
 	if strings.TrimSpace(src) == "" {
 		return nil
 	}
-	ctx := Context{}
+	ctx := Context{Client: client}
 	if vars != nil {
 		ctx.Scope = mapScope(vars)
 	}
 	_, hs := (&parserImpl{}).Parse(src, ctx)
 	var out []Hint
 	for _, h := range hs {
-		if h.Code == "E005" || h.Code == "E006" {
+		// E018 (a comparison of two typed operands MxBuild cannot compare) needs
+		// nothing a project supplies when both sides are literals or variables.
+		if h.Code == "E005" || h.Code == "E006" || h.Code == "E018" || h.Code == "E019" {
 			out = append(out, h)
 		}
 	}

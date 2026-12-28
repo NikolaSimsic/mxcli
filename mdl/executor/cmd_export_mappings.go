@@ -225,7 +225,7 @@ func printExportMappingElement(w io.Writer, elem *model.ExportMappingElement, de
 			if elem.Entity == "" {
 				fmt.Fprintf(w, "%sgroup {\n", indent)
 			} else {
-				fmt.Fprintf(w, "%s%s%s {\n", indent, elem.Entity, by)
+				fmt.Fprintf(w, "%s%s%s {\n", indent, entityBeforeBy(elem.Entity, by), by)
 			}
 		} else {
 			// Nested object element. Several cases:
@@ -241,10 +241,10 @@ func printExportMappingElement(w io.Writer, elem *model.ExportMappingElement, de
 			} else if assoc == "" {
 				// An entity with no association; `./Entity` never parsed (#260
 				// item 3). The `by` clause belongs here too.
-				fmt.Fprintf(w, "%s%s%s as %s", indent, entity, by,
+				fmt.Fprintf(w, "%s%s%s as %s", indent, entityBeforeBy(entity, by), by,
 					quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
 			} else {
-				fmt.Fprintf(w, "%s%s/%s%s as %s", indent, assoc, entity, by, quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
+				fmt.Fprintf(w, "%s%s/%s%s as %s", indent, assoc, entityBeforeBy(entity, by), by, quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
 			}
 			if len(elem.Children) > 0 {
 				fmt.Fprintln(w, " {")
@@ -588,10 +588,10 @@ func buildExportMappingElementModel(moduleName string, def *ast.ExportMappingEle
 	if jsElem == nil && !isRoot && idx.resolvable() {
 		known := idx.memberNames(parentPath)
 		if len(known) == 0 {
-			return nil, fmt.Errorf("%q is not a member of the JSON structure at %s, which has no members there",
+			return nil, schemaPathErrorf("%q is not a member of the JSON structure at %s, which has no members there",
 				def.JsonName, parentPath)
 		}
-		return nil, fmt.Errorf("%q is not a member of the JSON structure at %s; available: %s",
+		return nil, schemaPathErrorf("%q is not a member of the JSON structure at %s; available: %s",
 			def.JsonName, parentPath, strings.Join(known, ", "))
 	}
 	if jsElem != nil {
@@ -628,6 +628,13 @@ func buildExportMappingElementModel(moduleName string, def *ast.ExportMappingEle
 			}
 		}
 		elem.Kind = "Object"
+		// Around a JSON ARRAY the bare container is the Array element, as the
+		// `Assoc/Entity as items` spelling stores it; writing Object there is
+		// CE5015 "Element '(Object)/items' is not a Object element"
+		// (ako/mxcli#3151).
+		if jsElem != nil && jsElem.ElementType == "Array" {
+			elem.Kind = "Array"
+		}
 		elem.TypeName = "ExportMappings$ObjectMappingElement"
 		elem.ObjectHandling = "Find"
 		for _, child := range def.Children {
@@ -810,7 +817,7 @@ func buildExportMappingElementModel(moduleName string, def *ast.ExportMappingEle
 		// Value mapping — bind to attribute
 		elem.Kind = "Value"
 		elem.TypeName = "ExportMappings$ValueMappingElement"
-		elem.DataType = resolveAttributeType(parentEntity, def.Attribute, b)
+		elem.DataType = valueElementDataType(jsElem, parentEntity, def.Attribute, def.Converter, b)
 		// See the import twin: the value may pass through a microflow (#266).
 		if err := setMappingConverter(&elem.Converter, def.Converter, moduleName, b); err != nil {
 			return nil, err

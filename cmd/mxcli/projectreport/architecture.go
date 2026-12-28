@@ -4,7 +4,10 @@ package projectreport
 
 import (
 	"fmt"
+	"github.com/mendixlabs/mxcli/mdl/catalog"
+	"github.com/mendixlabs/mxcli/mdl/modulecontext"
 	"math"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,6 +32,24 @@ type ArchitectureOptions struct {
 	// microflows. Project settings are not a source in the refs table, so
 	// without these the after-startup microflow reads as unused.
 	SettingsMicroflows []string
+	// ExcludeDocs are name globs (path.Match against the qualified name, e.g.
+	// "Shop.FaultProbe*", "RestClient.*") for documents to leave out:
+	// generated code, probes and fixtures that would otherwise dominate the
+	// clusters, hubs and unused list (ako/mxcli#2443).
+	ExcludeDocs []string
+	// Units returns every unit's raw contents. When set, a document the
+	// reference graph calls unused but whose qualified name occurs in another
+	// unit is marked "verify": cross-document references are stored by
+	// qualified name, so this catches the reference kinds the catalog has no
+	// refs row for (ako/mxcli#2799). Nil skips the scan.
+	Units func() ([]ModelUnit, error)
+}
+
+// ModelUnit is one unit's raw contents, named for the report.
+type ModelUnit struct {
+	Name     string // qualified name, or "" for a unit without one
+	Type     string // BSON $Type
+	Contents []byte
 }
 
 // ArchitectureData is the collected architecture report.
@@ -51,6 +72,25 @@ type ArchitectureData struct {
 	Bridges                       []Asset     `json:"bridges"`
 	Hotspots                      []Hotspot   `json:"hotspots"`
 	Unused                        []UnusedDoc `json:"unused"`
+	// SourceIndexed: the source table had rows, so Duplicates was checked.
+	SourceIndexed bool        `json:"sourceIndexed"`
+	Duplicates    []Duplicate `json:"duplicates"`
+	// ExcludeDocs are the patterns given, and ExcludedDocs how many app
+	// documents they matched.
+	ExcludeDocs  []string `json:"excludeDocs,omitempty"`
+	ExcludedDocs int      `json:"excludedDocs,omitempty"`
+}
+
+// docFilter reports whether a qualified name matches one of the patterns.
+type docFilter []string
+
+func (f docFilter) out(name string) bool {
+	for _, p := range f {
+		if ok, _ := path.Match(p, name); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ModuleHealth is one app module's size and coupling.
@@ -156,7 +196,8 @@ func CollectArchitecture(q Querier, opt ArchitectureOptions) (*ArchitectureData,
 	if err != nil {
 		return nil, err
 	}
-	d := &ArchitectureData{Scope: scope, NavigationKinds: NavigationKinds}
+	d := &ArchitectureData{Scope: scope, NavigationKinds: NavigationKinds, ExcludeDocs: opt.ExcludeDocs}
+	excl := docFilter(opt.ExcludeDocs)
 	app := setOf(scope.App)
 	known := setOf(append(append([]string{}, scope.App...), scope.Outside...))
 	nav := setOf(NavigationKinds)
@@ -167,7 +208,17 @@ func CollectArchitecture(q Querier, opt ArchitectureOptions) (*ArchitectureData,
 		return nil, err
 	}
 	refs := make([]refRow, 0, len(rs))
+	notUse := setOf(catalog.RefKindsNotModuleUse)
 	for _, r := range rs {
+		if excl.out(r["SourceName"]) || excl.out(r["TargetName"]) {
+			continue
+		}
+		// A queue does not use the flows queued on it (the caller does, by
+		// `enqueue`), and a constant naming a flow is configuration
+		// (ako/mxcli#2503).
+		if notUse[r["RefKind"]] {
+			continue
+		}
 		refs = append(refs, refRow{r["SourceName"], r["SourceType"], r["TargetName"], r["TargetType"], r["RefKind"]})
 	}
 
@@ -308,6 +359,21 @@ func CollectArchitecture(q Querier, opt ArchitectureOptions) (*ArchitectureData,
 		}
 		docs[r["ModuleName"]][r["ObjectType"]] = atoi(r["N"])
 	}
+	if len(excl) > 0 {
+		names, err := rows(q, `SELECT ModuleName, ObjectType, QualifiedName FROM objects
+			WHERE ModuleName != '' AND ObjectType NOT IN ('MODULE', 'ATTRIBUTE', 'ASSOCIATION', 'ENUMERATION_VALUE')`)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range names {
+			if excl.out(r["QualifiedName"]) && docs[r["ModuleName"]] != nil {
+				docs[r["ModuleName"]][r["ObjectType"]]--
+				if app[r["ModuleName"]] {
+					d.ExcludedDocs++
+				}
+			}
+		}
+	}
 	fanIn, fanOut := map[string]map[string]bool{}, map[string]map[string]bool{}
 	for _, e := range d.DomainEdges {
 		if fanOut[e.From] == nil {
@@ -354,37 +420,64 @@ func CollectArchitecture(q Querier, opt ArchitectureOptions) (*ArchitectureData,
 		return d.Modules[i].Name < d.Modules[j].Name
 	})
 
-	if err := collectCommunities(q, d, app); err != nil {
+	if err := collectCommunities(q, d, app, excl); err != nil {
 		return nil, err
 	}
 	appList := sqlList(scope.App)
-	top := fmt.Sprint(opt.Top)
+	// Over-fetch when excluding, so the top list is still full after filtering.
+	top := fmt.Sprint(opt.Top * (1 + 4*min(len(excl), 1)))
 	gn, err := rows(q, `SELECT Asset, COALESCE(ObjectType, '') AS ObjectType, ModuleName, InDegree, OutDegree, Degree,
 		COALESCE(Betweenness, 0) AS Betweenness FROM graph_god_nodes WHERE ModuleName IN (`+appList+`)
 		ORDER BY Degree DESC, Asset LIMIT `+top)
 	if err != nil {
 		return nil, err
 	}
-	d.GodNodes = toAssets(gn)
+	d.GodNodes = trimAssets(toAssets(gn), excl, opt.Top)
 	br, err := rows(q, `SELECT Asset, COALESCE(ObjectType, '') AS ObjectType, ModuleName, InDegree, OutDegree, Degree,
 		COALESCE(Betweenness, 0) AS Betweenness FROM graph_god_nodes WHERE ModuleName IN (`+appList+`)
 		AND COALESCE(Betweenness, 0) > 0 ORDER BY Betweenness DESC, Asset LIMIT `+top)
 	if err != nil {
 		return nil, err
 	}
-	d.Bridges = toAssets(br)
+	d.Bridges = trimAssets(toAssets(br), excl, opt.Top)
 	hs, err := rows(q, `SELECT Entity, UsedByFlows, COALESCE(AcrossModules, '') AS AcrossModules FROM graph_entity_hotspots
 		WHERE substr(Entity, 1, instr(Entity, '.') - 1) IN (`+appList+`) ORDER BY UsedByFlows DESC, Entity LIMIT `+top)
 	if err != nil {
 		return nil, err
 	}
 	for _, r := range hs {
+		if excl.out(r["Entity"]) || len(d.Hotspots) >= opt.Top {
+			continue
+		}
 		d.Hotspots = append(d.Hotspots, Hotspot{Entity: r["Entity"], Flows: atoi(r["UsedByFlows"]), Modules: r["AcrossModules"]})
 	}
-	if d.Unused, err = collectUnused(q, appList, opt.SettingsMicroflows); err != nil {
+	if d.Unused, err = collectUnused(q, appList, opt.SettingsMicroflows, opt.Units); err != nil {
+		return nil, err
+	}
+	if len(excl) > 0 {
+		kept := d.Unused[:0]
+		for _, u := range d.Unused {
+			if !excl.out(u.Name) {
+				kept = append(kept, u)
+			}
+		}
+		d.Unused = kept
+	}
+	inApp := func(m string) bool { return app[m] }
+	if d.Duplicates, d.SourceIndexed, err = collectDuplicates(q, inApp, excl); err != nil {
 		return nil, err
 	}
 	return d, nil
+}
+
+func trimAssets(as []Asset, excl docFilter, top int) []Asset {
+	var out []Asset
+	for _, a := range as {
+		if !excl.out(a.Name) && len(out) < top {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func toAssets(rs []map[string]string) []Asset {
@@ -419,7 +512,7 @@ func moduleRole(name string, h *ModuleHealth, docs map[string]int) (string, stri
 	return "", ""
 }
 
-func collectCommunities(q Querier, d *ArchitectureData, app map[string]bool) error {
+func collectCommunities(q Querier, d *ArchitectureData, app map[string]bool, excl docFilter) error {
 	rs, err := rows(q, `SELECT c.AssetName, c.ModuleName, c.CommunityId, COALESCE(gc.PageRank, 0) AS PageRank
 		FROM communities c LEFT JOIN graph_centrality_data gc ON gc.AssetName = c.AssetName
 		ORDER BY c.CommunityId, PageRank DESC, c.AssetName`)
@@ -427,33 +520,22 @@ func collectCommunities(q Querier, d *ArchitectureData, app map[string]bool) err
 		return err
 	}
 	d.CommunitiesComputed = len(rs) > 0
-	byID := map[string]*Community{}
-	var order []string
+	members := make([]modulecontext.Member, 0, len(rs))
 	for _, r := range rs {
-		if !app[r["ModuleName"]] {
-			continue
-		}
-		id := r["CommunityId"]
-		c := byID[id]
-		if c == nil {
-			c = &Community{byModule: map[string]int{}, KeyMember: r["AssetName"]}
-			byID[id] = c
-			order = append(order, id)
-		}
-		c.Size++
-		c.byModule[r["ModuleName"]]++
-		if len(c.Members) < 12 {
-			c.Members = append(c.Members, r["AssetName"])
-		}
+		members = append(members, modulecontext.Member{Asset: r["AssetName"], Module: r["ModuleName"], Community: r["CommunityId"]})
 	}
+	clusters, small := modulecontext.Build(members, func(m modulecontext.Member) bool {
+		return app[m.Module] && !excl.out(m.Asset)
+	})
+	d.SmallCommunities += small
 	labels := map[string]int{}
-	for _, id := range order {
-		c := byID[id]
-		if c.Size < 3 {
-			d.SmallCommunities++
-			continue
+	for _, mc := range clusters {
+		c := Community{KeyMember: mc.KeyMember, Size: mc.Size, byModule: mc.ByModule}
+		c.Members = mc.Members
+		if len(c.Members) > 12 {
+			c.Members = c.Members[:12]
 		}
-		for m, n := range c.byModule {
+		for m, n := range mc.ByModule {
 			c.Modules = append(c.Modules, ModuleCount{m, n})
 		}
 		sort.Slice(c.Modules, func(i, j int) bool {
@@ -465,7 +547,7 @@ func collectCommunities(q Querier, d *ArchitectureData, app map[string]bool) err
 		c.Key = "cluster:" + c.KeyMember
 		c.Label = c.Modules[0].Module
 		labels[c.Label]++
-		d.Communities = append(d.Communities, *c)
+		d.Communities = append(d.Communities, c)
 	}
 	// The catalog's label is the largest member module, so three clusters of
 	// one big module were all called by its name. Disambiguate by the most
@@ -491,7 +573,7 @@ func shortName(qn string) string {
 // collectUnused lists documents nothing references, and gives each one a
 // second look: two of three "dead" entries in the prototype were in use, one
 // placed in a layout and one named in a constant's value (ako/mxcli#2222).
-func collectUnused(q Querier, appList string, settingsFlows []string) ([]UnusedDoc, error) {
+func collectUnused(q Querier, appList string, settingsFlows []string, units func() ([]ModelUnit, error)) ([]UnusedDoc, error) {
 	dead, err := rows(q, `SELECT QualifiedName, ObjectType, ModuleName FROM graph_dead_assets
 		WHERE ModuleName IN (`+appList+`) ORDER BY ModuleName, ObjectType, QualifiedName`)
 	if err != nil || len(dead) == 0 {
@@ -542,7 +624,87 @@ func collectUnused(q Querier, appList string, settingsFlows []string) ([]UnusedD
 		}
 		out = append(out, u)
 	}
+	return markNamedElsewhere(out, units)
+}
+
+// markNamedElsewhere marks "verify" each still-unused document whose
+// qualified name occurs in another unit's contents. A name in a unit is a
+// reference the graph missed (a menu document's item, a template grid's
+// button, a mapping's microflow — ako/mxcli#2799) or a name in text; either
+// way it must be checked before the document is deleted.
+func markNamedElsewhere(out []UnusedDoc, units func() ([]ModelUnit, error)) ([]UnusedDoc, error) {
+	if units == nil {
+		return out, nil
+	}
+	var names []string
+	for _, u := range out {
+		if u.Verdict == "unused" {
+			names = append(names, u.Name)
+		}
+	}
+	if len(names) == 0 {
+		return out, nil
+	}
+	all, err := units()
+	if err != nil {
+		return nil, err
+	}
+	found := findNameOccurrences(all, names)
+	for i, u := range out {
+		if where, ok := found[u.Name]; ok && u.Verdict == "unused" {
+			out[i].Verdict, out[i].Reason = "verify", "its qualified name occurs in "+where+
+				", a reference the catalog does not record (or a name in text)"
+		}
+	}
 	return out, nil
+}
+
+// findNameOccurrences returns, for each name that occurs in a unit other than
+// its own, the first such unit (its name, or its type when it has none). An
+// occurrence must stand alone: not preceded or followed by a name character,
+// so "M.Sub" is not found in "M.SubTotal". A following '.' still counts —
+// "M.Order.Code" is a use of the entity M.Order.
+//
+// One pass per unit: each run of name characters and dots is looked up, with
+// its prefixes at each dot, in a set of the names — the cost is the size of
+// the model, not names × size.
+func findNameOccurrences(units []ModelUnit, names []string) map[string]string {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	found := map[string]string{}
+	for _, u := range units {
+		b := u.Contents
+		for i := 0; i < len(b); {
+			if !isNameByte(b[i]) {
+				i++
+				continue
+			}
+			j := i
+			for j < len(b) && (isNameByte(b[j]) || b[j] == '.') {
+				j++
+			}
+			tok := b[i:j]
+			for k := 0; k <= len(tok); k++ {
+				if k < len(tok) && tok[k] != '.' {
+					continue
+				}
+				n := string(tok[:k])
+				if want[n] && n != u.Name {
+					if _, done := found[n]; !done {
+						found[n] = nonEmpty(u.Name, u.Type)
+					}
+				}
+			}
+			i = j
+		}
+	}
+	return found
+}
+
+func isNameByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= 0x80
 }
 
 func nonEmpty(s, alt string) string {
@@ -573,13 +735,16 @@ var ArchitectureMethod = []string{
 	"A module's layer is the longest path from it down the condensed domain graph to a module with no dependencies; modules in a cycle share a layer.",
 	"Cohesion is internal references divided by internal plus outbound references, over every kind.",
 	"Clusters are Leiden communities over the structural kinds (`CATALOG.GRAPH_ANALYSIS_SCOPE`), restricted to app modules; clusters smaller than three documents are counted, not shown.",
+	"Duplicated microflows compare the MDL of each app microflow and nanoflow (`refresh catalog source`): the statements between `begin` and `end`, without layout annotations and comments, with variables renamed in order of first use. Same: identical. Similar: the statements the two share (counted with repeats) make up at least 80% of the larger flow; a group of same flows is compared once, through its first member.",
 }
 
 var ArchitectureLimits = []string{
 	"References made from Java actions are not in the graph (ako/mxcli#1819): a microflow called only from Java reads as unused, and a dependency through Java is invisible.",
 	"A name in a string — a constant's value, a `call microflow` by name, a URL — is not a reference. Such documents are marked \"verify\", never \"used\".",
+	"Some references have no row in the graph (a menu document's items, a template grid's content, a mapping's microflow, a disallow-concurrency error microflow — ako/mxcli#2799). Before a document is listed as unused, every other unit is searched for its qualified name; one that occurs is marked \"verify\" and names the document it occurs in.",
 	"Layers and cycles are about module dependencies, not runtime behaviour: a cycle closed by one reference is as much a cycle as one closed by a hundred.",
 	"Cluster labels are derived (dominant module, then most central member); they are not names. Name them with `--annotations`.",
+	"Duplicated microflows: statements are compared as text, so a copy whose statements were reordered or rewritten into another form is not found, and flows under five statements are not compared. Two flows meet only through a statement that is in no more than 5% of the flows (or 20, whichever is more); flows made entirely of statements found everywhere are not paired. Pages, snippets and Java code are not compared.",
 }
 
 // RenderArchitecture builds the page from collected data.
@@ -606,9 +771,13 @@ func RenderArchitecture(env *Envelope, ann *Annotations) (Doc, error) {
 	doc.Stats = []Stat{
 		{Label: "app modules", Value: fmt.Sprint(len(d.Modules)), Note: fmt.Sprintf("%d outside", len(d.Scope.Outside))},
 		{Label: "layers", Value: fmt.Sprint(maxLayer + 1)},
-		{Label: "domain cycles", Value: fmt.Sprint(len(d.Cycles)), Note: fmt.Sprintf("%d modules; %d with navigation counted", modsInCycles, d.ModulesInCyclesWithNavigation)},
+		{Label: "domain cycles", Value: fmt.Sprint(len(d.Cycles)), Status: statusIf(len(d.Cycles) > 0, false), Note: fmt.Sprintf("%d modules; %d with navigation counted", modsInCycles, d.ModulesInCyclesWithNavigation)},
 		{Label: "clusters", Value: fmt.Sprint(len(d.Communities))},
-		{Label: "unused documents", Value: fmt.Sprint(len(d.Unused)), Note: fmt.Sprintf("%d to verify", verify)},
+		{Label: "unused documents", Value: fmt.Sprint(len(d.Unused)), Note: fmt.Sprintf("%d to verify", verify), Status: statusIf(false, verify > 0)},
+	}
+	if d.SourceIndexed {
+		n := duplicatedFlows(d.Duplicates)
+		doc.Stats = append(doc.Stats, Stat{Label: "duplicated flows", Value: fmt.Sprint(n), Note: "in a family of copies: the same body, or most of it", Status: statusIf(false, n > 0)})
 	}
 
 	// 1. Map.
@@ -634,6 +803,12 @@ func RenderArchitecture(env *Envelope, ann *Annotations) (Doc, error) {
 			Figure{SVG: layeredMapSVG(d.Modules, d.DomainEdges), Caption: "Domain dependencies between app modules, highest layer at the top.",
 				Fallback: strings.Join(layersMD, "  \n")},
 		}})
+
+	if len(d.ExcludeDocs) > 0 {
+		doc.Sections[0].Blocks = append([]Block{Callout{Kind: "info", Text: fmt.Sprintf(
+			"%d app documents matching %s are left out of every figure on this page (`--exclude-docs`).",
+			d.ExcludedDocs, strings.Join(codeList(d.ExcludeDocs), ", "))}}, doc.Sections[0].Blocks...)
+	}
 
 	// 2. Health.
 	ht := Table{Columns: []string{"Module", "Purpose", "Layer", "Documents", "Internal refs", "Outbound", "Inbound", "Cohesion", "Fan-in", "Fan-out", "Role / note"}}
@@ -664,6 +839,20 @@ func RenderArchitecture(env *Envelope, ann *Annotations) (Doc, error) {
 		ht.Rows = append(ht.Rows, []string{m.Name, m.Purpose, fmt.Sprint(m.Layer), fmt.Sprint(m.Documents), fmt.Sprint(m.Internal),
 			fmt.Sprint(m.ExternalOut), fmt.Sprint(m.ExternalIn), coh, fmt.Sprint(m.FanIn), fmt.Sprint(m.FanOut), note})
 		ht.Classes = append(ht.Classes, []string{"", "", "num", "num", "num", "num", "num", cls, "num", "num", ""})
+		var bar *Bar
+		if m.Cohesion >= 0 {
+			st := ""
+			switch cls {
+			case "warn":
+				st = "warn"
+			case "num":
+				if m.Cohesion >= 60 {
+					st = "good"
+				}
+			}
+			bar = &Bar{Pct: m.Cohesion, Status: st}
+		}
+		ht.Bars = append(ht.Bars, []*Bar{nil, nil, nil, nil, nil, nil, nil, bar, nil, nil, nil})
 	}
 	doc.Sections = append(doc.Sections, Section{ID: "health", Title: "Module health",
 		Intro:  "Purpose is the module's documentation (`alter module <Name> set documentation '…'`). Low cohesion is flagged only where nothing explains it. A shell, an admin UI or an adapter is low-cohesion by design; annotate `module:<Name>` to explain another.",
@@ -732,9 +921,21 @@ func RenderArchitecture(env *Envelope, ann *Annotations) (Doc, error) {
 
 	// 9. Unused.
 	ut := Table{Columns: []string{"Document", "Type", "Verdict", "Why"}}
+	// The key is the qualified name. A key without the module
+	// (`unused:FaultProbe`) silently matched nothing (ako/mxcli#2443); it
+	// applies when one unused document has that name, and is ambiguous
+	// otherwise, so it is left to show as an annotation that matched nothing.
+	shortCount := map[string]int{}
+	for _, u := range d.Unused {
+		shortCount[shortName(u.Name)]++
+	}
 	for _, u := range d.Unused {
 		verdict, why := u.Verdict, u.Reason
-		if n, ok := ann.Get("unused:" + u.Name); ok {
+		n, ok := ann.Get("unused:" + u.Name)
+		if !ok && shortCount[shortName(u.Name)] == 1 {
+			n, ok = ann.Get("unused:" + shortName(u.Name))
+		}
+		if ok {
 			verdict, why = nonEmpty(n.Status, verdict), joinNote("", n.Note, why)
 		}
 		cls := map[string]string{"unused": "warn", "verify": "info", "used": "ok"}[verdict]
@@ -742,7 +943,8 @@ func RenderArchitecture(env *Envelope, ann *Annotations) (Doc, error) {
 		ut.Classes = append(ut.Classes, []string{"", "", cls, ""})
 	}
 	doc.Sections = append(doc.Sections, Section{ID: "unused", Title: "Unused documents",
-		Intro: "Documents of a kind that should be referenced if used, with no inbound reference. \"verify\" means the graph cannot see the way it may be used; check before deleting. Annotate `unused:<Name>`.", Blocks: []Block{ut}})
+		Intro: "Documents of a kind that should be referenced if used, with no inbound reference. \"verify\" means the graph cannot see the way it may be used; check before deleting. Annotate `unused:<Module.Name>` (the module may be left out when the name is unique).", Blocks: []Block{ut}})
+	doc.Sections = append(doc.Sections, duplicatesSection(d, ann))
 
 	return Frame(env, ann, doc), nil
 }
@@ -760,13 +962,16 @@ func contextsSection(d ArchitectureData, ann *Annotations) Section {
 	}
 	t := Table{Columns: append([]string{"Cluster", "Key", "Size"}, mods...)}
 	t.Columns = append(t.Columns, "Note")
-	spread := map[string]int{}
-	totals := map[string]int{}
-	for _, c := range d.Communities {
+	// Which modules count as spread is modulecontext's decision, shared with
+	// lint rule ARCH004 so the two agree (ako/mxcli#2953).
+	byModule := make([]map[string]int, len(d.Communities))
+	for i, c := range d.Communities {
+		byModule[i] = map[string]int{}
 		for _, mc := range c.Modules {
-			totals[mc.Module] += mc.Count
+			byModule[i][mc.Module] = mc.Count
 		}
 	}
+	spread := modulecontext.Spread(byModule)
 	for _, c := range d.Communities {
 		label, note := c.Label, ""
 		if c.Ambiguous {
@@ -784,9 +989,6 @@ func contextsSection(d ArchitectureData, ann *Annotations) Section {
 		}
 		for _, m := range mods {
 			n := counts[m]
-			if n > 0 && totals[m] > 0 && float64(n)/float64(totals[m]) >= 0.2 {
-				spread[m]++
-			}
 			row = append(row, cellCount(n))
 			h := 0.0
 			if c.Size > 0 {
@@ -798,7 +1000,7 @@ func contextsSection(d ArchitectureData, ann *Annotations) Section {
 		t.Rows = append(t.Rows, row)
 		t.Heat = append(t.Heat, append(heat, 0))
 	}
-	s.Blocks = append(s.Blocks, t)
+	s.Blocks = append(s.Blocks, contextComposition(d, ann, mods), t)
 	var split []string
 	for _, m := range mods {
 		if spread[m] > 1 {
@@ -888,4 +1090,54 @@ func joinNote(status, note, derived string) string {
 		s += " (" + derived + ")"
 	}
 	return s
+}
+
+// contextComposition draws each cluster as one bar split by the modules its
+// documents come from: a cluster that is one colour is one module's context,
+// one of many colours spans modules (ako/mxcli#2443). The modules with the
+// most clustered documents get their own colour, the rest share "other".
+func contextComposition(d ArchitectureData, ann *Annotations, mods []string) Stacked {
+	totals := map[string]int{}
+	for _, c := range d.Communities {
+		for _, mc := range c.Modules {
+			totals[mc.Module] += mc.Count
+		}
+	}
+	ranked := append([]string(nil), mods...)
+	sort.SliceStable(ranked, func(i, j int) bool { return totals[ranked[i]] > totals[ranked[j]] })
+	const slots = 7
+	slot := map[string]int{}
+	var legend []StackKey
+	for i, m := range ranked {
+		if i >= slots || totals[m] == 0 {
+			break
+		}
+		slot[m] = len(legend)
+		legend = append(legend, StackKey{Label: m, Color: fmt.Sprintf("s%d", len(legend)+1)})
+	}
+	other := -1
+	for _, m := range ranked {
+		if _, ok := slot[m]; !ok && totals[m] > 0 {
+			other = len(legend)
+			legend = append(legend, StackKey{Label: "other modules", Color: "none"})
+			break
+		}
+	}
+	st := Stacked{Caption: "What each cluster is made of", Legend: legend}
+	for _, c := range d.Communities {
+		label := c.Label
+		if n, ok := ann.Get(c.Key); ok {
+			label = nonEmpty(n.Name, label)
+		}
+		parts := make([]int, len(legend))
+		for _, mc := range c.Modules {
+			if i, ok := slot[mc.Module]; ok {
+				parts[i] += mc.Count
+			} else if other >= 0 {
+				parts[other] += mc.Count
+			}
+		}
+		st.Rows = append(st.Rows, StackRow{Label: label, Parts: parts, Value: fmt.Sprintf("%d documents", c.Size)})
+	}
+	return st
 }

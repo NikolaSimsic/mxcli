@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/langver"
+	"github.com/mendixlabs/mxcli/mdl/types"
 	"github.com/mendixlabs/mxcli/mdl/visitor"
 	"github.com/mendixlabs/mxcli/model"
 	"github.com/mendixlabs/mxcli/sdk/microflows"
@@ -934,6 +935,18 @@ func formatAction(
 		}
 		return fmt.Sprintf("call external action %s.%s(%s);", serviceName, actionName, paramStr)
 
+	case *microflows.MLModelCallAction:
+		// Studio Pro's "Call ML model" (ako/mxcli#2623).
+		in := ""
+		if a.InputVariable != "" {
+			in = "$" + a.InputVariable
+		}
+		call := fmt.Sprintf("call ml model %s(%s);", a.MappingDocument, in)
+		if a.OutputVariable != "" {
+			return "$" + a.OutputVariable + " = " + call
+		}
+		return call
+
 	case *microflows.ShowPageAction:
 		// Get page name from action (PageName is BY_NAME_REFERENCE, PageID is legacy BY_ID_REFERENCE)
 		pageName := a.PageName
@@ -1058,6 +1071,18 @@ func formatAction(
 	case *microflows.RestCallAction:
 		return formatRestCallAction(ctx, a)
 
+	case *microflows.AssertAction:
+		return formatAssertAction(ctx, a)
+
+	case *microflows.IncrementCounterMeterAction:
+		return fmt.Sprintf("increment counter %s%s;", meterExpr(ctx, a.Name), formatMeterTags(ctx, a.Tags))
+
+	case *microflows.CounterMeterAction:
+		return fmt.Sprintf("increment counter %s by %s%s;", meterExpr(ctx, a.Name), meterExpr(ctx, a.Value), formatMeterTags(ctx, a.Tags))
+
+	case *microflows.GaugeMeterAction:
+		return fmt.Sprintf("set gauge %s to %s%s;", meterExpr(ctx, a.Name), meterExpr(ctx, a.Value), formatMeterTags(ctx, a.Tags))
+
 	case *microflows.SendEmailAction:
 		return formatSendEmailAction(ctx, a)
 
@@ -1077,6 +1102,9 @@ func formatAction(
 		return formatTransformJsonAction(a)
 
 	// Workflow microflow actions
+	case *microflows.GetAuthenticationDataAction:
+		return fmt.Sprintf("$%s = get authentication data %s;", a.OutputVariable, a.Authentication)
+
 	case *microflows.GetWorkflowDataAction:
 		if a.OutputVariableName != "" {
 			return fmt.Sprintf("$%s = get workflow data $%s as %s;", a.OutputVariableName, a.WorkflowVariable, a.Workflow)
@@ -1100,6 +1128,18 @@ func formatAction(
 			return fmt.Sprintf("$%s = get workflow activity records $%s;", a.OutputVariableName, a.WorkflowVariable)
 		}
 		return fmt.Sprintf("get workflow activity records $%s;", a.WorkflowVariable)
+
+	case *microflows.GenerateJumpToOptionsAction:
+		if a.OutputVariableName != "" {
+			return fmt.Sprintf("$%s = generate jump to options $%s;", a.OutputVariableName, a.WorkflowVariable)
+		}
+		return fmt.Sprintf("generate jump to options $%s;", a.WorkflowVariable)
+
+	case *microflows.ApplyJumpToOptionAction:
+		if a.OutputVariableName != "" {
+			return fmt.Sprintf("$%s = apply jump to option $%s;", a.OutputVariableName, a.WorkflowJumpToDetailsVariable)
+		}
+		return fmt.Sprintf("apply jump to option $%s;", a.WorkflowJumpToDetailsVariable)
 
 	case *microflows.WorkflowOperationAction:
 		return formatWorkflowOperationAction(ctx, a)
@@ -1165,6 +1205,14 @@ func formatAction(
 					valueStr = describeExpr(ctx, v.Argument)
 				case *microflows.EntityTypeCodeActionParameterValue:
 					valueStr = v.Entity
+				case *microflows.NanoflowParameterValue:
+					// Printed, so describe → exec keeps it: left out, an
+					// edit of the call dropped every nanoflow argument
+					// (ako/mxcli#2450).
+					valueStr = v.Nanoflow
+					if valueStr == "" {
+						valueStr = "empty"
+					}
 				}
 			}
 			if valueStr != "" {
@@ -1200,8 +1248,20 @@ func formatWorkflowOperationAction(ctx *ExecContext, a *microflows.WorkflowOpera
 	}
 	switch op := a.Operation.(type) {
 	case *microflows.AbortOperation:
-		if op.Reason != "" {
-			return fmt.Sprintf("workflow operation abort $%s reason %s;", op.WorkflowVariable, mdlQuote(ctx, op.Reason))
+		if op.Reason != "" || len(op.ReasonParameters) > 0 {
+			with := ""
+			if len(op.ReasonParameters) > 0 {
+				ps := make([]string, 0, len(op.ReasonParameters))
+				for i, p := range op.ReasonParameters {
+					d := describeExpr(ctx, p)
+					if d == "" {
+						d = "''"
+					}
+					ps = append(ps, fmt.Sprintf("{%d} = %s", i+1, d))
+				}
+				with = " with (" + strings.Join(ps, ", ") + ")"
+			}
+			return fmt.Sprintf("workflow operation abort $%s reason %s%s;", op.WorkflowVariable, mdlQuote(ctx, op.Reason), with)
 		}
 		return fmt.Sprintf("workflow operation abort $%s;", op.WorkflowVariable)
 	case *microflows.ContinueOperation:
@@ -1569,6 +1629,18 @@ func formatRestCallAction(ctx *ExecContext, a *microflows.RestCallAction) string
 		settings = append(settings, "Timeout: "+a.TimeoutExpression)
 	}
 
+	// The response mapping's settings, as `import from mapping … (…)` prints
+	// them: a describe without them was rebuilt as YesWithoutEvents
+	// (ako/mxcli#3019).
+	if h, ok := a.ResultHandling.(*microflows.ResultHandlingMapping); ok && h != nil {
+		if h.Commit != "" && h.Commit != "YesWithoutEvents" {
+			settings = append(settings, "Commit: "+h.Commit)
+		}
+		if h.ParameterVariable != "" {
+			settings = append(settings, "Parameter: $"+h.ParameterVariable)
+		}
+	}
+
 	if len(settings) > 0 {
 		sb.WriteString(" (")
 		for _, setting := range settings {
@@ -1647,8 +1719,16 @@ func formatRestOperationCallAction(ctx *ExecContext, a *microflows.RestOperation
 	sb.WriteString("send rest request ")
 	sb.WriteString(a.Operation)
 
-	// WITH clause for parameter mappings
+	// WITH clause for parameter mappings. A Dynamic base URL's value comes
+	// first, under the name Studio Pro gives it: baseUrl (ako/mxcli#2971).
 	allParams := make([]struct{ name, value string }, 0)
+	if bm := a.BaseUrlParameterMapping; bm != nil {
+		name := bm.Parameter
+		if idx := strings.LastIndex(name, "."); idx >= 0 {
+			name = name[idx+1:]
+		}
+		allParams = append(allParams, struct{ name, value string }{name, describeExpr(ctx, bm.Value)})
+	}
 	for _, pm := range a.ParameterMappings {
 		// Strip operation prefix from parameter name
 		name := pm.Parameter
@@ -1681,9 +1761,6 @@ func formatRestOperationCallAction(ctx *ExecContext, a *microflows.RestOperation
 		sb.WriteString("\n    body $")
 		sb.WriteString(a.BodyVariable.VariableName)
 	}
-
-	// RestOperationCallAction does not support custom error handling (CE6035)
-	// so we don't emit ON ERROR clauses.
 
 	sb.WriteString(";")
 	return sb.String()
@@ -1879,6 +1956,12 @@ func formatImportMappingRange(h *microflows.ResultHandlingMapping) string {
 	// Studio Pro's "All" as `first`.
 	if microflows.RangeSingleObjectOf(h) {
 		return " first"
+	}
+	// Force single occurrence against an object variable: bare would be
+	// re-inferred from the mapping, and a list-rooted mapping writes a list —
+	// every `$Var/Attr` then CE0117 (ako/mxcli#3002).
+	if h.SingleObject && h.ForceSingleOccurrence != nil && *h.ForceSingleOccurrence {
+		return " single"
 	}
 	if h.SingleObject {
 		return ""
@@ -2111,6 +2194,31 @@ func (e *Executor) formatListOperation(op microflows.ListOperation, outputVar st
 // (SecurityType tls, ConnectionTimeout 20000, CheckServerIdentity false, no
 // authentication) and empty optional settings are omitted, so a statement that
 // does not state them builds the same action (R12).
+// meterExpr prints a metrics activity's stored expression; an empty one (an
+// activity Studio Pro left unfilled) as ” so the statement still parses.
+func meterExpr(ctx *ExecContext, e string) string {
+	if d := describeExpr(ctx, e); d != "" {
+		return d
+	}
+	return "''"
+}
+
+// formatMeterTags prints a metrics activity's tags as the ADR-0013 settings
+// list, ` (Tags: ('k': v, …))`, or "" when it has none.
+func formatMeterTags(ctx *ExecContext, tags []*microflows.MeterTag) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if t == nil {
+			continue
+		}
+		parts = append(parts, meterExpr(ctx, t.Key)+": "+meterExpr(ctx, t.Value))
+	}
+	return " (Tags: (" + strings.Join(parts, ", ") + "))"
+}
+
 func formatSendEmailAction(ctx *ExecContext, a *microflows.SendEmailAction) string {
 	var settings []string
 	set := func(key, value string) { settings = append(settings, key+": "+value) }
@@ -2166,8 +2274,18 @@ func formatSendEmailAction(ctx *ExecContext, a *microflows.SendEmailAction) stri
 	if a.SecurityType != "" && a.SecurityType != microflows.EmailSecurityTLS {
 		set("SecurityType", strings.ToLower(string(a.SecurityType)))
 	}
-	if a.CheckServerIdentity {
-		set("CheckServerIdentity", "true")
+	// Omit exactly the version's default (ako/mxcli#3223): on from 11.18 for
+	// tls and ssl, so there a stated false is what describe prints.
+	var pv *types.ProjectVersion
+	if ctx != nil && ctx.Backend != nil {
+		pv = ctx.Backend.ProjectVersion()
+	}
+	sec := a.SecurityType
+	if sec == "" {
+		sec = microflows.EmailSecurityTLS
+	}
+	if a.CheckServerIdentity != defaultCheckServerIdentity(pv, sec) {
+		set("CheckServerIdentity", fmt.Sprintf("%t", a.CheckServerIdentity))
 	}
 	if a.ConnectionTimeout != 0 && a.ConnectionTimeout != microflows.DefaultEmailConnectionTimeout {
 		set("ConnectionTimeout", fmt.Sprintf("%d", a.ConnectionTimeout))
@@ -2589,4 +2707,16 @@ func projectAssociationEnds(ctx *ExecContext) map[string][2]string {
 		}
 	}
 	return out
+}
+
+// formatAssertAction prints `assert <expr> [( FailureMessage: '…' [with (…)] )];`.
+// An empty template, which Studio Pro stores for an assert with no message,
+// prints no settings list.
+func formatAssertAction(ctx *ExecContext, a *microflows.AssertAction) string {
+	out := "assert " + describeExpr(ctx, a.Expression)
+	if a.FailureMessage.Text != "" || len(a.FailureMessage.Parameters) > 0 {
+		out += " (FailureMessage: " + mdlQuote(ctx, a.FailureMessage.Text) +
+			templateArgsClause(ctx, a.FailureMessage.Parameters) + ")"
+	}
+	return out + ";"
 }

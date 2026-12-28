@@ -67,8 +67,16 @@ func BuildDataGrid2Column(childSer ChildSerializer, col *backend.DataGridColumnS
 
 		case "header":
 			caption := col.Caption
-			if caption == "" {
+			// Only a caption left OUT takes the attribute's name; a stated
+			// `Caption: ''` is an empty header (ako/mxcli#3191).
+			if caption == "" && !col.CaptionStated {
+				// The attribute's own name, as create page writes it
+				// (applyColumnHeaderFallback) and Studio Pro shows it — not
+				// the qualified path (ako/mxcli#2925).
 				caption = col.Attribute
+				if i := strings.LastIndex(caption, "."); i >= 0 {
+					caption = caption[i+1:]
+				}
 			}
 			properties = append(properties, buildColumnHeaderPropertyWithParams(entry, caption, col.CaptionParams))
 
@@ -139,22 +147,23 @@ func BuildDataGrid2Column(childSer ChildSerializer, col *backend.DataGridColumnS
 			properties = append(properties, buildColumnPrimitiveProperty(entry, wrapVal))
 
 		case "alignment":
-			alignVal := colPropString(col.Properties, "Alignment", "left")
+			alignVal := colPropEnum(entry, col.Properties, "Alignment", "left")
 			properties = append(properties, buildColumnPrimitiveProperty(entry, alignVal))
 
 		case "width":
-			widthVal := colPropString(col.Properties, "ColumnWidth", "autoFill")
+			widthVal := colPropEnum(entry, col.Properties, "ColumnWidth", "autoFill")
 			properties = append(properties, buildColumnPrimitiveProperty(entry, widthVal))
 
 		case "minWidth":
-			properties = append(properties, buildColumnPrimitiveProperty(entry, "auto"))
+			minVal := colPropEnum(entry, col.Properties, "minWidth", "auto")
+			properties = append(properties, buildColumnPrimitiveProperty(entry, minVal))
 
 		case "size":
 			sizeVal := colPropInt(col.Properties, "Size", "1")
 			properties = append(properties, buildColumnPrimitiveProperty(entry, sizeVal))
 
 		case "hidable":
-			hidVal := colPropString(col.Properties, "Hidable", "yes")
+			hidVal := colPropEnum(entry, col.Properties, "Hidable", "yes")
 			properties = append(properties, buildColumnPrimitiveProperty(entry, hidVal))
 
 		case "tooltip":
@@ -190,6 +199,13 @@ func BuildDataGrid2Column(childSer ChildSerializer, col *backend.DataGridColumnS
 			}
 
 		default:
+			// A primitive the column schema declares and the script states
+			// under its own key (minWidthLimit, …) is written as stated, as
+			// CREATE PAGE's widget engine writes it (ako/mxcli#2718).
+			if v, ok := colPropPrimitive(entry, col.Properties, key); ok {
+				properties = append(properties, buildColumnPrimitiveProperty(entry, v))
+				continue
+			}
 			switch entry.ValueType {
 			case "Expression":
 				properties = append(properties, buildColumnExpressionProperty(entry, ""))
@@ -432,6 +448,65 @@ func colPropString(props map[string]any, key string, defaultVal string) string {
 		return strings.ToLower(sv)
 	}
 	return defaultVal
+}
+
+// colPropEnum reads an enumeration property: the declared key the value names,
+// exactly or in another case, as the widget engine writes it (#854). The keys
+// are compared exactly by the widget, so lowercasing the value wrote
+// `autofit` for `autoFit` and the column fell back to auto-fill
+// (ako/mxcli#2718). A value that names no key is written as given; without
+// declared keys it is lowercased, the form every older key took.
+func colPropEnum(entry pages.PropertyTypeIDEntry, props map[string]any, key, defaultVal string) string {
+	v, ok := lookupColProp(props, key)
+	sv, isStr := v.(string)
+	if !ok || !isStr || sv == "" {
+		return defaultVal
+	}
+	if len(entry.EnumerationKeys) == 0 {
+		return strings.ToLower(sv)
+	}
+	for _, k := range entry.EnumerationKeys {
+		if k == sv {
+			return k
+		}
+	}
+	for _, k := range entry.EnumerationKeys {
+		if strings.EqualFold(k, sv) {
+			return k
+		}
+	}
+	return sv
+}
+
+// colPropPrimitive reads a property the switch in BuildDataGrid2Column has no
+// case for, under its schema key: an enumeration through colPropEnum, a
+// Boolean, Integer or String as its text. ok is false when the script does not
+// state it or the kind is not a plain value.
+func colPropPrimitive(entry pages.PropertyTypeIDEntry, props map[string]any, key string) (string, bool) {
+	v, ok := lookupColProp(props, key)
+	if !ok || v == nil {
+		return "", false
+	}
+	switch entry.ValueType {
+	case "Enumeration":
+		return colPropEnum(entry, props, key, entry.DefaultValue), true
+	case "Boolean", "Integer", "String":
+		return fmt.Sprint(v), true
+	}
+	return "", false
+}
+
+// lookupColProp finds key in props, exactly or in another case.
+func lookupColProp(props map[string]any, key string) (any, bool) {
+	if v, ok := props[key]; ok {
+		return v, true
+	}
+	for k, v := range props {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
+	}
+	return nil, false
 }
 
 func colPropInt(props map[string]any, key string, defaultVal string) string {

@@ -5,6 +5,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/types"
@@ -55,6 +56,9 @@ func (fb *flowBuilder) mergeStatementAnnotations(stmt ast.MicroflowStatement) {
 	if len(ann.Notes) > 0 {
 		fb.pendingAnnotations.Notes = append(fb.pendingAnnotations.Notes, ann.Notes...)
 	}
+	if ann.NotesAfter > 0 {
+		fb.pendingAnnotations.NotesAfter = ann.NotesAfter
+	}
 	if len(ann.FreeNotes) > 0 {
 		fb.pendingAnnotations.FreeNotes = append(fb.pendingAnnotations.FreeNotes, ann.FreeNotes...)
 	}
@@ -65,14 +69,29 @@ func (fb *flowBuilder) mergeStatementAnnotations(stmt ast.MicroflowStatement) {
 	if ann.Excluded {
 		fb.pendingAnnotations.Excluded = true
 	}
+	if ann.Documentation != nil {
+		fb.pendingAnnotations.Documentation = ann.Documentation
+	}
 	if ann.Anchor != nil {
 		fb.pendingAnnotations.Anchor = ann.Anchor
 	}
 	if ann.Curve != nil {
 		fb.pendingAnnotations.Curve = ann.Curve
 	}
+	if ann.TrueCurve != nil {
+		fb.pendingAnnotations.TrueCurve = ann.TrueCurve
+	}
+	if ann.FalseCurve != nil {
+		fb.pendingAnnotations.FalseCurve = ann.FalseCurve
+	}
 	if ann.Merge != nil {
 		fb.pendingAnnotations.Merge = ann.Merge
+	}
+	if ann.MergeSize != nil {
+		fb.pendingAnnotations.MergeSize = ann.MergeSize
+	}
+	if ann.Size != nil {
+		fb.pendingAnnotations.Size = ann.Size
 	}
 	if ann.TrueBranchAnchor != nil {
 		fb.pendingAnnotations.TrueBranchAnchor = ann.TrueBranchAnchor
@@ -100,10 +119,37 @@ func (fb *flowBuilder) applyAnnotations(activityID model.ID, ann *ast.ActivityAn
 	}
 
 	// Find the object by ID for @caption, @color, and @excluded
-	if ann.HasCaption() || ann.Color != "" || ann.Excluded {
+	if ann.HasCaption() || ann.Color != "" || ann.Excluded || ann.Documentation != nil || ann.Size != nil {
 		for _, obj := range fb.objects {
 			if obj.GetID() != activityID {
 				continue
+			}
+			// @size (ako/mxcli#2589): an activity's or a decision's box, as
+			// Studio Pro stores a resized one. A loop's is applied where its box
+			// is fitted to its body, and a merge's where it is made.
+			if sz := ann.Size; sz != nil && sz.Width > 0 && sz.Height > 0 {
+				box := model.Size{Width: sz.Width, Height: sz.Height}
+				switch o := obj.(type) {
+				case *microflows.ActionActivity:
+					o.SetSize(box)
+				case *microflows.ExclusiveSplit:
+					o.SetSize(box)
+				case *microflows.InheritanceSplit:
+					o.SetSize(box)
+				}
+			}
+			// @documentation (ako/mxcli#2328): the four kinds that store it.
+			if ann.Documentation != nil {
+				switch a := obj.(type) {
+				case *microflows.ActionActivity:
+					a.Documentation = *ann.Documentation
+				case *microflows.ExclusiveSplit:
+					a.Documentation = *ann.Documentation
+				case *microflows.InheritanceSplit:
+					a.Documentation = *ann.Documentation
+				case *microflows.LoopedActivity:
+					a.Documentation = *ann.Documentation
+				}
 			}
 
 			switch activity := obj.(type) {
@@ -148,7 +194,7 @@ func (fb *flowBuilder) applyAnnotations(activityID model.ID, ann *ast.ActivityAn
 	// A stored note (`existing:`) takes no place in the stack: it is drawn
 	// where it is, and its line is drawn after the fragment's own, so describe
 	// counts it after them too (ako/mxcli#1695).
-	i := 0
+	i := ann.NotesAfter
 	for _, note := range ann.Notes {
 		fb.attachAnnotation(note, activityID, i)
 		if note.Existing == "" {
@@ -175,6 +221,18 @@ func (fb *flowBuilder) applyPendingAnnotations(activityID model.ID) {
 		}
 		fb.curveByOrigin[activityID] = c
 	}
+	for outcome, c := range map[string]*ast.FlowCurve{"true": fb.pendingAnnotations.TrueCurve, "false": fb.pendingAnnotations.FalseCurve} {
+		if c == nil {
+			continue
+		}
+		if fb.outcomeCurves == nil {
+			fb.outcomeCurves = map[model.ID]map[string]*ast.FlowCurve{}
+		}
+		if fb.outcomeCurves[activityID] == nil {
+			fb.outcomeCurves[activityID] = map[string]*ast.FlowCurve{}
+		}
+		fb.outcomeCurves[activityID][outcome] = c
+	}
 	fb.applyAnnotations(activityID, fb.pendingAnnotations)
 	fb.pendingAnnotations = nil
 }
@@ -193,6 +251,15 @@ func mergePosition(ann *ast.ActivityAnnotations, computedX, computedY int) (int,
 	return ann.Merge.X, ann.Merge.Y
 }
 
+// mergeSize is the box of a split's implicit merge: the size @merge(x, y, w,
+// h) states, or mxcli's 40x40 (ako/mxcli#2369).
+func mergeSize(ann *ast.ActivityAnnotations) model.Size {
+	if ann != nil && ann.MergeSize != nil && ann.MergeSize.Width > 0 && ann.MergeSize.Height > 0 {
+		return model.Size{Width: ann.MergeSize.Width, Height: ann.MergeSize.Height}
+	}
+	return model.Size{Width: MergeSize, Height: MergeSize}
+}
+
 // adoptCurves takes over the @curves a sub-builder recorded, for a caller that
 // is taking over its flows. applyFlowCurves runs once, on the builder that owns
 // the flows when the graph is complete, so a curve left behind on a loop body's
@@ -206,21 +273,46 @@ func (fb *flowBuilder) adoptCurves(sub *flowBuilder) {
 		}
 		fb.curveByOrigin[id] = c
 	}
+	for id, m := range sub.outcomeCurves {
+		if fb.outcomeCurves == nil {
+			fb.outcomeCurves = map[model.ID]map[string]*ast.FlowCurve{}
+		}
+		fb.outcomeCurves[id] = m
+	}
 }
 
 // applyFlowCurves stamps each recorded @curve onto the flows leaving that
 // activity. Runs once, after the graph is built.
 //
-// A statement with several outgoing flows (a split) applies the same curve to
-// all of them; @anchor's per-branch form has no curve equivalent yet, and
-// silently curving only one branch would be worse than curving both.
+// A statement with several outgoing flows (a split) applies its flat @curve to
+// all of them. An IF's per-outcome curve, @curve(true: …, false: …), goes to
+// that outcome's flow alone, over the flat one (ako/mxcli#2592): a decision
+// whose true edge runs right and false edge down had its one curve stamped on
+// both, and the vertical false edge was drawn as an S-curve.
 func (fb *flowBuilder) applyFlowCurves() {
-	if len(fb.curveByOrigin) == 0 {
+	if len(fb.curveByOrigin) == 0 && len(fb.outcomeCurves) == 0 {
 		return
 	}
 	for _, f := range fb.flows {
-		c, ok := fb.curveByOrigin[f.OriginID]
-		if !ok || c == nil {
+		c := fb.curveByOrigin[f.OriginID]
+		if m := fb.outcomeCurves[f.OriginID]; m != nil && !f.IsErrorHandler {
+			switch flowBranchKey(f) {
+			case "'true'":
+				if oc, ok := m["true"]; ok {
+					c = oc
+				}
+			case "'false'":
+				if oc, ok := m["false"]; ok {
+					c = oc
+				}
+			}
+		}
+		if c == nil {
+			continue
+		}
+		if c.Orthogonal {
+			f.Orthogonal = true
+			f.SegmentPositions = append([]int(nil), c.Segments...)
 			continue
 		}
 		if c.From != nil {
@@ -228,6 +320,69 @@ func (fb *flowBuilder) applyFlowCurves() {
 		}
 		if c.To != nil {
 			f.DestinationControlVector = fmt.Sprintf("%d;%d", c.To.X, c.To.Y)
+		}
+	}
+}
+
+// orthogonalUnaddressedFlows draws the flows no statement can carry an @curve
+// for — out of the start event, and out of a merge — orthogonally when the
+// flows around them are. Studio Pro draws a microflow's lines in one style, and
+// these are the only flows whose style no annotation can state, so without this
+// a rebuilt orthogonal flow kept one curve out of the start event and one out
+// of every merge (ako/mxcli#3310). They are auto-routed: a bent segment has no
+// statement to be written on either.
+//
+// A start flow follows the flows leaving the statement it enters; a merge's
+// outgoing flow follows the flows into the merge, each of which a statement
+// does address. Runs after every merge exists. A flow mxcli draws as a curve
+// is left alone, so a flow with no @curve(orthogonal) is written as before.
+func (fb *flowBuilder) orthogonalUnaddressedFlows() {
+	kind := map[model.ID]string{}
+	var collect func([]microflows.MicroflowObject)
+	collect = func(objs []microflows.MicroflowObject) {
+		for _, o := range objs {
+			switch v := o.(type) {
+			case *microflows.StartEvent:
+				kind[v.ID] = "start"
+			case *microflows.ExclusiveMerge:
+				kind[v.ID] = "merge"
+			case *microflows.LoopedActivity:
+				if v.ObjectCollection != nil {
+					collect(v.ObjectCollection.Objects)
+				}
+			}
+		}
+	}
+	collect(fb.objects)
+	if len(kind) == 0 {
+		return
+	}
+	anyOrthogonal := func(match func(*microflows.SequenceFlow) bool) bool {
+		for _, f := range fb.flows {
+			if f.Orthogonal && match(f) {
+				return true
+			}
+		}
+		return false
+	}
+	// Merges can chain, so repeat until nothing changes.
+	for changed := true; changed; {
+		changed = false
+		for _, f := range fb.flows {
+			if f.Orthogonal || orZeroVector(f.OriginControlVector) != "0;0" || orZeroVector(f.DestinationControlVector) != "0;0" {
+				continue
+			}
+			var follow bool
+			switch kind[f.OriginID] {
+			case "start":
+				follow = anyOrthogonal(func(o *microflows.SequenceFlow) bool { return o.OriginID == f.DestinationID })
+			case "merge":
+				follow = anyOrthogonal(func(i *microflows.SequenceFlow) bool { return i.DestinationID == f.OriginID })
+			}
+			if follow {
+				f.Orthogonal = true
+				changed = true
+			}
 		}
 	}
 }
@@ -346,6 +501,7 @@ func (fb *flowBuilder) attachAnnotation(note ast.MicroflowAnnotation, activityID
 				return
 			}
 			fb.linkAnnotation(existing.ID, activityID)
+			fb.recordNoteLinks(existing.ID, note.Links)
 			return
 		}
 		if note.Text == "" {
@@ -373,7 +529,9 @@ func (fb *flowBuilder) attachAnnotation(note ast.MicroflowAnnotation, activityID
 		size = model.Size{Width: note.Size.Width, Height: note.Size.Height}
 	}
 
-	fb.linkAnnotation(fb.newAnnotation(note, pos, size).ID, activityID)
+	created := fb.newAnnotation(note, pos, size)
+	fb.linkAnnotation(created.ID, activityID)
+	fb.recordNoteLinks(created.ID, note.Links)
 }
 
 // recordStatedNote remembers a note whose position the script states. A
@@ -400,9 +558,10 @@ func (fb *flowBuilder) attachFreeAnnotation(note ast.MicroflowAnnotation) {
 		return
 	}
 	if note.Label != "" {
-		if _, ok := fb.annotationsByLabel[note.Label]; ok {
-			// Already created; a free mention adds no flow, so there is
-			// nothing left to do.
+		if existing, ok := fb.annotationsByLabel[note.Label]; ok {
+			// Already created; a free mention adds no flow to an activity,
+			// only the links it states.
+			fb.recordNoteLinks(existing.ID, note.Links)
 			return
 		}
 	}
@@ -414,7 +573,78 @@ func (fb *flowBuilder) attachFreeAnnotation(note ast.MicroflowAnnotation) {
 	if note.Size != nil {
 		size = model.Size{Width: note.Size.Width, Height: note.Size.Height}
 	}
-	fb.newAnnotation(note, pos, size)
+	fb.recordNoteLinks(fb.newAnnotation(note, pos, size).ID, note.Links)
+}
+
+// noteLinkStart is the `link:` target that names the start event.
+const noteLinkStart = "start"
+
+// pendingNoteLink is one `link:` a note states, waiting for resolveNoteLinks.
+type pendingNoteLink struct {
+	note   model.ID
+	target string
+}
+
+// sharedNoteLinks is the pending-link list a loop-body builder shares with
+// this one, created here first so both hold the same slice.
+func (fb *flowBuilder) sharedNoteLinks() *[]pendingNoteLink {
+	if fb.noteLinks == nil {
+		fb.noteLinks = &[]pendingNoteLink{}
+	}
+	return fb.noteLinks
+}
+
+func (fb *flowBuilder) recordNoteLinks(note model.ID, targets []string) {
+	if len(targets) == 0 {
+		return
+	}
+	links := fb.sharedNoteLinks()
+	for _, t := range targets {
+		*links = append(*links, pendingNoteLink{note: note, target: t})
+	}
+}
+
+// resolveNoteLinks draws the `link:` lines: from the note to the start event,
+// or to the note declared with that id anywhere in the flow — Studio Pro's
+// AnnotationFlow from a note to an element no `@annotation` is written on
+// (ako/mxcli#2670). Run once the whole flow is built, so a link may point
+// down the script. An alter fragment's start event is cut away when it is
+// spliced, so a link to it there is refused rather than left dangling.
+func (fb *flowBuilder) resolveNoteLinks(startID model.ID) {
+	if fb.noteLinks == nil {
+		return
+	}
+	seen := map[[2]model.ID]bool{}
+	for _, l := range *fb.noteLinks {
+		var dest model.ID
+		if strings.EqualFold(l.target, noteLinkStart) {
+			if fb.storedNotes != nil {
+				fb.addError("`@annotation(… link: start)` links a note to the start event, which an alter " +
+					"fragment does not have; link it in the statement that states the whole flow")
+				continue
+			}
+			dest = startID
+		} else {
+			target, ok := fb.annotationsByLabel[l.target]
+			if !ok {
+				fb.addError("`link: %s` names no note: declare one with `@annotation(id: %s, text: '…')` "+
+					"in this flow, or write `link: start` for the start event", l.target, l.target)
+				continue
+			}
+			if target.ID == l.note {
+				fb.addError("`link: %s` links the note to itself", l.target)
+				continue
+			}
+			dest = target.ID
+		}
+		key := [2]model.ID{l.note, dest}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		fb.linkAnnotation(l.note, dest)
+	}
+	*fb.noteLinks = nil
 }
 
 // newAnnotation creates the Annotation object and, when the note is labelled,

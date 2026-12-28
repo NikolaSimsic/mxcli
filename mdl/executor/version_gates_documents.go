@@ -19,6 +19,27 @@ import (
 // workflowShapeGates.
 var documentTypeGates = []statementTypeGate{
 	{
+		// A page template that starts an overview page (ako/mxcli#2579):
+		// Forms$OverviewPageTemplateType is 11.4.0; the other three kinds are
+		// as old as the template.
+		typeGate: typeGate{
+			versionGate: versionGate{"pages", "page_template_overview", "page template (TemplateType: Overview)",
+				"this version has no overview page templates: use TemplateType: Regular, or upgrade the project"},
+			types: []string{"Forms$OverviewPageTemplateType"},
+		},
+		applies: func(stmt ast.Statement) bool { return pageTemplateTypeIs(stmt, "overview") },
+	},
+	{
+		// The workflow page templates (a user task page, a workflow overview)
+		// are as old as workflows: 9.0.2.
+		typeGate: typeGate{
+			versionGate: versionGate{"pages", "page_template_workflow", "page template (TemplateType: UserTask | WorkflowOverview)",
+				"this version has no workflow page templates: use TemplateType: Regular, or upgrade the project"},
+			types: []string{"Forms$UserTaskTemplateType", "Forms$WorkflowOverviewTemplateType"},
+		},
+		applies: func(stmt ast.Statement) bool { return pageTemplateTypeIs(stmt, "usertask", "workflowoverview") },
+	},
+	{
 		// create page has the same row in its own case; an alter adds one
 		// to a page as surely (ako/mxcli#1121's floor, pinned here).
 		typeGate: typeGate{
@@ -264,6 +285,19 @@ var documentTypeGates = []statementTypeGate{
 	},
 	{
 		typeGate: typeGate{
+			versionGate: versionGate{"integration", "change_data_capture", "create change data capture service",
+				"this version cannot store the baseline a change data capture service needs (ChangeDataCapture$VersionedEntityChangeDataCaptureService, 11.10.0+): upgrade the project"},
+			types: []string{
+				"ChangeDataCapture$EntityChangeDataCaptureService", "ChangeDataCapture$EntityChangeSource",
+				"ChangeDataCapture$AttributeProperty", "ChangeDataCapture$AssociationProperty",
+				"ChangeDataCapture$VersionedEntityChangeDataCaptureService", "ChangeDataCapture$VersionedEntityChangeSource",
+				"ChangeDataCapture$VersionedProperty", "ChangeDataCapture$Version",
+			},
+		},
+		applies: func(stmt ast.Statement) bool { _, ok := stmt.(*ast.CreateChangeDataCaptureServiceStmt); return ok },
+	},
+	{
+		typeGate: typeGate{
 			versionGate: versionGate{"integration", "rest_client_authentication", "authentication: basic (on a consumed REST service)",
 				"this version has no authentication scheme on a consumed REST service (Rest$BasicAuthenticationScheme): set the header yourself, or upgrade the project"},
 			types:      []string{"Rest$BasicAuthenticationScheme"},
@@ -276,6 +310,29 @@ var documentTypeGates = []statementTypeGate{
 			case *ast.AlterRestClientStmt:
 				for _, a := range s.Actions {
 					if set, ok := a.(*ast.RestClientSetAction); ok && set.AuthenticationSet && set.Authentication != nil {
+						return true
+					}
+				}
+			}
+			return false
+		},
+	},
+	{
+		// Studio Pro's Dynamic base URL: a Rest$RestParameter in
+		// BaseUrlParameter (ako/mxcli#2971). The call's mapping is written only
+		// for a service that has one, so this gate covers it too.
+		typeGate: typeGate{
+			versionGate: versionGate{"integration", "rest_client_dynamic_base_url", "BaseUrl: dynamic '…' (on a consumed REST service)",
+				"this version has no dynamic base URL (Rest$RestParameter): build the URL in a `call rest` from a constant, or upgrade the project"},
+			types: []string{"Rest$RestParameter"},
+		},
+		applies: func(stmt ast.Statement) bool {
+			switch s := stmt.(type) {
+			case *ast.CreateRestClientStmt:
+				return s.BaseUrlDynamic
+			case *ast.AlterRestClientStmt:
+				for _, a := range s.Actions {
+					if set, ok := a.(*ast.RestClientSetAction); ok && set.BaseUrlSet && set.BaseUrlDynamic {
 						return true
 					}
 				}
@@ -474,4 +531,25 @@ func restClientOperations(stmt ast.Statement) []*ast.RestOperationDef {
 func openAPIRestClient(stmt ast.Statement) bool {
 	s, ok := stmt.(*ast.CreateRestClientStmt)
 	return ok && s.OpenApiPath != ""
+}
+
+// pageTemplateTypeIs reports a create page template whose TemplateType is one
+// of kinds (lower case).
+func pageTemplateTypeIs(stmt ast.Statement, kinds ...string) bool {
+	s, ok := stmt.(*ast.CreatePageTemplateStmt)
+	if !ok {
+		return false
+	}
+	for k, v := range s.Properties {
+		if !strings.EqualFold(k, "TemplateType") {
+			continue
+		}
+		str, _ := v.(string)
+		for _, kind := range kinds {
+			if strings.EqualFold(str, kind) {
+				return true
+			}
+		}
+	}
+	return false
 }

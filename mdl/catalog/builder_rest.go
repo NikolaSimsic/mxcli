@@ -17,9 +17,9 @@ func (b *Builder) buildRestClients() error {
 
 	svcStmt, err := b.tx.Prepare(`
 		INSERT INTO rest_clients_data (Id, Name, QualifiedName, ModuleName, Folder,
-			BaseUrl, AuthScheme, OperationCount, Documentation,
+			BaseUrl, BaseUrlConstant, BaseUrlDynamic, AuthScheme, OperationCount, Documentation,
 			ProjectId, SnapshotId)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -60,6 +60,8 @@ func (b *Builder) buildRestClients() error {
 			moduleName,
 			b.hierarchy.buildFolderPath(svc.ContainerID), // real folder path (Bug 12b class)
 			svc.BaseUrl,
+			svc.BaseUrlConstant,
+			svc.BaseUrlDynamic,
 			authScheme,
 			len(svc.Operations),
 			svc.Documentation,
@@ -112,7 +114,14 @@ func (b *Builder) buildRestClients() error {
 // publishedRestRef is one published REST operation → microflow edge. sourceID is
 // the operation's synthetic catalog id, so the emitted edge joins back to
 // published_rest_operations_data rather than only naming the operation in prose.
-type publishedRestRef struct{ owner, sourceID, qualifiedName, moduleName, microflow string }
+type publishedRestRef struct {
+	owner, sourceID, qualifiedName, moduleName string
+	// targetType, target and kind: the microflow the operation runs
+	// (MICROFLOW, publish), or the import or export mapping it applies to the
+	// request or response (IMPORT_MAPPING / EXPORT_MAPPING, mapping_call —
+	// ako/mxcli#2799).
+	targetType, target, kind string
+}
 
 // publishedRestOpName renders the name a published operation is known by in the
 // reference graph. The empty parts are dropped rather than left as runs of
@@ -138,8 +147,8 @@ func (b *Builder) buildPublishedRestServices() error {
 	svcStmt, err := b.tx.Prepare(`
 		INSERT INTO published_rest_services_data (Id, Name, QualifiedName, ModuleName, Folder,
 			Path, Version, ServiceName, ResourceCount, OperationCount, Documentation,
-			ProjectId, SnapshotId)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			AuthenticationTypes, ProjectId, SnapshotId)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -191,6 +200,7 @@ func (b *Builder) buildPublishedRestServices() error {
 			len(svc.Resources),
 			opCount,
 			svc.Documentation, // was always "", so QUAL002 could never close (mendixlabs/mxcli#1510)
+			strings.Join(svc.AuthenticationTypes, ", "),
 			projectID, snapshotID,
 		)
 		if err != nil {
@@ -227,17 +237,29 @@ func (b *Builder) buildPublishedRestServices() error {
 
 				// An operation with no microflow is a real shape — Mendix allows
 				// one while the service is being built — and an edge to the empty
-				// name would collide with every other unnamed target in refs.
-				if op.Microflow != "" {
+				// name would collide with every other unnamed target in refs. The
+				// mappings are edges of their own, made with or without one.
+				//
+				// The resource is part of what makes an operation unique: two
+				// resources of one service can both expose GET on the same
+				// relative path.
+				opName := publishedRestOpName(qualifiedName, res.Name, op.HTTPMethod, op.Path)
+				for _, t := range []struct{ targetType, target, kind string }{
+					{RefObjectMicroflow, op.Microflow, RefKindPublish},
+					{RefObjectImportMapping, op.ImportMapping, RefKindMappingCall},
+					{RefObjectExportMapping, op.ExportMapping, RefKindMappingCall},
+				} {
+					if t.target == "" {
+						continue
+					}
 					b.publishedRestRefs = append(b.publishedRestRefs, publishedRestRef{
-						owner:    b.currentOwner(),
-						sourceID: opID,
-						// The resource is part of what makes an operation unique:
-						// two resources of one service can both expose GET on the
-						// same relative path.
-						qualifiedName: publishedRestOpName(qualifiedName, res.Name, op.HTTPMethod, op.Path),
+						owner:         b.currentOwner(),
+						sourceID:      opID,
+						qualifiedName: opName,
 						moduleName:    moduleName,
-						microflow:     op.Microflow,
+						targetType:    t.targetType,
+						target:        t.target,
+						kind:          t.kind,
 					})
 				}
 			}

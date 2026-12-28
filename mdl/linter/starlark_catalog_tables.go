@@ -104,6 +104,194 @@ func (r *StarlarkRule) builtinPublishedRestOperations(_ *starlark.Thread, _ *sta
 	return starlark.NewList(out), nil
 }
 
+// builtinMicroflowParameters lists a flow's parameters in declared order, or
+// every user flow's with no name (ako/mxcli#2666).
+func (r *StarlarkRule) builtinMicroflowParameters(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var flow string
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "microflow_qualified_name?", &flow); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for p := range r.ctx.MicroflowParameters(flow) {
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("microflow_parameter"), starlark.StringDict{
+			"microflow":   starlark.String(p.Microflow),
+			"module_name": starlark.String(p.ModuleName),
+			"name":        starlark.String(p.Name),
+			"type":        starlark.String(p.Type),
+			"description": starlark.String(p.Description),
+			"ordinal":     starlark.MakeInt(p.Ordinal),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinExpressionsFor lists the expressions, XPath constraints and bare
+// variable references of a flow's objects, with the variables each reads
+// (ako/mxcli#1432).
+func (r *StarlarkRule) builtinExpressionsFor(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var flow string
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "microflow_qualified_name", &flow); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for e := range r.ctx.FlowExpressions(flow) {
+		vars := make([]starlark.Value, len(e.Variables))
+		for i, v := range e.Variables {
+			vars[i] = starlark.String(v)
+		}
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("flow_expression"), starlark.StringDict{
+			"activity_id": starlark.String(e.ActivityID),
+			"microflow":   starlark.String(e.Microflow),
+			"module_name": starlark.String(e.ModuleName),
+			"owner_type":  starlark.String(e.OwnerType),
+			"property":    starlark.String(e.Property),
+			"kind":        starlark.String(e.Kind),
+			"text":        starlark.String(e.Text),
+			"variables":   starlark.NewList(vars),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinWidgetObjects lists a widget's object-list items — a Data grid 2's
+// columns — or every user widget's with no id (ako/mxcli#2633).
+func (r *StarlarkRule) builtinWidgetObjects(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var widgetID string
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "widget_id?", &widgetID); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for o := range r.ctx.WidgetObjects(widgetID) {
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("widget_object"), starlark.StringDict{
+			"id":                       starlark.String(o.ID),
+			"widget_id":                starlark.String(o.WidgetID),
+			"parent_object_id":         starlark.String(o.ParentObjectID),
+			"list_key":                 starlark.String(o.ListKey),
+			"ordinal":                  starlark.MakeInt(o.Ordinal),
+			"properties":               jsonPropertiesToStarlark(o.Properties),
+			"container_qualified_name": starlark.String(o.ContainerQualifiedName),
+			"container_type":           starlark.String(o.ContainerType),
+			"module_name":              starlark.String(o.ModuleName),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinWidgetActions lists the microflows and nanoflows a widget calls with
+// the event that calls each, or every user widget's with no id
+// (ako/mxcli#3280).
+func (r *StarlarkRule) builtinWidgetActions(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var widgetID string
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "widget_id?", &widgetID); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for a := range r.ctx.WidgetActions(widgetID) {
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("widget_action"), starlark.StringDict{
+			"widget_id":                starlark.String(a.WidgetID),
+			"event":                    starlark.String(a.Event),
+			"target_type":              starlark.String(a.TargetType),
+			"target":                   starlark.String(a.Target),
+			"container_qualified_name": starlark.String(a.ContainerQualifiedName),
+			"container_type":           starlark.String(a.ContainerType),
+			"module_name":              starlark.String(a.ModuleName),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinPublishedWebServices lists the published SOAP web services
+// (ako/mxcli#1295).
+func (r *StarlarkRule) builtinPublishedWebServices(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for w := range r.ctx.PublishedWebServices() {
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("published_web_service"), starlark.StringDict{
+			"id":                    starlark.String(w.ID),
+			"qualified_name":        starlark.String(w.QualifiedName),
+			"name":                  starlark.String(w.Name),
+			"module_name":           starlark.String(w.ModuleName),
+			"folder":                starlark.String(w.Folder),
+			"documentation":         starlark.String(w.Documentation),
+			"excluded":              starlark.Bool(w.Excluded),
+			"version_count":         starlark.MakeInt(w.VersionCount),
+			"operation_count":       starlark.MakeInt(w.OperationCount),
+			"latest_version":        starlark.MakeInt(w.LatestVersion),
+			"target_namespace":      starlark.String(w.TargetNamespace),
+			"header_authentication": starlark.String(w.HeaderAuthentication),
+			"header_microflow":      starlark.String(w.HeaderMicroflow),
+			"header_import_mapping": starlark.String(w.HeaderImportMapping),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinPublishedWebServiceOperations lists the operations of every version of
+// every published SOAP web service, with the microflow each runs.
+func (r *StarlarkRule) builtinPublishedWebServiceOperations(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.NewList(nil), nil
+	}
+	var out []starlark.Value
+	for o := range r.ctx.PublishedWebServiceOperations() {
+		out = append(out, starlarkstruct.FromStringDict(starlark.String("published_web_service_operation"), starlark.StringDict{
+			"id":              starlark.String(o.ID),
+			"service":         starlark.String(o.Service),
+			"version":         starlark.MakeInt(o.Version),
+			"name":            starlark.String(o.Name),
+			"microflow":       starlark.String(o.Microflow),
+			"description":     starlark.String(o.Description),
+			"documentation":   starlark.String(o.Documentation),
+			"parameter_count": starlark.MakeInt(o.ParameterCount),
+			"module_name":     starlark.String(o.ModuleName),
+		}))
+	}
+	return starlark.NewList(out), nil
+}
+
+// builtinMendixVersion is the project's Mendix version ("11.12.6"), or "" when
+// the catalog does not record one: a rule suggesting a construct a version
+// introduced (a view entity, 10.18) says so only where the project has it
+// (ako/mxcli#2779).
+func (r *StarlarkRule) builtinMendixVersion(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
+		return nil, err
+	}
+	if r.ctx == nil {
+		return starlark.String(""), nil
+	}
+	rows, err := r.ctx.Query(`SELECT COALESCE(MendixVersion, '') FROM projects LIMIT 1`)
+	if err != nil {
+		return starlark.String(""), nil
+	}
+	defer rows.Close()
+	v := ""
+	if rows.Next() {
+		_ = rows.Scan(&v)
+	}
+	return starlark.String(v), nil
+}
+
 func (r *StarlarkRule) builtinModules(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if r.ctx == nil {
 		return starlark.NewList(nil), nil
@@ -298,6 +486,7 @@ func workflowToStarlark(w Workflow) starlark.Value {
 		"user_task_count":      starlark.MakeInt(w.UserTaskCount),
 		"microflow_call_count": starlark.MakeInt(w.MicroflowCallCount),
 		"decision_count":       starlark.MakeInt(w.DecisionCount),
+		"annotation":           starlark.String(w.Annotation),
 	})
 }
 
@@ -316,5 +505,6 @@ func workflowActivityToStarlark(a WorkflowActivity) starlark.Value {
 		"page":                    starlark.String(a.Page),
 		"user_task_entity":        starlark.String(a.UserTaskEntity),
 		"called_workflow":         starlark.String(a.CalledWorkflow),
+		"annotation":              starlark.String(a.Annotation),
 	})
 }

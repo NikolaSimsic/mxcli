@@ -13,6 +13,7 @@ import (
 	"github.com/mendixlabs/mxcli/modelsdk/element"
 	genCa "github.com/mendixlabs/mxcli/modelsdk/gen/codeactions"
 	genJa "github.com/mendixlabs/mxcli/modelsdk/gen/javaactions"
+	genJsa "github.com/mendixlabs/mxcli/modelsdk/gen/javascriptactions"
 	mmpr "github.com/mendixlabs/mxcli/modelsdk/mpr"
 	"github.com/mendixlabs/mxcli/sdk/javaactions"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -98,10 +99,13 @@ func (b *Backend) WriteJavaSourceFile(moduleName, actionName string, javaCode st
 		return fmt.Errorf("WriteJavaSourceFile: no project path")
 	}
 	javaDir := filepath.Join(filepath.Dir(b.path), "javasource", strings.ToLower(moduleName), "actions")
+	path := filepath.Join(javaDir, actionName+".java")
+	if err := journalSourceFiles(path); err != nil {
+		return fmt.Errorf("WriteJavaSourceFile: %w", err)
+	}
 	if err := os.MkdirAll(javaDir, 0o755); err != nil {
 		return fmt.Errorf("WriteJavaSourceFile: create dir: %w", err)
 	}
-	path := filepath.Join(javaDir, actionName+".java")
 	// Regenerate the way Studio Pro does: the existing file's import list and
 	// EXTRA CODE section are retained — the section unless the statement states
 	// it (extraCode non-nil, ako/mxcli#1702). Keeping only the user code turned
@@ -148,6 +152,9 @@ func (b *Backend) RenameJavaSourceFile(moduleName, oldName, newName string) erro
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("RenameJavaSourceFile: %w", err)
+	}
+	if err := journalSourceFiles(oldPath, newPath); err != nil {
 		return fmt.Errorf("RenameJavaSourceFile: %w", err)
 	}
 	// Move first, then rewrite in place, so the file keeps its mode and a
@@ -215,6 +222,9 @@ func (b *Backend) moveSourceFile(fromDir, toDir, name, what string) (string, str
 	if _, err := os.Stat(dst); err == nil {
 		return "", "", fmt.Errorf("%s already exists; move or delete it first", rel)
 	}
+	if err := journalSourceFiles(src, dst); err != nil {
+		return "", "", err
+	}
 	if err := os.MkdirAll(toDir, 0o755); err != nil {
 		return "", "", err
 	}
@@ -233,6 +243,9 @@ func (b *Backend) DeleteJavaSourceFile(moduleName, actionName string) error {
 		return fmt.Errorf("DeleteJavaSourceFile: no project path")
 	}
 	filePath := filepath.Join(filepath.Dir(b.path), "javasource", strings.ToLower(moduleName), "actions", actionName+".java")
+	if err := journalSourceFiles(filePath); err != nil {
+		return fmt.Errorf("DeleteJavaSourceFile: %w", err)
+	}
 	switch err := os.Remove(filePath); {
 	case err == nil:
 		b.noteSourceFile(filePath, "", true, javaActionBody)
@@ -389,6 +402,17 @@ func codeActionParamTypeToGen(t javaactions.CodeActionParameterType) element.Ele
 		}
 		assignID(m)
 		return m
+	case *javaactions.NanoflowType:
+		// A JavaScript action's Nanoflow parameter, stored directly as Studio
+		// Pro stores it (the reader maps it back to NanoflowType). It fell to
+		// the default below and was written as a String, so no call could
+		// pass it a nanoflow (ako/mxcli#2450).
+		n := genJsa.NewNanoflowJavaScriptActionParameterType()
+		if v.ID != "" {
+			n.SetID(element.ID(v.ID))
+		}
+		assignID(n)
+		return n
 	default:
 		b := genCa.NewBasicParameterType()
 		assignID(b)
@@ -530,4 +554,17 @@ func primitiveCAReturnTypeName(t javaactions.CodeActionReturnType) string {
 	default:
 		return "VoidType"
 	}
+}
+
+// journalSourceFiles records a code action's source files with exec's write
+// journal before they are written, renamed, moved or deleted, so a rolled-back
+// run puts them back with the model (ako/mxcli#2829). It does nothing when no
+// journal is open.
+func journalSourceFiles(paths ...string) error {
+	for _, p := range paths {
+		if err := mmpr.JournalFile(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }

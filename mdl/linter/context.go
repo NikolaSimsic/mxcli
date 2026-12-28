@@ -13,6 +13,7 @@ import (
 	"github.com/mendixlabs/mxcli/mdl/catalog"
 	"github.com/mendixlabs/mxcli/mdl/types"
 	"github.com/mendixlabs/mxcli/model"
+	"github.com/mendixlabs/mxcli/sdk/domainmodel"
 	"github.com/mendixlabs/mxcli/sdk/microflows"
 	"github.com/mendixlabs/mxcli/sdk/pages"
 	"github.com/mendixlabs/mxcli/sdk/security"
@@ -92,6 +93,71 @@ func (ctx *LintContext) FullMicroflow(id model.ID) (*microflows.Microflow, error
 		return nil, ctx.fullMFErr
 	}
 	return ctx.fullMFCache[id], nil
+}
+
+// DomainModels returns the domain model of every module, or nil when the
+// reader cannot supply them.
+//
+// Entity geometry (an entity's Location, and the members its drawn box is sized
+// from) is not in the catalog, so a rule that checks the diagram has to read
+// the model. This is an optional reader capability rather than a method on
+// LintReader: eight readers in the linter test packages implement that
+// interface and would each need a stub, while in production the reader is
+// always an mdl/backend Backend, whose interface declares ListDomainModels. So
+// the assertion holds wherever lint actually runs, and the same arrangement is
+// how JarFiles reaches Path().
+func (ctx *LintContext) DomainModels() []*domainmodel.DomainModel {
+	if ctx == nil || ctx.reader == nil {
+		return nil
+	}
+	r, ok := ctx.reader.(interface {
+		ListDomainModels() ([]*domainmodel.DomainModel, error)
+	})
+	if !ok {
+		return nil
+	}
+	dms, err := r.ListDomainModels()
+	if err != nil {
+		return nil
+	}
+	return dms
+}
+
+// OwnedModuleNamesByID maps the ID of every module the user actually owns to
+// its name — not System, and not downloaded from the Marketplace or installed
+// as a package. A domain model records only its containing module's ID, so a
+// rule that reads the model needs this both to name the module and to stay off
+// modules the user cannot edit.
+//
+// This is the Go counterpart of the notPlatformModule SQL fragment, and it has
+// to make the same two tests for the same reason. A rule that reads the MODEL
+// rather than the catalog does not get that WHERE clause for free, so it starts
+// out seeing every platform module — which is how MPR016, in its first run,
+// reported 41 System entities as overlapping, naming FileDocument and
+// HttpRequest just as QUAL002 once did. Filtering on Source alone does not
+// help: it is empty for System exactly as it is for the user's own modules,
+// which is why the ID test is here too.
+func (ctx *LintContext) OwnedModuleNamesByID() map[model.ID]string {
+	out := map[model.ID]string{}
+	if ctx == nil || ctx.reader == nil {
+		return out
+	}
+	mods, err := ctx.reader.ListModules()
+	if err != nil {
+		return out
+	}
+	for _, m := range mods {
+		if m == nil || string(m.ID) == systemModuleID {
+			continue
+		}
+		// The catalog's modules.Source is non-empty for exactly these two, and
+		// notPlatformModule requires it empty.
+		if m.FromAppStore || strings.TrimSpace(m.AppStoreGuid) != "" || m.PackageFile != "" {
+			continue
+		}
+		out[m.ID] = m.Name
+	}
+	return out
 }
 
 // Reader returns the LintReader, or nil if not set.
@@ -333,6 +399,9 @@ type Attribute struct {
 	IsRequired          bool
 	DefaultValue        string
 	IsCalculated        bool
+	// CalculatedMicroflow is the microflow a calculated attribute runs,
+	// qualified; "" for a stored one (ako/mxcli#2779).
+	CalculatedMicroflow string
 	Description         string
 }
 
@@ -342,7 +411,7 @@ func (ctx *LintContext) AttributesFor(entityQualifiedName string) iter.Seq[Attri
 		rows, err := ctx.db.Query(`
 			SELECT Id, Name, EntityId, EntityQualifiedName, ModuleName,
 			       DataType, Length, IsUnique, IsRequired, DefaultValue,
-			       IsCalculated, Description
+			       IsCalculated, COALESCE(CalculatedMicroflow, ''), Description
 			FROM attributes
 			WHERE EntityQualifiedName = ?
 			ORDER BY Name
@@ -360,7 +429,7 @@ func (ctx *LintContext) AttributesFor(entityQualifiedName string) iter.Seq[Attri
 			var isUnique, isRequired, isCalculated int
 			err := rows.Scan(&a.ID, &a.Name, &a.EntityID, &a.EntityQualifiedName,
 				&a.ModuleName, &dataType, &length, &isUnique, &isRequired, &defaultVal,
-				&isCalculated, &desc)
+				&isCalculated, &a.CalculatedMicroflow, &desc)
 			if err != nil {
 				ctx.recordQueryError("AttributesFor (row scan)", err)
 				continue
@@ -626,7 +695,7 @@ type Microflow struct {
 	QualifiedName  string
 	ModuleName     string
 	Folder         string
-	MicroflowType  string // "MICROFLOW", "NANOFLOW", "RULE" (as stored by the catalog)
+	MicroflowType  string // "MICROFLOW", "NANOFLOW", "RULE", "TESTFLOW" (as stored by the catalog)
 	Description    string
 	ReturnType     string
 	ParameterCount int
@@ -641,6 +710,9 @@ type Microflow struct {
 	// ApplyEntityAccess is the flow's "Apply entity access" setting. Always
 	// false for a nanoflow, which has no such setting.
 	ApplyEntityAccess bool
+	// ReturnVariableName is the `as $Var` name of the flow's return value,
+	// without `$` ("" when none; ako/mxcli#1432).
+	ReturnVariableName string
 }
 
 // DocumentNoun is what to call this document in a lint message and in
@@ -659,6 +731,8 @@ func (m Microflow) DocumentNoun() string {
 		return "nanoflow"
 	case catalog.MicroflowTypeRule:
 		return "rule"
+	case catalog.MicroflowTypeTestflow:
+		return "testflow"
 	default:
 		return "microflow"
 	}
@@ -677,7 +751,8 @@ func (ctx *LintContext) Microflows() iter.Seq[Microflow] {
 			SELECT mf.Id, mf.Name, mf.QualifiedName, mf.ModuleName, mf.Folder,
 			       mf.MicroflowType, mf.Description, mf.ReturnType,
 			       mf.ParameterCount, mf.ActivityCount, mf.TotalActivityCount, mf.Complexity,
-			       COALESCE(mf.Excluded, 0), COALESCE(mf.ApplyEntityAccess, 0)
+			       COALESCE(mf.Excluded, 0), COALESCE(mf.ApplyEntityAccess, 0),
+			       COALESCE(mf.ReturnVariableName, '')
 			FROM microflows mf
 			LEFT JOIN modules m ON mf.ModuleName = m.Name
 			WHERE %s AND %s
@@ -694,7 +769,7 @@ func (ctx *LintContext) Microflows() iter.Seq[Microflow] {
 			var desc, retType, folder sql.NullString
 			err := rows.Scan(&mf.ID, &mf.Name, &mf.QualifiedName, &mf.ModuleName, &folder,
 				&mf.MicroflowType, &desc, &retType, &mf.ParameterCount, &mf.ActivityCount, &mf.TotalActivityCount, &mf.Complexity,
-				&mf.Excluded, &mf.ApplyEntityAccess)
+				&mf.Excluded, &mf.ApplyEntityAccess, &mf.ReturnVariableName)
 			if err != nil {
 				ctx.recordQueryError("Microflows (row scan)", err)
 				continue
@@ -955,6 +1030,19 @@ type Widget struct {
 	// Other languages: strings() rows whose widget_id is this widget's ID.
 	Caption string
 	Tooltip string
+	// AlternativeText is an image's, in the default language; ImageSource how
+	// it is shown (image, imageUrl, icon, background, static, dynamic), "" for
+	// a widget that is not an image (A11Y001).
+	AlternativeText string
+	ImageSource     string
+	// Properties is a pluggable widget's settings by Mendix property key, as
+	// the catalog's JSON (ako/mxcli#2725); "{}" for a built-in widget.
+	// ObjectID and Slot place a widget that sits in a pluggable widget's
+	// property: the widget_objects item (a Data grid 2 column) and the
+	// property's key ("content", "filter") (ako/mxcli#2633).
+	Properties string
+	ObjectID   string
+	Slot       string
 }
 
 // Widgets returns an iterator over all widgets (excluding system modules).
@@ -965,7 +1053,9 @@ func (ctx *LintContext) Widgets() iter.Seq[Widget] {
 			       w.ContainerType, w.ModuleName, w.EntityRef, w.AttributeRef,
 			       w.MicroflowRef, w.NanoflowRef, w.PageRef, w.SnippetRef,
 			       w.ParentWidgetId, w.Depth, w.Class, w.Style, w.DynamicClasses,
-			       w.ActionType, w.HasConfirmation, w.Caption, w.Tooltip
+			       w.ActionType, w.HasConfirmation, w.Caption, w.Tooltip,
+			       w.AlternativeText, w.ImageSource,
+			       COALESCE(w.Properties, '{}'), COALESCE(w.ObjectId, ''), COALESCE(w.Slot, '')
 			FROM widgets w
 			LEFT JOIN modules m ON w.ModuleName = m.Name
 			WHERE %s AND %s
@@ -980,11 +1070,12 @@ func (ctx *LintContext) Widgets() iter.Seq[Widget] {
 		for rows.Next() {
 			var w Widget
 			var containerID, containerQName, containerType, entityRef, attrRef, mfRef, nfRef, pageRef, snippetRef sql.NullString
-			var parentID, class, style, dynClasses, actionType, caption, tooltip sql.NullString
+			var parentID, class, style, dynClasses, actionType, caption, tooltip, alt, imageSource sql.NullString
 			var depth, hasConfirmation sql.NullInt64
 			err := rows.Scan(&w.ID, &w.Name, &w.WidgetType, &containerID, &containerQName,
 				&containerType, &w.ModuleName, &entityRef, &attrRef, &mfRef, &nfRef, &pageRef, &snippetRef,
-				&parentID, &depth, &class, &style, &dynClasses, &actionType, &hasConfirmation, &caption, &tooltip)
+				&parentID, &depth, &class, &style, &dynClasses, &actionType, &hasConfirmation, &caption, &tooltip, &alt, &imageSource,
+				&w.Properties, &w.ObjectID, &w.Slot)
 			if err != nil {
 				ctx.recordQueryError("Widgets (row scan)", err)
 				continue
@@ -1007,6 +1098,8 @@ func (ctx *LintContext) Widgets() iter.Seq[Widget] {
 			w.HasConfirmation = hasConfirmation.Int64 != 0
 			w.Caption = caption.String
 			w.Tooltip = tooltip.String
+			w.AlternativeText = alt.String
+			w.ImageSource = imageSource.String
 
 			if ctx.IsExcluded(w.ModuleName) {
 				continue
@@ -1399,12 +1492,16 @@ func (ctx *LintContext) DatabaseConnections() iter.Seq[DatabaseConnection] {
 // RestClient represents a consumed REST service document from the
 // rest_clients table.
 type RestClient struct {
-	ID             string
-	Name           string
-	QualifiedName  string
-	ModuleName     string
-	Folder         string
-	BaseUrl        string
+	ID            string
+	Name          string
+	QualifiedName string
+	ModuleName    string
+	Folder        string
+	BaseUrl       string
+	// BaseUrlConstant is the constant the base URL is read from, if any.
+	BaseUrlConstant string
+	// BaseUrlDynamic: each Send REST request activity sets the base URL.
+	BaseUrlDynamic bool
 	AuthScheme     string
 	OperationCount int
 	Documentation  string
@@ -1418,7 +1515,7 @@ func (ctx *LintContext) RestClients() iter.Seq[RestClient] {
 	return func(yield func(RestClient) bool) {
 		rows, err := ctx.db.Query(fmt.Sprintf(`
 			SELECT rc.Id, rc.Name, rc.QualifiedName, rc.ModuleName, rc.Folder,
-			       rc.BaseUrl, rc.AuthScheme, rc.OperationCount, rc.Documentation
+			       rc.BaseUrl, COALESCE(rc.BaseUrlConstant, ''), COALESCE(rc.BaseUrlDynamic, 0), rc.AuthScheme, rc.OperationCount, rc.Documentation
 			FROM consumed_rest_services rc
 			LEFT JOIN modules m ON rc.ModuleName = m.Name
 			WHERE %s
@@ -1434,7 +1531,7 @@ func (ctx *LintContext) RestClients() iter.Seq[RestClient] {
 			var rc RestClient
 			var folder, baseURL, authScheme, documentation sql.NullString
 			err := rows.Scan(&rc.ID, &rc.Name, &rc.QualifiedName, &rc.ModuleName, &folder,
-				&baseURL, &authScheme, &rc.OperationCount, &documentation)
+				&baseURL, &rc.BaseUrlConstant, &rc.BaseUrlDynamic, &authScheme, &rc.OperationCount, &documentation)
 			if err != nil {
 				ctx.recordQueryError("RestClients (row scan)", err)
 				continue
@@ -1572,6 +1669,18 @@ type Activity struct {
 	// asynchronously, so a loop-scoped rule should not follow it
 	// (mendixlabs/mxcli#1305).
 	QueueRef string
+	// OutputVariable is the variable the object defines, without `$`: an
+	// action's output, a declare's name, a loop's iterator; "" for a call
+	// whose result is not used. UsesReturnValue is a call's "Use return
+	// value" with a variable named. InputVariable is the variable a change,
+	// commit, delete, rollback or change-variable works on, or a loop's list.
+	// BackgroundColor is the stored colour (Default, Red, Orange, …) and
+	// ReturnValue an end event's return value expression (ako/mxcli#2666).
+	OutputVariable  string
+	UsesReturnValue bool
+	InputVariable   string
+	BackgroundColor string
+	ReturnValue     string
 	// X / Y is the object's stored middle point on the canvas (describe's
 	// @position) and Width / Height its size (ako/mxcli#1299). Y grows
 	// downwards.
@@ -1585,16 +1694,11 @@ func (ctx *LintContext) ActivitiesFor(microflowQualifiedName string) iter.Seq[Ac
 	return ctx.ActivitiesIn(microflowQualifiedName, false)
 }
 
-// ActivitiesIn returns an iterator over the activities of a flow, in pre-order
-// (a loop, then its body). With nested=false only the top level is returned:
-// the default of activities_for(), so the bundled rules keep their counts.
-//
-// Every column the catalog added after the table's first version goes through
-// COALESCE, so a row written without it scans as the zero value rather than
-// failing the whole query.
-func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool) iter.Seq[Activity] {
-	return func(yield func(Activity) bool) {
-		rows, err := ctx.db.Query(`
+// activitiesInQuery is the query behind ActivitiesIn, a constant so a test can
+// read its plan. It runs once per flow in CONV022–CONV024 and Starlark's
+// activities_for(), so it must be an index search on MicroflowQualifiedName:
+// a scan made those rules flows × activities (ako/mxcli#3021).
+const activitiesInQuery = `
 			SELECT Id, Name, Caption, ActivityType, ActionType,
 			       MicroflowId, MicroflowQualifiedName, ModuleName, EntityRef,
 			       ServiceRef, ActionRef,
@@ -1606,12 +1710,25 @@ func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool)
 			       COALESCE(LogLevel, ''), COALESCE(LogNodeExpression, ''), COALESCE(LogMessage, ''),
 			       COALESCE(CommitType, ''), COALESCE(WithEvents, 0), COALESCE(RetrieveSource, ''),
 			       COALESCE(QueueRef, ''),
+			       COALESCE(OutputVariable, ''), COALESCE(UsesReturnValue, 0), COALESCE(InputVariable, ''),
+			       COALESCE(BackgroundColor, ''), COALESCE(ReturnValue, ''),
 			       COALESCE(X, 0), COALESCE(Y, 0), COALESCE(Width, 0), COALESCE(Height, 0)
 			FROM activities
 			WHERE MicroflowQualifiedName = ?
 			  AND (? OR COALESCE(ParentLoopId, '') = '')
 			ORDER BY Sequence
-		`, microflowQualifiedName, nested)
+		`
+
+// ActivitiesIn returns an iterator over the activities of a flow, in pre-order
+// (a loop, then its body). With nested=false only the top level is returned:
+// the default of activities_for(), so the bundled rules keep their counts.
+//
+// Every column the catalog added after the table's first version goes through
+// COALESCE, so a row written without it scans as the zero value rather than
+// failing the whole query.
+func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool) iter.Seq[Activity] {
+	return func(yield func(Activity) bool) {
+		rows, err := ctx.db.Query(activitiesInQuery, microflowQualifiedName, nested)
 		if err != nil {
 			ctx.recordQueryError("ActivitiesFor", err)
 			return
@@ -1622,7 +1739,7 @@ func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool)
 			var a Activity
 			var name, caption, actionType, entityRef sql.NullString
 			var serviceRef, actionRef sql.NullString
-			var useRequestTimeout, autoCaption, withEvents int
+			var useRequestTimeout, autoCaption, withEvents, usesReturn int
 			err := rows.Scan(&a.ID, &name, &caption, &a.ActivityType, &actionType,
 				&a.MicroflowID, &a.MicroflowQualifiedName, &a.ModuleName, &entityRef,
 				&serviceRef, &actionRef,
@@ -1634,6 +1751,7 @@ func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool)
 				&a.LogLevel, &a.LogNodeExpression, &a.LogMessage,
 				&a.CommitType, &withEvents, &a.RetrieveSource,
 				&a.QueueRef,
+				&a.OutputVariable, &usesReturn, &a.InputVariable, &a.BackgroundColor, &a.ReturnValue,
 				&a.X, &a.Y, &a.Width, &a.Height)
 			if err != nil {
 				ctx.recordQueryError("ActivitiesFor (row scan)", err)
@@ -1648,6 +1766,7 @@ func (ctx *LintContext) ActivitiesIn(microflowQualifiedName string, nested bool)
 			a.UseRequestTimeout = useRequestTimeout != 0
 			a.AutoGenerateCaption = autoCaption != 0
 			a.WithEvents = withEvents != 0
+			a.UsesReturnValue = usesReturn != 0
 
 			if !yield(a) {
 				return
@@ -2042,6 +2161,44 @@ const systemModuleID = "00000000-0000-0000-0000-000000000001"
 // actually owns: not downloaded from the Marketplace, and not System.
 //
 // `alias` is the modules-table alias to test.
+// ResolvableNames yields every qualified name that resolves to an entity, an
+// attribute (Module.Entity.Attribute), a microflow or nanoflow, a page, an
+// enumeration, a snippet or a constant — in EVERY module, the System module
+// and Marketplace modules included, and whatever document filter is active.
+//
+// The rule iterators (Entities, Microflows, …) leave those out, because a rule
+// reports only what the user owns. A rule that asks whether a name EXISTS must
+// not: MPR018 resolved literals against the iterators and reported a
+// Marketplace module's entity as resolving to nothing (ako/mxcli#3001).
+func (ctx *LintContext) ResolvableNames() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		rows, err := ctx.db.Query(`
+			SELECT QualifiedName FROM entities
+			UNION ALL SELECT EntityQualifiedName || '.' || Name FROM attributes
+			UNION ALL SELECT QualifiedName FROM microflows
+			UNION ALL SELECT QualifiedName FROM pages
+			UNION ALL SELECT QualifiedName FROM enumerations
+			UNION ALL SELECT QualifiedName FROM snippets
+			UNION ALL SELECT QualifiedName FROM constants
+		`)
+		if err != nil {
+			ctx.recordQueryError("ResolvableNames", err)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var qn sql.NullString
+			if err := rows.Scan(&qn); err != nil {
+				ctx.recordQueryError("ResolvableNames (row scan)", err)
+				continue
+			}
+			if qn.Valid && qn.String != "" && !yield(qn.String) {
+				return
+			}
+		}
+	}
+}
+
 func notPlatformModule(alias string) string {
 	return fmt.Sprintf(
 		`COALESCE(%[1]s.Source, '') = '' AND COALESCE(%[1]s.Id, '') <> '%[2]s'`,

@@ -10,6 +10,7 @@ import (
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	mdlerrors "github.com/mendixlabs/mxcli/mdl/errors"
 	"github.com/mendixlabs/mxcli/mdl/types"
+	"github.com/mendixlabs/mxcli/mdl/xpathrefs"
 	"github.com/mendixlabs/mxcli/model"
 	"github.com/mendixlabs/mxcli/sdk/domainmodel"
 )
@@ -41,6 +42,16 @@ func execRename(ctx *ExecContext, s *ast.RenameStmt) error {
 		return execRenameDocument(ctx, s, "workflow")
 	case "javaaction":
 		return execRenameJavaAction(ctx, s)
+	// A mapping activity names its mapping, and a mapping (and a published or
+	// consumed REST operation) names its JSON structure, by qualified name, so
+	// the document rename plus reference sweep covers them as it covers a
+	// microflow (ako/mxcli#2604).
+	case "importmapping":
+		return execRenameDocument(ctx, s, "importmapping")
+	case "exportmapping":
+		return execRenameDocument(ctx, s, "exportmapping")
+	case "jsonstructure":
+		return execRenameDocument(ctx, s, "jsonstructure")
 	case "module":
 		return execRenameModule(ctx, s)
 	default:
@@ -50,6 +61,9 @@ func execRename(ctx *ExecContext, s *ast.RenameStmt) error {
 
 // execRenameEntity renames an entity and updates all BY_NAME references.
 func execRenameEntity(ctx *ExecContext, s *ast.RenameStmt) error {
+	if err := refuseReservedEntityName(s); err != nil {
+		return err
+	}
 	// Find the entity
 	module, err := findModule(ctx, s.Name.Module)
 	if err != nil {
@@ -85,13 +99,25 @@ func execRenameEntity(ctx *ExecContext, s *ast.RenameStmt) error {
 	if err != nil {
 		return mdlerrors.NewBackend("scan references", err)
 	}
+	// The sweep replaces whole strings; an XPath path walks to the entity as one
+	// step among others — `[M.Order_Customer/M.Customer/Name = 'Acme']` — and kept
+	// the old name: CE1613 at the retrieve (ako/mxcli#3187). The same token-wise
+	// pass `rename association` runs (#3056).
+	inline, err := xpathrefs.RenameQualifiedName(ctx.Backend, oldQualifiedName, newQualifiedName, s.DryRun)
+	if err != nil {
+		return mdlerrors.NewBackend("rewrite XPath and expression uses", err)
+	}
 
 	if s.DryRun {
 		printRenameReport(ctx, oldQualifiedName, newQualifiedName, hits)
+		if inline.Strings > 0 {
+			fmt.Fprintf(ctx.Output, "Would update %d XPath constraint(s) and expression(s) in %d document(s)\n",
+				inline.Strings, inline.Units)
+		}
 		return nil
 	}
 
-	// Re-read the domain model: the sweep above rewrote the raw unit, and the
+	// Re-read the domain model: the sweeps above rewrote the raw unit, and the
 	// semantic model read before it is stale wherever the sweep reached into this
 	// module — a same-module `extends Module.Old`, for one. Persisting the stale
 	// copy put every one of those names back (ako/mxcli#817).
@@ -136,6 +162,10 @@ func execRenameEntity(ctx *ExecContext, s *ast.RenameStmt) error {
 	fmt.Fprintf(ctx.Output, "Renamed entity: %s → %s\n", oldQualifiedName, newQualifiedName)
 	if len(hits) > 0 {
 		fmt.Fprintf(ctx.Output, "Updated %d reference(s) in %d document(s)\n", totalRefCount(hits), len(hits))
+	}
+	if inline.Strings > 0 {
+		fmt.Fprintf(ctx.Output, "Updated %d XPath constraint(s) and expression(s) in %d document(s)\n",
+			inline.Strings, inline.Units)
 	}
 	return nil
 }
@@ -337,13 +367,50 @@ func execRenameDocument(ctx *ExecContext, s *ast.RenameStmt, docType string) err
 				collision = true
 			}
 		}
+	case "importmapping":
+		ims, _ := ctx.Backend.ListImportMappings()
+		for _, im := range ims {
+			if h.GetModuleName(h.FindModuleID(im.ContainerID)) != s.Name.Module {
+				continue
+			}
+			if im.Name == s.Name.Name {
+				docID = im.ID
+			} else if im.Name == s.NewName {
+				collision = true
+			}
+		}
+	case "exportmapping":
+		ems, _ := ctx.Backend.ListExportMappings()
+		for _, em := range ems {
+			if h.GetModuleName(h.FindModuleID(em.ContainerID)) != s.Name.Module {
+				continue
+			}
+			if em.Name == s.Name.Name {
+				docID = em.ID
+			} else if em.Name == s.NewName {
+				collision = true
+			}
+		}
+	case "jsonstructure":
+		jss, _ := ctx.Backend.ListJsonStructures()
+		for _, js := range jss {
+			if h.GetModuleName(h.FindModuleID(js.ContainerID)) != s.Name.Module {
+				continue
+			}
+			if js.Name == s.Name.Name {
+				docID = js.ID
+			} else if js.Name == s.NewName {
+				collision = true
+			}
+		}
 	}
+	label := renameDocLabel(docType)
 
 	if docID == "" {
-		return mdlerrors.NewNotFound(s.ObjectType, oldQualifiedName)
+		return mdlerrors.NewNotFound(label, oldQualifiedName)
 	}
 	if collision {
-		return mdlerrors.NewValidationf("%s %s already exists in module %s", docType, s.NewName, s.Name.Module)
+		return mdlerrors.NewValidationf("%s %s already exists in module %s", label, s.NewName, s.Name.Module)
 	}
 
 	// The document's own Name is a simple name, which the reference sweep below
@@ -352,7 +419,7 @@ func execRenameDocument(ctx *ExecContext, s *ast.RenameStmt, docType string) err
 	// carries.
 	if !s.DryRun {
 		if err := ctx.Backend.RenameDocument(docID, s.Name.Name, s.NewName); err != nil {
-			return mdlerrors.NewBackend(fmt.Sprintf("rename %s", docType), err)
+			return mdlerrors.NewBackend(fmt.Sprintf("rename %s", label), err)
 		}
 	}
 
@@ -361,18 +428,54 @@ func execRenameDocument(ctx *ExecContext, s *ast.RenameStmt, docType string) err
 		return mdlerrors.NewBackend("scan references", err)
 	}
 
+	// A flow named by a string literal — `call java action M.JA_Invoke(FlowName
+	// = 'M.SUB_Target')`, invoked dynamically — is a by_name reference in the
+	// catalog, but the sweep above replaces whole strings and the expression is
+	// the literal with its quotes, so the call kept the old name and failed at
+	// runtime (the remainder of ako/mxcli#3259). Only a literal that is exactly
+	// the qualified name is rewritten.
+	var literals xpathrefs.QualifiedRenameResult
+	if docType == "microflow" || docType == "nanoflow" {
+		literals, err = xpathrefs.RenameQualifiedLiteral(ctx.Backend, oldQualifiedName, newQualifiedName, s.DryRun)
+		if err != nil {
+			return mdlerrors.NewBackend("rewrite string literals naming the "+label, err)
+		}
+	}
+
 	if s.DryRun {
 		printRenameReport(ctx, oldQualifiedName, newQualifiedName, hits)
+		if literals.Strings > 0 {
+			fmt.Fprintf(ctx.Output, "Would update %d string literal(s) naming it in %d document(s)\n",
+				literals.Strings, literals.Units)
+		}
 		return nil
 	}
 
 	invalidateHierarchy(ctx)
 
-	fmt.Fprintf(ctx.Output, "Renamed %s: %s → %s\n", docType, oldQualifiedName, newQualifiedName)
+	fmt.Fprintf(ctx.Output, "Renamed %s: %s → %s\n", label, oldQualifiedName, newQualifiedName)
 	if len(hits) > 0 {
 		fmt.Fprintf(ctx.Output, "Updated %d reference(s) in %d document(s)\n", totalRefCount(hits), len(hits))
 	}
+	if literals.Strings > 0 {
+		fmt.Fprintf(ctx.Output, "Updated %d string literal(s) naming it in %d document(s)\n",
+			literals.Strings, literals.Units)
+	}
 	return nil
+}
+
+// renameDocLabel is the document kind as a message spells it: the RENAME
+// target's keywords, so "importmapping" reads "import mapping".
+func renameDocLabel(docType string) string {
+	switch docType {
+	case "importmapping":
+		return "import mapping"
+	case "exportmapping":
+		return "export mapping"
+	case "jsonstructure":
+		return "JSON structure"
+	}
+	return docType
 }
 
 // execRenameEnumeration renames an enumeration and updates all references.
@@ -500,13 +603,24 @@ func execRenameAssociation(ctx *ExecContext, s *ast.RenameStmt) error {
 	if err != nil {
 		return mdlerrors.NewBackend("scan references", err)
 	}
+	// The sweep replaces whole strings; an XPath constraint or an expression
+	// holds the association as one token among others (ako/mxcli#3056).
+	inline, err := xpathrefs.RenameQualifiedName(ctx.Backend, oldQualifiedName, newQualifiedName, s.DryRun)
+	if err != nil {
+		return mdlerrors.NewBackend("rewrite XPath and expression uses", err)
+	}
 
 	if s.DryRun {
 		printRenameReport(ctx, oldQualifiedName, newQualifiedName, hits)
+		if inline.Strings > 0 {
+			fmt.Fprintf(ctx.Output, "Would update %d XPath constraint(s) and expression(s) in %d document(s)\n",
+				inline.Strings, inline.Units)
+		}
 		return nil
 	}
 
-	// Re-read after the sweep, for the same reason as execRenameEntity (#817).
+	// Re-read after the sweeps, for the same reason as execRenameEntity (#817):
+	// an access rule's XPath lives in this very unit.
 	dm, err = ctx.Backend.GetDomainModel(module.ID)
 	if err != nil {
 		return mdlerrors.NewBackend("re-read domain model", err)
@@ -542,6 +656,10 @@ func execRenameAssociation(ctx *ExecContext, s *ast.RenameStmt) error {
 	fmt.Fprintf(ctx.Output, "Renamed association: %s → %s\n", oldQualifiedName, newQualifiedName)
 	if len(hits) > 0 {
 		fmt.Fprintf(ctx.Output, "Updated %d reference(s) in %d document(s)\n", totalRefCount(hits), len(hits))
+	}
+	if inline.Strings > 0 {
+		fmt.Fprintf(ctx.Output, "Updated %d XPath constraint(s) and expression(s) in %d document(s)\n",
+			inline.Strings, inline.Units)
 	}
 	return nil
 }

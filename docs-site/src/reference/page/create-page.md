@@ -51,6 +51,7 @@ The widget tree inside `{ ... }` defines the page content. Widgets are nested hi
 | `LAYOUTGRID` | Responsive grid container | `Class`, `Style`, `Width` (`FullWidth` default, `FixedWidth`) |
 | `ROW` | Grid row | `Class` |
 | `COLUMN` | Grid column | `Class` |
+| `TABLE` | Classic layout table (`Forms$Table`) of `row { cell { … } }` | `ColumnWidths` (`[20, 80]`), `WidthUnit` (`Weight` default, `Pixels`), `Class`, `Style`; a `cell` takes `Header`, `RowSpan`, `ColSpan` |
 | `CONTAINER` | Generic div container | `Class`, `Style`, `DesignProperties` |
 | `CUSTOMCONTAINER` | Custom container widget | `Class`, `Style` |
 
@@ -67,11 +68,11 @@ The widget tree inside `{ ... }` defines the page content. Widgets are nested hi
 
 | Widget | Description | Key Properties |
 |--------|-------------|----------------|
-| `TEXTBOX` | Single-line text input | `Label`, `Attribute`, `Password`, `OnChange`, `OnEnter`, `OnLeave`, `OnEnterKeyPress` (an action run when the user presses Enter in the box; the stored name `OnEnterKeyPressAction` is accepted too), `SubmitBehaviour` (`OnEndEditing` default, `WhileEditing`), `SubmitOnInputDelay` (ms, default 300), `KeyboardType` (the keyboard a native app opens: `Default`, `NumberPad`, `DecimalPad`, `EmailAddress`, `PhonePad`, `URL`) |
-| `TEXTAREA` | Multi-line text input | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave`, `SubmitBehaviour`, `SubmitOnInputDelay` |
+| `TEXTBOX` | Single-line text input | `Label`, `Attribute`, `Password`, `OnChange`, `OnEnter`, `OnLeave`, `OnEnterKeyPress` (an action run when the user presses Enter in the box; the stored name `OnEnterKeyPressAction` is accepted too), `SubmitBehaviour` (`OnEndEditing` default, `WhileEditing`), `SubmitOnInputDelay` (ms, default 300), `KeyboardType` (the keyboard a native app opens: `Default`, `NumberPad`, `DecimalPad`, `EmailAddress`, `PhonePad`, `URL`), `AriaRequired` (`true` marks the input required to assistive technology), `Autocomplete` (`false` turns browser autocomplete off), `AutocompletePurpose` (the HTML autocomplete token: `On` default, `Off`, `PostalCode`, `Email`, `StreetAddressLine1`, … — Studio Pro's "Autocomplete purpose" list) |
+| `TEXTAREA` | Multi-line text input | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave`, `SubmitBehaviour`, `SubmitOnInputDelay`, `AriaRequired` |
 | `CHECKBOX` | Boolean toggle | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave` |
-| `RADIOBUTTONS` | Radio button group | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave` |
-| `DATEPICKER` | Date/time selector | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave` |
+| `RADIOBUTTONS` | Radio button group | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave`, `AriaRequired` |
+| `DATEPICKER` | Date/time selector | `Label`, `Attribute`, `OnChange`, `OnEnter`, `OnLeave`, `AriaRequired` |
 | `COMBOBOX` | Dropdown selector | `Label`, `Attribute`; association mode adds `DataSource`, `CaptionAttribute`; database mode `optionsSourceDatabaseDataSource`, `CaptionAttribute`, `optionsSourceDatabaseValueAttribute`; custom content as the mode's body block (`optionssourceassociationcustomcontent { … }`, `optionssourcedatabasecustomcontent { … }`) |
 | `FILEMANAGER` | File upload/download, inside a data view on a `System.FileDocument` specialization | `Label`, `Type` (`Upload`, `Download`, `Both` default), `MaxFileSize` (MB, default 5), `AllowedExtensions`, `ShowFileInBrowser` |
 
@@ -109,6 +110,7 @@ The `DataSource` property determines how a data widget obtains its data:
 | DataSource | Syntax | Description |
 |------------|--------|-------------|
 | Parameter | `DataSource: $ParamName` | Binds to a page parameter or enclosing data view |
+| Enclosing object | `DataSource: $currentObject` | On a data view inside a list view, data view or gallery: the row or object of that container (Studio Pro's context source) |
 | Database | `DataSource: DATABASE Module.Entity` | Retrieves from database |
 | Selection | `DataSource: SELECTION widgetName` | Listens to selection on another widget |
 | Microflow | `DataSource: MICROFLOW Module.MFName` | Calls a microflow for data. Takes `with (FormValidations: All\|Widget\|None)` like a microflow action (default `All`); no other setting |
@@ -281,6 +283,7 @@ These properties are available on most widget types:
 | `Class` | CSS class names | `Class: 'card mx-spacing-top-large'` |
 | `Style` | Inline CSS | `Style: 'padding: 16px;'` |
 | `DynamicClasses` | Runtime-computed CSS classes (expression; stacks on `Class`) | `DynamicClasses: if $currentObject/IsActive then 'is-active' else ''` |
+| `TabIndex` | Keyboard tab order of a built-in widget; `0` (the default) follows document order | `TabIndex: 2` |
 | `Editable` | Edit control: `Always`, `Never`, or a condition expression (bare or quoted) | `Editable: NEVER` or `Editable: $currentObject/Locked = false` |
 | `Visible` | Visibility expression | `Visible: '$showField'` |
 | `DesignProperties` | Atlas design properties | `DesignProperties: ('Spacing top': 'Large')` |
@@ -309,7 +312,12 @@ Studio Pro stores for these bindings.
 :   The qualified name of the page (`Module.PageName`). The module must already exist.
 
 `Params: ( ... )`
-:   Optional page parameters. Each parameter has a `$`-prefixed name and an entity type.
+:   Optional page parameters. Each parameter has a `$`-prefixed name and a type:
+    an entity (`Module.Entity`), a primitive (`String`, `Integer`, `Long`,
+    `Decimal`, `Boolean`, `DateTime`), or an enumeration
+    (`Enumeration(Module.Enum)` — the explicit spelling; a bare `Module.Name`
+    is read as an entity). An input binds a primitive or enumeration parameter
+    directly: `radiobuttons rb (Attribute: $Status)`.
 
 `Title: 'title'`
 :   The display title of the page. Required.

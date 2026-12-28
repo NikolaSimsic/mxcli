@@ -78,6 +78,21 @@ var continueUnsupportedOn = map[string]string{
 	"remove":         "Change list activity",
 	"cast":           "Cast object activity",
 	"show home page": "Show home page action activity",
+	// ako/mxcli#2534, measured on 10.24.11, 11.12.6 and 11.16.1, one project
+	// each: continue is CE6035; no clause and both custom handlers build.
+	"send rest request": "Send REST request activity",
+	// Measured on 11.16.1 (ako/TestApp): continue is CE6035 on each metrics
+	// activity; no clause and a custom handler with or without rollback build.
+	"increment counter": "Increment Counter / Counter activity",
+	"set gauge":         "Gauge activity",
+	// ako/mxcli#2703, measured on 11.17.0, one microflow per mode with both
+	// actions: continue is CE6035 on each; no clause, rollback and a custom
+	// handler with or without rollback build.
+	"generate jump to options": "Generate jump-to options activity",
+	"apply jump to option":     "Apply jump-to option activity",
+	// ako/mxcli#3230, measured on 11.18.0 (ako/TestApp): continue is CE6035;
+	// no clause builds.
+	"get authentication data": "Get Authentication Data activity",
 }
 
 // checkErrorHandlingContinueSupported reports `ON ERROR CONTINUE` on a statement
@@ -157,6 +172,18 @@ func continueUnsupportedStatement(stmt ast.MicroflowStatement) (keyword, activit
 		keyword = "cast"
 	case *ast.ShowHomePageStmt:
 		keyword = "show home page"
+	case *ast.SendRestRequestStmt:
+		keyword = "send rest request"
+	case *ast.IncrementCounterStmt:
+		keyword = "increment counter"
+	case *ast.SetGaugeStmt:
+		keyword = "set gauge"
+	case *ast.GenerateJumpToOptionsStmt:
+		keyword = "generate jump to options"
+	case *ast.GetAuthenticationDataStmt:
+		keyword = "get authentication data"
+	case *ast.ApplyJumpToOptionStmt:
+		keyword = "apply jump to option"
 	case *ast.ExternalObjectStmt:
 		keyword = "send external object"
 		if s.Delete {

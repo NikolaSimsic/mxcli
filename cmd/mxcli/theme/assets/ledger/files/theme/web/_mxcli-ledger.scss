@@ -35,6 +35,7 @@ $mxcli-theme-variant: {{VARIANT}} !default;
   --mxt-ink-muted: #a69c8d;
   --mxt-ink-faint: #7a7164;
   --mxt-line: #35302a;
+  --mxt-line-field: #787064;
 
   --mxt-rail: #12110f;
   --mxt-rail-line: #2a2621;
@@ -133,6 +134,22 @@ $mxcli-ledger-scoped: {{SCOPED}} !default;
   #{$mxcli-ledger-scope} {
     @include mxcli-ledger-dark;
     @include mxcli-atlas-map;
+  }
+}
+
+// Mendix's own _theme-dark.scss declares the Atlas variables on :root.theme-dark,
+// specificity (0,2,0). This theme's scope is a bare :root (0,1,0) when it is
+// the only one installed, so without this block a theme-dark class on <html> —
+// a switcher, or `report ui`'s dark pass — repaints the app in stock Mendix
+// blue whatever the variant (ako/mxcli#2837). Restating the Atlas map on the
+// same selector, after that import, takes it back (`auto` already does, with
+// its dark block); the --mxt-* tokens it reads
+// are whichever palette the variant made live.
+@if $mxcli-theme-variant != auto {
+  #{$mxcli-ledger-scope} {
+    &.theme-dark {
+      @include mxcli-atlas-map;
+    }
   }
 }
 

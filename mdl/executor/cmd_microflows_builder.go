@@ -59,14 +59,19 @@ type flowBuilder struct {
 	// could not previously express (#1077). Scoped to this flow build; labels
 	// are not stored in the model.
 	annotationsByLabel map[string]*microflows.Annotation
-	posX               int
-	posY               int
-	baseY              int // Base Y position (for returning after ELSE branches)
-	spacing            int
-	returnValue        string // Return value expression for RETURN statement (used by buildFlowGraph final EndEvent)
-	returnType         *ast.MicroflowReturnType
-	endsWithReturn     bool     // True if the flow already ends with EndEvent(s) from RETURN statements
-	lastReturnEndID    model.ID // Last explicit RETURN EndEvent, used as a fallback error-handler target
+	// noteLinks are the `link:` lines notes declare, resolved once the whole
+	// flow is built (resolveNoteLinks), so a link may name a note declared
+	// further down. Shared by reference with loop-body builders, as the note
+	// registry is (ako/mxcli#2670).
+	noteLinks       *[]pendingNoteLink
+	posX            int
+	posY            int
+	baseY           int // Base Y position (for returning after ELSE branches)
+	spacing         int
+	returnValue     string // Return value expression for RETURN statement (used by buildFlowGraph final EndEvent)
+	returnType      *ast.MicroflowReturnType
+	endsWithReturn  bool     // True if the flow already ends with EndEvent(s) from RETURN statements
+	lastReturnEndID model.ID // Last explicit RETURN EndEvent, used as a fallback error-handler target
 	// returnEndIDs are the end events RETURN statements drew, and
 	// fallThroughEndID the one the builder adds where the body falls through
 	// to its end. A spliced fragment keeps the first as new ends of the flow
@@ -97,14 +102,7 @@ type flowBuilder struct {
 	// default, which is the layout mxcli has always drawn.
 	layout              *flowLayout
 	nextConnectionPoint model.ID // For compound statements: the exit point differs from entry point
-	// incomingRedirect, when set, instructs the next enclosing flow emission to
-	// terminate at this merge/activity ID instead of the most recently emitted
-	// activity. Used by retry-loop error handlers (where a merge is inserted
-	// before the source activity so the normal inbound flow enters the merge
-	// and the error-handler tail loops back to the same merge). Cleared after
-	// the outer loop consumes it for the next flow.
-	incomingRedirect model.ID
-	nextFlowCase     string // If set, next connecting flow uses this case value (for merge-less splits)
+	nextFlowCase        string   // If set, next connecting flow uses this case value (for merge-less splits)
 	// nextFlowAnchor carries the branch-specific FlowAnchors that should be
 	// applied to the flow created by the NEXT iteration of buildFlowGraph.
 	// Used by guard-pattern IFs (where one branch returns and the other
@@ -126,6 +124,9 @@ type flowBuilder struct {
 	// written on, applied to that activity's outgoing flows by applyFlowCurves
 	// once the graph is complete. (#884)
 	curveByOrigin map[model.ID]*ast.FlowCurve
+	// outcomeCurves holds an IF's per-outcome @curve(true: …, false: …), keyed
+	// by the split, then by "true"/"false" (ako/mxcli#2592).
+	outcomeCurves map[model.ID]map[string]*ast.FlowCurve
 	// startPosition is the StartEvent position read off the microflow being
 	// REPLACED, carried over so a hand-laid-out start survives the rebuild. The
 	// start has no MDL statement to annotate and DESCRIBE cannot emit it, so
@@ -158,6 +159,7 @@ type flowBuilder struct {
 	nanoflowsCacheLoaded  bool
 	manualLoopBackTarget  model.ID
 	isNanoflow            bool // true when building a nanoflow — default error handling is "" not "Rollback"
+	isTestflow            bool // true when building a testflow — the one document an assert may be in (MDL-ASSERT01)
 	// self is the flow the statement creates. A call to it resolves to the
 	// statement itself, not the project: on a first create the document does
 	// not exist yet, so a recursive flow was refused "not found" (#843).
@@ -253,6 +255,7 @@ func (fb *flowBuilder) nestedBuilder(x, y int) *flowBuilder {
 		hierarchy:    fb.hierarchy,
 		restServices: fb.restServices, // for parameter classification
 		isNanoflow:   fb.isNanoflow,
+		isTestflow:   fb.isTestflow, // an assert in a testflow's loop is still in the testflow
 		self:         fb.self,
 		scriptFlows:  fb.scriptFlows,
 		// The note registry, so a note declared outside the body and
@@ -269,6 +272,7 @@ func (fb *flowBuilder) nestedBuilder(x, y int) *flowBuilder {
 		// ships for an ordinary loop-body note, whose flow is hoisted to the
 		// parent. (#1077)
 		annotationsByLabel: fb.annotationsByLabel,
+		noteLinks:          fb.sharedNoteLinks(),
 		storedNotes:        fb.storedNotes,
 		// A body of a spliced fragment is spliced too (ako/mxcli#1769).
 		qualifiedMembersOnly: fb.qualifiedMembersOnly,
@@ -324,6 +328,13 @@ func (fb *flowBuilder) GetErrors() []string {
 
 func (fb *flowBuilder) hasDeclaredReturnValue() bool {
 	return fb.returnType != nil && fb.returnType.Type.Kind != ast.TypeVoid
+}
+
+// isDeclaredReturnVariable reports whether name is the flow's `returns … as
+// $Name` variable.
+func (fb *flowBuilder) isDeclaredReturnVariable(name string) bool {
+	return fb.hasDeclaredReturnValue() && fb.returnType.Variable != "" &&
+		strings.TrimPrefix(fb.returnType.Variable, "$") == strings.TrimPrefix(name, "$")
 }
 
 // addUndeclaredSetError reports `set $X = …` on a variable that is not

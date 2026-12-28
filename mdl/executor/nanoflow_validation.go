@@ -71,6 +71,8 @@ func checkDisallowedNanoflowAction(stmt ast.MicroflowStatement) string {
 		return "database queries are not allowed in nanoflows"
 	case *ast.CallExternalActionStmt:
 		return "external action calls are not allowed in nanoflows"
+	case *ast.CallMLModelStmt:
+		return "ML model calls are not allowed in nanoflows"
 	case *ast.ShowHomePageStmt:
 		return "SHOW HOME PAGE is not allowed in nanoflows"
 	case *ast.RestCallStmt:
@@ -85,11 +87,17 @@ func checkDisallowedNanoflowAction(stmt ast.MicroflowStatement) string {
 		return "export mapping is not allowed in nanoflows"
 	case *ast.TransformJsonStmt:
 		return "JSON transformation is not allowed in nanoflows"
+	case *ast.GetAuthenticationDataStmt:
+		// It reads credentials from server-side constants. Not measured in a
+		// nanoflow; refused rather than written for mxbuild to judge.
+		return "GET AUTHENTICATION DATA is not allowed in nanoflows — it reads server-side credentials"
 	// Workflow actions — all server-side only
 	case *ast.CallWorkflowStmt,
 		*ast.GetWorkflowDataStmt,
 		*ast.GetWorkflowsStmt,
 		*ast.GetWorkflowActivityRecordsStmt,
+		*ast.GenerateJumpToOptionsStmt,
+		*ast.ApplyJumpToOptionStmt,
 		*ast.WorkflowOperationStmt,
 		*ast.SetTaskOutcomeStmt,
 		*ast.OpenUserTaskStmt,
@@ -100,6 +108,10 @@ func checkDisallowedNanoflowAction(stmt ast.MicroflowStatement) string {
 		return "workflow actions are not allowed in nanoflows"
 	case *ast.DownloadFileStmt:
 		return "file downloads are not allowed in nanoflows"
+	case *ast.AssertStmt:
+		return "assert is a testflow activity — use `create testflow` (Studio Pro refuses it outside a testflow, CE0009)"
+	case *ast.IncrementCounterStmt, *ast.SetGaugeStmt:
+		return "metrics activities are not allowed in nanoflows — metrics are reported by the runtime (Studio Pro: \"This activity can only be used in microflows\")"
 	}
 	return ""
 }

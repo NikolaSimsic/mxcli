@@ -8,6 +8,7 @@ import (
 	"github.com/mendixlabs/mxcli/mdl/types"
 	"github.com/mendixlabs/mxcli/model"
 	"github.com/mendixlabs/mxcli/sdk/microflows"
+	"strings"
 )
 
 // convertErrorHandlingType converts AST error handling type to SDK error handling type.
@@ -149,15 +150,11 @@ func (fb *flowBuilder) finishCustomErrorHandler(activityID model.ID, activityX i
 		fb.rejoinMergeAt[activityID] = ann.Merge
 	}
 	if len(eh.Body) > 0 {
-		// Retry-loop pattern: error body ends with an IF whose non-terminating
-		// branch should loop back to the source activity (Studio Pro authors
-		// this as a merge placed before the source, with the handler tail
-		// returning to that merge). MDL cannot express the loop-back directly,
-		// so we detect the shape and wire the topology ourselves.
-		if isRetryLoopErrorHandler(eh.Body) {
-			fb.buildRetryLoopErrorHandler(activityID, activityX, eh.Body)
-			return
-		}
+		// A handler that does not end in RETURN/RAISE ERROR rejoins after the
+		// activity, whatever its last statement is. An IF with one terminating
+		// branch used to be wired as an implicit retry loop back in front of
+		// the activity (#507), which nothing in the source asked for; a retry
+		// is written with `merge`/`join` (ako/mxcli#2733).
 		mergeID := fb.addErrorHandlerFlow(activityID, activityX, eh.Body)
 		if mergeID.id != "" {
 			fb.rejoinAfterRow(eh, activityID, activityX)
@@ -166,99 +163,6 @@ func (fb *flowBuilder) finishCustomErrorHandler(activityID model.ID, activityX i
 		return
 	}
 	fb.registerEmptyCustomErrorHandlerWithSkip(activityID, eh, outputVar)
-}
-
-// isRetryLoopErrorHandler reports whether the error-handler body looks like
-// a retry loop: the last statement is an IF whose else branch terminates
-// (via RAISE ERROR or RETURN) and whose then branch continues. That shape
-// mirrors the Studio Pro retry pattern where the non-terminating branch
-// loops back to the source activity to re-attempt it.
-func isRetryLoopErrorHandler(body []ast.MicroflowStatement) bool {
-	if len(body) == 0 {
-		return false
-	}
-	ifStmt, ok := body[len(body)-1].(*ast.IfStmt)
-	if !ok {
-		return false
-	}
-	if len(ifStmt.ThenBody) == 0 || len(ifStmt.ElseBody) == 0 {
-		return false
-	}
-	thenTerminates := bodyTerminates(ifStmt.ThenBody)
-	elseTerminates := bodyTerminates(ifStmt.ElseBody)
-	// Exactly one branch must terminate (the "error" branch) and one must
-	// continue (the "retry" branch). If both or neither terminate, the shape
-	// is some other IF and the standard merge-forward path still applies.
-	return thenTerminates != elseTerminates
-}
-
-// bodyTerminates reports whether a statement body ends with a terminator
-// (RAISE ERROR, RETURN, or nested IF where every branch terminates).
-func bodyTerminates(body []ast.MicroflowStatement) bool {
-	if len(body) == 0 {
-		return false
-	}
-	last := body[len(body)-1]
-	switch s := last.(type) {
-	case *ast.RaiseErrorStmt:
-		return true
-	case *ast.ReturnStmt:
-		return true
-	case *ast.IfStmt:
-		if len(s.ElseBody) == 0 {
-			return false
-		}
-		return bodyTerminates(s.ThenBody) && bodyTerminates(s.ElseBody)
-	}
-	return false
-}
-
-// buildRetryLoopErrorHandler wires a retry-loop topology for an error handler
-// whose body ends with a terminating/continuing IF. The non-terminating
-// branch's tail loops back to a new merge placed before the source activity;
-// the merge then feeds into the source. The outer loop consumes
-// fb.incomingRedirect so the normal inbound flow also terminates at the
-// merge instead of directly at the source.
-func (fb *flowBuilder) buildRetryLoopErrorHandler(sourceActivityID model.ID, sourceX int, errorBody []ast.MicroflowStatement) {
-	// Build the handler activities with tracking of where the non-terminating
-	// branch's tail ends up. We reuse addErrorHandlerFlow; it returns the tail
-	// that would have forwarded to the next main-path activity. For a retry
-	// loop, that tail is the continue-branch exit of the trailing IF.
-	tail := fb.addErrorHandlerFlow(sourceActivityID, sourceX, errorBody)
-	if tail.id == "" {
-		// The handler terminates unexpectedly — nothing to loop back.
-		return
-	}
-
-	// Insert a merge just left of the source activity, on the main flow row.
-	merge := &microflows.ExclusiveMerge{
-		BaseMicroflowObject: microflows.BaseMicroflowObject{
-			BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
-			Position:    model.Point{X: sourceX - fb.spacing/2, Y: fb.baseY},
-			Size:        model.Size{Width: MergeSize, Height: MergeSize},
-		},
-	}
-	fb.objects = append(fb.objects, merge)
-
-	// Merge -> source (normal flow into the REST/microflow call)
-	fb.flows = append(fb.flows, newHorizontalFlow(merge.ID, sourceActivityID))
-
-	// Handler tail -> merge (loop-back). Authored Studio Pro flows mark this
-	// edge as a normal SequenceFlow (not IsErrorHandler) — the error flow
-	// marker only applies to the SOURCE → first-handler-activity edge, which
-	// addErrorHandlerFlow already emitted. Using a plain horizontal flow here
-	// avoids triggering spurious CE0136/CE0019 diagnostics that fire when a
-	// retrieve's start variable is deemed to flow through an error edge.
-	loopFlow := newHorizontalFlow(tail.id, merge.ID)
-	if tail.caseValue != "" {
-		applyDeferredFlowCase(loopFlow, tail.caseValue, tail.flowAnchor)
-	} else if tail.flowAnchor != nil {
-		applyDeferredFlowCase(loopFlow, "", tail.flowAnchor)
-	}
-	fb.flows = append(fb.flows, loopFlow)
-
-	// Next inbound normal flow must terminate at the merge, not at the source.
-	fb.incomingRedirect = merge.ID
 }
 
 func (fb *flowBuilder) registerEmptyCustomErrorHandlerWithSkip(activityID model.ID, eh *ast.ErrorHandlingClause, skipVar string) {
@@ -425,10 +329,17 @@ func (fb *flowBuilder) settleBranchFlow(originID, destinationID model.ID, stmt a
 	})
 }
 
-func (fb *flowBuilder) addPendingErrorHandlerFlowForStatement(originID, destinationID model.ID, stmt ast.MicroflowStatement, futureReferencesSkipVar ...bool) {
-	futureReferences := len(futureReferencesSkipVar) > 0 && futureReferencesSkipVar[0]
+// addPendingErrorHandlerFlowForStatement settles the pending rejoins on the
+// flow from originID into stmt. rest is the statements after stmt: a handler
+// is deferred past them only while one reads ITS OWN skip variable. The
+// look-ahead was computed once, for the active handler's variable, and applied
+// to every queued one, so the handler of `$A = call …` rejoined after a later
+// `$B = call …` whose result was read further down, skipping that call on its
+// error path (CE0108, ako/mxcli#2708). settleBranchFlow already did this per
+// handler.
+func (fb *flowBuilder) addPendingErrorHandlerFlowForStatement(originID, destinationID model.ID, stmt ast.MicroflowStatement, rest []ast.MicroflowStatement) {
 	fb.rewritePendingErrorHandlers(func(state pendingErrorHandlerState) pendingErrorHandlerState {
-		return fb.addPendingErrorHandlerFlowForState(state, originID, destinationID, stmt, futureReferences)
+		return fb.addPendingErrorHandlerFlowForState(state, originID, destinationID, stmt, statementsReferenceVar(rest, state.skipVar))
 	})
 }
 
@@ -474,11 +385,14 @@ func (fb *flowBuilder) addPendingErrorHandlerFlowForState(state pendingErrorHand
 	}
 	if state.skipVar != "" {
 		if statementReferencesVar(stmt, state.skipVar) {
-			if !fb.hasDeclaredReturnValue() {
-				if derivedVar := outputDerivedVariable(stmt, state.skipVar); derivedVar != "" {
-					state.skipVar = derivedVar
-				}
-				return state
+			// The skip moves on to a variable computed from the output: it does
+			// not exist on the handler's path either. Not onto the flow's
+			// declared return variable, though, which the final return reads,
+			// so following it would skip the end. Gating on any declared
+			// return value instead left `returns … as $X` flows rejoining
+			// before the reader of `$Row = head $Rows` (ako/mxcli#2696).
+			if derivedVar := outputDerivedVariable(stmt, state.skipVar); derivedVar != "" && !fb.isDeclaredReturnVariable(derivedVar) {
+				state.skipVar = derivedVar
 			}
 			return state
 		}
@@ -749,6 +663,10 @@ func errorHandlerStatementVarRefs(stmt ast.MicroflowStatement) []string {
 		refs = append(refs, callArgumentVarRefs(s.ConnectionArguments)...)
 	case *ast.CallExternalActionStmt:
 		refs = append(refs, callArgumentVarRefs(s.Arguments)...)
+	case *ast.CallMLModelStmt:
+		if s.InputVariable != "" {
+			refs = append(refs, s.InputVariable)
+		}
 	case *ast.RestCallStmt:
 		refs = append(refs, exprVarRefs(s.URL)...)
 		refs = append(refs, templateParamVarRefs(s.URLParams)...)
@@ -767,6 +685,18 @@ func errorHandlerStatementVarRefs(stmt ast.MicroflowStatement) []string {
 			}
 		}
 		refs = append(refs, exprVarRefs(s.Timeout)...)
+	case *ast.AssertStmt:
+		for _, e := range s.Expressions() {
+			refs = append(refs, exprVarRefs(e)...)
+		}
+	case *ast.IncrementCounterStmt:
+		for _, e := range s.Expressions() {
+			refs = append(refs, exprVarRefs(e)...)
+		}
+	case *ast.SetGaugeStmt:
+		for _, e := range s.Expressions() {
+			refs = append(refs, exprVarRefs(e)...)
+		}
 	case *ast.SendEmailStmt:
 		for _, e := range s.Expressions() {
 			refs = append(refs, exprVarRefs(e)...)
@@ -824,18 +754,71 @@ func errorHandlerStatementVarRefs(stmt ast.MicroflowStatement) []string {
 		refs = append(refs, s.Item, s.List)
 	case *ast.ClearListStmt:
 		refs = append(refs, s.List)
+	// The statements below read a variable too; missing here, a handler that
+	// carries on rejoined right before one reading the output its failure
+	// never produced: CE0108 in mx check (ako/mxcli#2696).
+	case *ast.ListOperationStmt:
+		refs = append(refs, s.InputVariable, s.SecondVariable)
+		refs = append(refs, exprVarRefs(s.Condition)...)
+	case *ast.AggregateListStmt:
+		refs = append(refs, s.InputVariable)
+		refs = append(refs, exprVarRefs(s.Expression)...)
+	case *ast.CastObjectStmt:
+		refs = append(refs, s.ObjectVariable)
+	case *ast.RollbackStmt:
+		refs = append(refs, s.Variable)
+	case *ast.ShowPageStmt:
+		refs = append(refs, s.ForObject)
+		for _, arg := range s.Arguments {
+			refs = append(refs, exprVarRefs(arg.Value)...)
+		}
+	case *ast.InheritanceSplitStmt:
+		refs = append(refs, s.Variable)
+		for _, c := range s.Cases {
+			refs = append(refs, errorHandlerStatementsVarRefs(c.Body)...)
+		}
+		refs = append(refs, errorHandlerStatementsVarRefs(s.ElseBody)...)
+	case *ast.EnumSplitStmt:
+		if root, _, _ := strings.Cut(s.Variable, "/"); root != "" {
+			refs = append(refs, root)
+		}
+		refs = append(refs, exprVarRefs(s.Condition)...)
+		for _, c := range s.Cases {
+			refs = append(refs, errorHandlerStatementsVarRefs(c.Body)...)
+		}
+		refs = append(refs, errorHandlerStatementsVarRefs(s.ElseBody)...)
 	}
 	return refs
 }
 
+// outputDerivedVariable is the variable stmt computes from sourceVar, which a
+// handler that skips sourceVar's readers must skip the readers of too: on its
+// path neither exists. A list operation, an aggregate and a cast compute one
+// as a `declare` does; only the declare was known, so after `$Row = head
+// $Rows` the handler rejoined before the statement reading $Row
+// (ako/mxcli#2696).
 func outputDerivedVariable(stmt ast.MicroflowStatement, sourceVar string) string {
-	declare, ok := stmt.(*ast.DeclareStmt)
-	if !ok || declare.Variable == "" {
-		return ""
-	}
-	for _, ref := range exprVarRefs(declare.InitialValue) {
-		if ref == sourceVar {
-			return declare.Variable
+	switch s := stmt.(type) {
+	case *ast.DeclareStmt:
+		if s.Variable == "" {
+			return ""
+		}
+		for _, ref := range exprVarRefs(s.InitialValue) {
+			if ref == sourceVar {
+				return s.Variable
+			}
+		}
+	case *ast.ListOperationStmt:
+		if s.InputVariable == sourceVar || s.SecondVariable == sourceVar {
+			return s.OutputVariable
+		}
+	case *ast.AggregateListStmt:
+		if s.InputVariable == sourceVar {
+			return s.OutputVariable
+		}
+	case *ast.CastObjectStmt:
+		if s.ObjectVariable == sourceVar {
+			return s.OutputVariable
 		}
 	}
 	return ""
@@ -1156,6 +1139,16 @@ func applyUserAnchors(flow *microflows.SequenceFlow, origin *ast.FlowAnchors, de
 	}
 	if destination != nil && destination.To != ast.AnchorSideUnset {
 		flow.DestinationConnectionIndex = int(destination.To)
+	}
+}
+
+// applyMergeSide sets the side a branch's last flow enters the closing merge
+// by, when the split's @anchor states one for that branch — `true: (merge: …)`
+// on an IF, `Value: (merge: …)` on a CASE (ako/mxcli#2851). It is applied after
+// every derived side, so the stated one wins.
+func applyMergeSide(flow *microflows.SequenceFlow, branch *ast.FlowAnchors) {
+	if flow != nil && branch != nil && branch.Merge != nil && *branch.Merge != ast.AnchorSideUnset {
+		flow.DestinationConnectionIndex = int(*branch.Merge)
 	}
 }
 

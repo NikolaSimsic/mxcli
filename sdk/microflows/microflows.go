@@ -185,6 +185,31 @@ type Rule struct {
 	ObjectCollection *MicroflowObjectCollection `json:"objectCollection,omitempty"`
 }
 
+// Testflow is a Mendix 11.18 test document (Microflows$Testflow): a void
+// microflow body the runtime's test runner executes, whose Assert activities
+// report pass or fail. It stores no parameters' security, concurrency or URL
+// settings (measured on ako/TestApp, 11.18.0).
+type Testflow struct {
+	model.BaseElement
+	ContainerID        model.ID `json:"containerId"`
+	Name               string   `json:"name"`
+	Documentation      string   `json:"documentation,omitempty"`
+	Excluded           bool     `json:"excluded"`
+	MarkAsUsed         bool     `json:"markAsUsed"`
+	ApplyEntityAccess  bool     `json:"applyEntityAccess"`
+	ExportLevel        string   `json:"exportLevel,omitempty"`
+	ReturnVariableName string   `json:"returnVariableName,omitempty"`
+
+	// Flow elements
+	ObjectCollection *MicroflowObjectCollection `json:"objectCollection,omitempty"`
+}
+
+// GetName returns the testflow's name.
+func (t *Testflow) GetName() string { return t.Name }
+
+// GetContainerID returns the ID of the containing folder/module.
+func (t *Testflow) GetContainerID() model.ID { return t.ContainerID }
+
 // GetName returns the rule's name.
 func (r *Rule) GetName() string {
 	return r.Name
@@ -210,6 +235,11 @@ type MicroflowParameter struct {
 	// 0;0 is a position a person can choose, and two flows in the reference
 	// project use it.
 	Position *model.Point `json:"position,omitempty"`
+
+	// Optional is IsRequired = false: a caller may leave the argument out, and
+	// the flow gets DefaultValue, an expression (Mendix 10.17+, ako/mxcli#3046).
+	Optional     bool   `json:"optional,omitempty"`
+	DefaultValue string `json:"defaultValue,omitempty"`
 }
 
 // DerivedParameterPosition returns where mxcli's own layout puts the parameter
@@ -338,9 +368,23 @@ type SequenceFlow struct {
 	OriginConnectionIndex      int       `json:"originConnectionIndex"`
 	DestinationConnectionIndex int       `json:"destinationConnectionIndex"`
 	CaseValue                  CaseValue `json:"caseValue,omitempty"`
-	IsErrorHandler             bool      `json:"isErrorHandler,omitempty"`
-	OriginControlVector        string    `json:"originControlVector,omitempty"`
-	DestinationControlVector   string    `json:"destinationControlVector,omitempty"`
+	// ExtraCaseValues are the case values after the first on a flow that
+	// carries several: Studio Pro stores an enumeration split's outgoing flow
+	// with more than one value selected as ONE flow whose CaseValues list holds
+	// an EnumerationCase per value, where mxcli draws a flow per value
+	// (ako/mxcli#3009). Kept apart from CaseValue so every reader that keys a
+	// branch on one value still sees the first.
+	ExtraCaseValues          []CaseValue `json:"extraCaseValues,omitempty"`
+	IsErrorHandler           bool        `json:"isErrorHandler,omitempty"`
+	OriginControlVector      string      `json:"originControlVector,omitempty"`
+	DestinationControlVector string      `json:"destinationControlVector,omitempty"`
+	// Orthogonal is a line Studio Pro draws with right-angle corners: a
+	// Microflows$OrthogonalPath line (10.16+) instead of a BezierCurve, so the
+	// control vectors above do not apply. SegmentPositions are its stored
+	// segment offsets, empty when the line is auto-routed. Without them a
+	// rebuild drew every orthogonal line as a curve (ako/mxcli#3310).
+	Orthogonal       bool  `json:"orthogonal,omitempty"`
+	SegmentPositions []int `json:"segmentPositions,omitempty"`
 }
 
 // CaseValue represents a case value for a decision flow.

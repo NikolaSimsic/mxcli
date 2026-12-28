@@ -19,6 +19,7 @@ import (
 // When a branch ends with RETURN, it terminates at its own EndEvent and does not
 // connect to the merge. When both branches end with RETURN, no merge is created.
 func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
+	s = withColumnElse(fb.layoutStyle(), s)
 	// First, measure the branches to know how much space they need
 	thenBounds := fb.measurer.measureBranch(s.ThenBody)
 	elseBounds := fb.measurer.measureBranch(s.ElseBody)
@@ -26,8 +27,10 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 	// Calculate branch width (max of both branches)
 	branchWidth := max(thenBounds.Width, elseBounds.Width)
 	elseColumn := fb.layoutStyle().IfElse == IfElseColumn && ifHasElse(s)
+	var columnBounds Bounds
 	if elseColumn {
-		branchWidth = elseColumnBranchWidth(thenBounds, fb.measurer.measureColumn(s.ElseBody))
+		columnBounds = fb.measurer.measureColumn(s.ElseBody)
+		branchWidth = elseColumnBranchWidth(thenBounds, columnBounds)
 	}
 	if branchWidth == 0 {
 		branchWidth = HorizontalSpacing / 2
@@ -165,7 +168,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 			BaseMicroflowObject: microflows.BaseMicroflowObject{
 				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
 				Position:    model.Point{X: mergeX, Y: mergeY},
-				Size:        model.Size{Width: MergeSize, Height: MergeSize},
+				Size:        mergeSize(s.Annotations),
 			},
 		}
 		fb.objects = append(fb.objects, merge)
@@ -182,6 +185,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 
 	if hasElseBody {
 		// IF WITH ELSE: TRUE path horizontal (happy path), FALSE path below
+		thenFirst := len(fb.objects)
 		fb.posX = thenStartX
 		fb.posY = centerY
 		fb.endsWithReturn = false
@@ -262,6 +266,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 					flow = newHorizontalFlow(lastThenID, mergeID)
 				}
 				applyUserAnchors(flow, originAnchor, destAnchor)
+				applyMergeSide(flow, trueBranchAnchor)
 				fb.flows = append(fb.flows, flow)
 				fb.settleBranchFlow(lastThenID, mergeID, nil, nil, false)
 			} else {
@@ -302,7 +307,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 		fb.posY = elseCenterY
 		var column *elseColumnCursor
 		if elseColumn {
-			column = fb.startElseColumn(splitX, centerY+thenH/2+BranchGap)
+			column = fb.startElseColumn(splitX, elseColumnTop(splitX, centerY, columnBounds, fb.objects[thenFirst:]))
 		}
 		fb.endsWithReturn = false
 
@@ -387,6 +392,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 		if !elseReturns && needMerge {
 			if lastElseID != "" {
 				flow := newUpwardFlow(lastElseID, mergeID)
+				flow.DestinationConnectionIndex = fb.mergeEntrySide(lastElseID, mergeID)
 				originAnchor := prevElseAnchor
 				destAnchor := (*ast.FlowAnchors)(nil)
 				if pendingElseCase != "" || pendingElseAnchor != nil {
@@ -399,12 +405,18 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 					}
 				}
 				applyUserAnchors(flow, originAnchor, destAnchor)
+				applyMergeSide(flow, falseBranchAnchor)
 				fb.flows = append(fb.flows, flow)
 				fb.settleBranchFlow(lastElseID, mergeID, nil, nil, false)
 			} else {
 				// Explicit empty ELSE body: the split still needs a configured
 				// false case when both branches converge at the merge.
 				flow := newDownwardFlowWithCase(splitID, mergeID, "false")
+				if column != nil {
+					// Down from the split and back up into the merge, under the
+					// TRUE body rather than through it (ako/mxcli#2636).
+					flow.DestinationConnectionIndex = AnchorBottom
+				}
 				applyUserAnchors(flow, falseBranchAnchor, falseBranchAnchor)
 				fb.flows = append(fb.flows, flow)
 			}
@@ -546,6 +558,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 		if !thenReturns && needMerge {
 			if lastThenID != "" {
 				flow := newUpwardFlow(lastThenID, mergeID)
+				flow.DestinationConnectionIndex = fb.mergeEntrySide(lastThenID, mergeID)
 				originAnchor := prevThenAnchor
 				destAnchor := (*ast.FlowAnchors)(nil)
 				if pendingThenCase != "" || pendingThenAnchor != nil {
@@ -558,6 +571,7 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 					}
 				}
 				applyUserAnchors(flow, originAnchor, destAnchor)
+				applyMergeSide(flow, trueBranchAnchor)
 				fb.flows = append(fb.flows, flow)
 				fb.settleBranchFlow(lastThenID, mergeID, nil, nil, false)
 			} else {
@@ -638,6 +652,14 @@ func (fb *flowBuilder) addIfStatement(s *ast.IfStmt) model.ID {
 	}
 
 	return splitID
+}
+
+// mergeEntrySide is the side of the closing merge a branch's last element
+// enters, from where the two stand: the bottom for a branch in the lane below,
+// the left for one on the merge's own line (ako/mxcli#2593). The merge has no
+// statement, so DESCRIBE writes no `to:` for it and the geometry is all there is.
+func (fb *flowBuilder) mergeEntrySide(lastID, mergeID model.ID) int {
+	return mergeSideFor(fb.objectPosition(lastID), fb.objectPosition(mergeID))
 }
 
 // mergeExitFlowAnchor is the origin anchor an if's or a case's own
@@ -810,6 +832,10 @@ func (fb *flowBuilder) addLoopStatement(s *ast.LoopStmt) model.ID {
 	// statement count measured before the body existed (#884 problem 1). Recompute
 	// the centre too: the width just changed under it.
 	loopWidth, loopHeight = fitContainerSize(loopBuilder.objects, innerStartX, MinLoopWidth, MinLoopHeight)
+	if s.Annotations != nil && s.Annotations.Size != nil && s.Annotations.Size.Width > 0 && s.Annotations.Size.Height > 0 {
+		// The box Studio Pro stored, @size(w, h) (ako/mxcli#2369).
+		loopWidth, loopHeight = s.Annotations.Size.Width, s.Annotations.Size.Height
+	}
 	loopCenterX = loopLeftX + loopWidth/2
 	if s.Annotations != nil && s.Annotations.Position != nil {
 		loopCenterX = s.Annotations.Position.X
@@ -932,6 +958,8 @@ func statementErrorHandling(stmt ast.MicroflowStatement) *ast.ErrorHandlingClaus
 		return s.ErrorHandling
 	case *ast.CallExternalActionStmt:
 		return s.ErrorHandling
+	case *ast.CallMLModelStmt:
+		return s.ErrorHandling
 	case *ast.DownloadFileStmt:
 		return s.ErrorHandling
 	case *ast.SynchronizeStmt:
@@ -941,6 +969,10 @@ func statementErrorHandling(stmt ast.MicroflowStatement) *ast.ErrorHandlingClaus
 	case *ast.SendRestRequestStmt:
 		return s.ErrorHandling
 	case *ast.SendEmailStmt:
+		return s.ErrorHandling
+	case *ast.IncrementCounterStmt:
+		return s.ErrorHandling
+	case *ast.SetGaugeStmt:
 		return s.ErrorHandling
 	case *ast.ImportFromMappingStmt:
 		return s.ErrorHandling
@@ -987,7 +1019,7 @@ func (fb *flowBuilder) addManualWhileTrueStatement(s *ast.WhileStmt) model.ID {
 		BaseMicroflowObject: microflows.BaseMicroflowObject{
 			BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
 			Position:    model.Point{X: mergeX, Y: mergeY},
-			Size:        model.Size{Width: MergeSize, Height: MergeSize},
+			Size:        whileMergeSize(s.Annotations),
 		},
 	}
 	fb.objects = append(fb.objects, merge)
@@ -1162,6 +1194,10 @@ func (fb *flowBuilder) addWhileStatement(s *ast.WhileStmt) model.ID {
 
 	// Size from the built children, as addLoopStatement does (#884 problem 1).
 	loopWidth, loopHeight = fitContainerSize(loopBuilder.objects, innerStartX, MinLoopWidth, MinLoopHeight)
+	if s.Annotations != nil && s.Annotations.Size != nil && s.Annotations.Size.Width > 0 && s.Annotations.Size.Height > 0 {
+		// The box Studio Pro stored, @size(w, h) (ako/mxcli#2369).
+		loopWidth, loopHeight = s.Annotations.Size.Width, s.Annotations.Size.Height
+	}
 	loopCenterX = loopLeftX + loopWidth/2
 	if s.Annotations != nil && s.Annotations.Position != nil {
 		loopCenterX = s.Annotations.Position.X
@@ -1243,4 +1279,13 @@ func (fb *flowBuilder) addContinueEvent() model.ID {
 	fb.objects = append(fb.objects, event)
 	fb.posX += fb.spacing
 	return event.ID
+}
+
+// whileMergeSize is a `while true`'s loop-head merge box: the @size the
+// statement states, or the builder's 40x40 (ako/mxcli#2369).
+func whileMergeSize(ann *ast.ActivityAnnotations) model.Size {
+	if ann != nil && ann.Size != nil && ann.Size.Width > 0 && ann.Size.Height > 0 {
+		return model.Size{Width: ann.Size.Width, Height: ann.Size.Height}
+	}
+	return model.Size{Width: MergeSize, Height: MergeSize}
 }

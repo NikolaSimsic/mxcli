@@ -3,7 +3,10 @@
 package projectreport
 
 import (
+	"bytes"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,6 +249,126 @@ func TestTraceabilityAgreesWithBrainPlan(t *testing.T) {
 		}
 		if fromReport[r.ID] != r.Status {
 			t.Errorf("report says %q, brain plan %q for %s", fromReport[r.ID], r.Status, r.Title)
+		}
+	}
+}
+
+// Two footprints were narrower than a microflow anchor's (ako/mxcli#2504):
+//   - a published REST service's footprint was its operations' microflows
+//     only, without their same-module callees, so a test that calls the
+//     handler's sub-microflow directly proved nothing;
+//   - a calculated attribute's footprint was its calculation microflow, which
+//     the runtime runs and no flow calls. The runtime calculates it when the
+//     object is retrieved, so the microflows that retrieve its entity are its
+//     (approximate) footprint.
+func TestTraceabilityFootprintReachesCalleesAndCalculation(t *testing.T) {
+	f := newFixture(t)
+	f.module("Agenda", "")
+	f.module("Toets", "")
+	f.module("Util", "")
+	for _, m := range []string{"Agenda.PRS_Rooster", "Agenda.SUB_Agenda_Ics", "Util.SUB_Format", "Toets.CAL_Publiek", "Toets.ACT_Toon"} {
+		f.microflow(m, true, "")
+	}
+	f.exec(`INSERT INTO published_rest_operations_data (Id, ServiceQualifiedName, ResourceName, HttpMethod, Path, Microflow, ModuleName)
+		VALUES ('op', 'Agenda.PRS_Agenda', 'rooster', 'GET', '/rooster', 'Agenda.PRS_Rooster', 'Agenda')`)
+	f.call("Agenda.PRS_Rooster", "Agenda.SUB_Agenda_Ics")
+	f.call("Agenda.PRS_Rooster", "Util.SUB_Format") // another module: not this requirement's work
+	f.exec(`INSERT INTO attributes_data (Id, Name, EntityQualifiedName, ModuleName, DataType, IsCalculated)
+		VALUES ('at', 'PubliekeTekst', 'Toets.Toetsresultaat', 'Toets', 'String', 1)`)
+	f.ref("Toets.Toetsresultaat", "ENTITY", "Toets.CAL_Publiek", "MICROFLOW", "calculate")
+	f.ref("Toets.ACT_Toon", "MICROFLOW", "Toets.Toetsresultaat", "ENTITY", "retrieve")
+
+	in := TraceabilityInput{
+		Requirements: []brain.RequirementResult{
+			req("aaaaaa", "01", "Calendar feed", true, anchor("@Agenda.PRS_Agenda", "published_rest_service", brain.Resolved)),
+			req("bbbbbb", "01", "Public text", true, anchor("@Toets.Toetsresultaat.PubliekeTekst", "attribute", brain.Resolved)),
+		},
+		Evidence: &TestsData{HasResults: true, Tests: []TestInfo{
+			{Name: "ics export", Reached: []string{"Agenda.SUB_Agenda_Ics"}},
+			{Name: "shows the result", Reached: []string{"Toets.ACT_Toon"}},
+		}},
+	}
+	d, err := CollectTraceability(f.cat, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]TraceRequirement{}
+	for _, r := range d.Milestones[0].Requirements {
+		got[r.ID] = r
+	}
+	if fp := got["aaaaaa"].Footprint; !reflect.DeepEqual(fp, []string{"Agenda.PRS_Rooster", "Agenda.SUB_Agenda_Ics"}) {
+		t.Errorf("REST footprint = %v, want the handler and its same-module callee", fp)
+	}
+	if ts := got["aaaaaa"].Tests; !reflect.DeepEqual(ts, []string{"ics export"}) {
+		t.Errorf("REST requirement tests = %v, want the test that calls the callee", ts)
+	}
+	r := got["bbbbbb"]
+	if !r.FootprintApprox || !reflect.DeepEqual(r.Footprint, []string{"Toets.ACT_Toon", "Toets.CAL_Publiek"}) {
+		t.Errorf("calculated attribute footprint = %v (approx %v), want its calculation and the flows that retrieve its entity", r.Footprint, r.FootprintApprox)
+	}
+	if !reflect.DeepEqual(r.Tests, []string{"shows the result"}) {
+		t.Errorf("calculated attribute tests = %v", r.Tests)
+	}
+}
+
+// A requirement anchored at a page fed only by database data sources runs no
+// microflow, so only a journey naming the page in its log's `pages` proves it;
+// a row without that proof says how to give it (ako/mxcli#2526).
+func TestTraceabilityPageOnlyRequirementProvenByJourneyPages(t *testing.T) {
+	f := newFixture(t)
+	f.module("FieldService", "")
+	f.page("FieldService.LithoSystem_Overview")
+	reqs := []brain.RequirementResult{
+		req("aaaaaa", "01-systems", "See every litho system", true, anchor("@FieldService.LithoSystem_Overview", "page", brain.Resolved)),
+		req("bbbbbb", "01-systems", "See the systems again", true, anchor("@FieldService.LithoSystem_Overview", "page", brain.Resolved)),
+	}
+	dir := t.TempDir()
+	logPath := dir + "/journeys.jsonl"
+	if err := os.WriteFile(logPath, []byte(`{"journey":"Browse systems","step":"open overview","start":"2026-11-22T10:00:01Z","end":"2026-11-22T10:00:02Z","status":"passed","checks":["sees 4 systems"],"pages":["FieldService.LithoSystem_Overview"]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log, err := ReadJourneyLog(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journeys []JourneyInfo
+	for _, j := range log.Journeys() {
+		journeys = append(journeys, JourneyInfo{Name: j.Name, Status: j.Status, Pages: j.Pages})
+	}
+	d, err := CollectTraceability(f.cat, TraceabilityInput{Requirements: reqs[:1], Evidence: &TestsData{Journeys: journeys}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Milestones[0].Requirements[0].Journeys; !reflect.DeepEqual(got, []string{"Browse systems"}) {
+		t.Errorf("the journey naming the page proves it: journeys %v", got)
+	}
+
+	// Without a journey naming the page, the row says how one proves it.
+	d, err = CollectTraceability(f.cat, TraceabilityInput{Requirements: reqs[1:], Evidence: &TestsData{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _ := NewEnvelope("traceability", "FieldService", "now", "t", d, TraceabilityMethod, TraceabilityLimits, nil)
+	doc, err := RenderTraceability(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var md bytes.Buffer
+	_ = RenderMarkdown(&md, doc)
+	mustContain(t, md.String(), "a journey proves it by listing the page in its log's `pages`")
+}
+
+// The skills' journey-log example is the record the reader parses, `pages`
+// included: following the docs is enough to prove a page-only requirement
+// (ako/mxcli#2526).
+func TestJourneyLogExamplesNamePages(t *testing.T) {
+	for _, skill := range []string{"report-tests", "report-traceability"} {
+		b, err := os.ReadFile("../../../.claude/skills/mendix/" + skill + "/SKILL.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), `"pages":[`) {
+			t.Errorf("%s: the journey-log example shows no `pages`", skill)
 		}
 	}
 }

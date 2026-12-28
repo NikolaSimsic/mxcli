@@ -46,6 +46,11 @@ func newPublishedRestFixture(t *testing.T, stored ...*model.PublishedRestService
 			param("verbose", &microflows.BooleanType{})),
 		mf("PutFile", param("file", &microflows.ObjectType{EntityQualifiedName: "RestQ.Upload"})),
 		mf("PutMany", param("items", &microflows.ListType{EntityQualifiedName: "RestQ.Item"})),
+		// A path parameter bound in Studio Pro to a microflow parameter of
+		// another name (ako/mxcli#3008).
+		mf("GetAccount", param("AccountID", &microflows.IntegerType{})),
+		mf("GetFile", param("ID", &microflows.StringType{})),
+		mf("GetAccountBoth", param("id", &microflows.StringType{}), param("AccountID", &microflows.IntegerType{})),
 	}
 	// Custom-authentication microflows, the shapes measured with mx check on
 	// 11.14.0 (mendixlabs/mxcli#1331).
@@ -239,6 +244,40 @@ func TestCreateOrModifyPublishedRestService_KeepsStoredParameters(t *testing.T) 
 	}
 	if op.Summary != "Order status" || op.Documentation != "docs" || op.ObjectHandlingBackup != "Error" {
 		t.Errorf("unstated operation properties not carried: %+v", op)
+	}
+}
+
+// TestCreateOrModifyPublishedRestService_KeepsResourceDocumentation is
+// ako/mxcli#2963 (mendixlabs/mxcli#2075): a resource's Documentation has no
+// MDL spelling, so writing the service's own describe output back must keep
+// it, as it keeps the operations' documentation. A resource the statement
+// adds has none.
+func TestCreateOrModifyPublishedRestService_KeepsResourceDocumentation(t *testing.T) {
+	stored := &model.PublishedRestService{
+		BaseElement: model.BaseElement{ID: nextID("prs")},
+		Name:        "Orders",
+		Path:        "rest/orders/v1",
+		Resources: []*model.PublishedRestResource{{
+			Name:          "orders",
+			Documentation: "Orders a partner placed.",
+			Operations: []*model.PublishedRestOperation{{
+				HTTPMethod: "Get", Path: "status", Microflow: "RestQ.GetStatus", Commit: "No",
+			}},
+		}},
+	}
+	f, ctx, out := newPublishedRestFixture(t, stored)
+	assertNoError(t, execPublishedRest(t, ctx, `create or modify published rest service RestQ.Orders (Path: 'rest/orders/v1') {
+  resource 'orders' { get 'status' microflow RestQ.GetStatus commit No; }
+  resource 'items' { get '{id}' microflow RestQ.GetById; }
+};`))
+	if f.updated == nil {
+		t.Fatalf("nothing updated; output:\n%s", out)
+	}
+	if got := f.updated.Resources[0].Documentation; got != "Orders a partner placed." {
+		t.Errorf("resource documentation = %q, want the stored one", got)
+	}
+	if got := f.updated.Resources[1].Documentation; got != "" {
+		t.Errorf("new resource documentation = %q, want empty", got)
 	}
 }
 

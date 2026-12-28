@@ -86,6 +86,23 @@ func (b *Backend) populateViewEntityOql(dms []*domainmodel.DomainModel) {
 	for _, m := range modules {
 		moduleNames[m.ID] = m.Name
 	}
+	// A document in a folder belongs to the folder's module: Studio Pro lets
+	// the OQL documents live in one, and describe printed no query for those
+	// (ako/mxcli#3138).
+	if folders, ferr := b.reader.ListFolders(); ferr == nil {
+		for changed := true; changed; {
+			changed = false
+			for _, f := range folders {
+				if _, done := moduleNames[f.ID]; done {
+					continue
+				}
+				if mod, ok := moduleNames[f.ContainerID]; ok {
+					moduleNames[f.ID] = mod
+					changed = true
+				}
+			}
+		}
+	}
 	oqlByQN := make(map[string]string, len(units))
 	for _, u := range units {
 		name := u.Element.Name()
@@ -708,9 +725,10 @@ func odataKeyFromGen(key element.Element) []*domainmodel.RemoteKeyPart {
 			continue
 		}
 		kp := &domainmodel.RemoteKeyPart{
-			Name:       p.EntityKeyPartName(),
-			RemoteName: p.Name(),
-			RemoteType: p.RemoteType(),
+			Name:          p.EntityKeyPartName(),
+			RemoteName:    p.Name(),
+			RemoteType:    p.RemoteType(),
+			NotFilterable: !storedKeyPartFilterable(p),
 		}
 		if t := p.Type(); t != nil {
 			kp.Type = attributeTypeFromGen(t)
@@ -718,6 +736,18 @@ func odataKeyFromGen(key element.Element) []*domainmodel.RemoteKeyPart {
 		parts = append(parts, kp)
 	}
 	return parts
+}
+
+// storedKeyPartFilterable reads a key part's Filterable. A document that does
+// not store it is read as filterable, the value every earlier mxcli wrote: reading
+// the absent property as false would mark the key not filterable on the next write.
+func storedKeyPartFilterable(p *genRest.ODataKeyPart) bool {
+	if raw := p.Raw(); raw != nil {
+		if _, err := raw.LookupErr("Filterable"); err != nil {
+			return true
+		}
+	}
+	return p.Filterable()
 }
 
 // storedLocalizeDate reads DateTimeAttributeType.LocalizeDate. An absent property

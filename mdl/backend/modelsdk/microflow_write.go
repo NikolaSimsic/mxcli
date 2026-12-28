@@ -74,6 +74,11 @@ func init() {
 		NullFields: []string{"Retry"},
 	})
 	codec.RegisterListMarker("Microflows$JavaActionParameterMapping", 2)
+	// A JavaScript action call's ParameterMappings is marker 2 like the Java
+	// one's (25/25 in a Studio Pro-made project); unregistered, it fell back to
+	// 3 and Studio Pro rewrote every nanoflow calling one (ako/mxcli#2467).
+	codec.RegisterListMarker("Microflows$JavaScriptActionParameterMapping", 2)
+	codec.RegisterPropertyListMarker("Microflows$JavaScriptActionCallAction", "ParameterMappings", 2)
 	codec.RegisterTypeDefaults("Microflows$TypedTemplate", codec.TypeDefaults{
 		MandatoryListMarkers: map[string]int32{"Arguments": 2},
 	})
@@ -609,11 +614,10 @@ func microflowActionToGen(action microflows.MicroflowAction) element.Element {
 		g.SetID(element.ID(a.ID))
 		g.SetRollbackVariableName(a.RollbackVariable)
 		g.SetRefreshInClient(a.RefreshInClient)
-		// Like delete: set only when the author wrote an `on error` clause, so a
-		// rollback without one is written exactly as it always was (#1252).
-		if a.ErrorHandlingType != "" {
-			g.SetErrorHandlingType(string(a.ErrorHandlingType))
-		}
+		// Studio Pro always writes the key, "Rollback" when no handler is set:
+		// mx convert -p adds exactly that on 10.24.0 and 11.18.0. Leaving it
+		// out made Mendix's merge abort on a base that has it (ako/mxcli#3320).
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
 		return g
 	case *microflows.RetrieveAction:
 		g := genMf.NewRetrieveAction()
@@ -755,6 +759,64 @@ func microflowActionToGen(action microflows.MicroflowAction) element.Element {
 		g.SetFileDocumentVariableName(a.FileDocument)
 		g.SetShowFileInBrowser(a.ShowInBrowser)
 		return g
+	case *microflows.MLModelCallAction:
+		// Studio Pro's property set: no ModelCall part, which 9.18 deleted
+		// (ako/mxcli#2623).
+		g := genMf.NewMLModelCallAction()
+		g.SetID(element.ID(a.ID))
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
+		g.SetMlMappingDocumentQualifiedName(a.MappingDocument)
+		g.SetInputVariableName(a.InputVariable)
+		g.SetOutputVariableName(a.OutputVariable)
+		return g
+	case *microflows.CounterMeterAction:
+		g := genMf.NewCounterMeterAction()
+		g.SetID(element.ID(a.ID))
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
+		g.SetName(a.Name)
+		g.SetDescription(a.Description)
+		g.SetValue(a.Value)
+		for _, t := range meterTagsToGen(a.Tags) {
+			g.AddTags(t)
+		}
+		return g
+	case *microflows.IncrementCounterMeterAction:
+		g := genMf.NewIncrementCounterMeterAction()
+		g.SetID(element.ID(a.ID))
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
+		g.SetName(a.Name)
+		g.SetDescription(a.Description)
+		for _, t := range meterTagsToGen(a.Tags) {
+			g.AddTags(t)
+		}
+		return g
+	case *microflows.GaugeMeterAction:
+		g := genMf.NewGaugeMeterAction()
+		g.SetID(element.ID(a.ID))
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
+		g.SetName(a.Name)
+		g.SetDescription(a.Description)
+		g.SetValue(a.Value)
+		for _, t := range meterTagsToGen(a.Tags) {
+			g.AddTags(t)
+		}
+		return g
+	case *microflows.GetAuthenticationDataAction:
+		// No generated type (the vendored metamodel predates 11.18): a bare
+		// element with Studio Pro's keys, in its order.
+		g := newElem(getAuthenticationDataType, string(a.ID))
+		addStr(g, "Authentication", a.Authentication)
+		addStr(g, "ErrorHandlingType", orDefault(string(a.ErrorHandlingType), "Rollback"))
+		addStr(g, "OutputVariableName", a.OutputVariable)
+		return g
+	case *microflows.AssertAction:
+		g := genMf.NewAssertAction()
+		g.SetID(element.ID(a.ID))
+		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
+		g.SetActualExpression(a.Expression)
+		// Studio Pro writes the template even when the message is empty.
+		g.SetFailureMessageTemplate(stringTemplateToGen(&model.Text{Translations: map[string]string{"en_US": a.FailureMessage.Text}}, a.FailureMessage.Parameters))
+		return g
 	case *microflows.LogMessageAction:
 		g := genMf.NewLogMessageAction()
 		g.SetID(element.ID(a.ID))
@@ -850,17 +912,16 @@ func microflowActionToGen(action microflows.MicroflowAction) element.Element {
 		g.SetOutputVariableName(a.OutputVariable)
 		return g
 	case *microflows.ChangeListAction:
-		// Storage $Type Microflows$ChangeListAction. Value is omitted by the
-		// legacy writer when empty (e.g. Clear); the gen Set only marks dirty
-		// when called, so guard it the same way.
+		// Storage $Type Microflows$ChangeListAction. Value is written even when
+		// empty (a Clear): Studio Pro stores "" there — mx convert -p adds it on
+		// 10.24.0 and 11.18.0 — and a missing key made Mendix's merge abort on a
+		// base that has it (ako/mxcli#3320).
 		g := genMf.NewChangeListAction()
 		g.SetID(element.ID(a.ID))
 		g.SetErrorHandlingType(orDefault(string(a.ErrorHandlingType), "Rollback"))
 		g.SetChangeVariableName(a.ChangeVariable)
 		g.SetType(string(a.Type))
-		if a.Value != "" {
-			g.SetValue(a.Value)
-		}
+		g.SetValue(a.Value)
 		return g
 	case *microflows.ValidationFeedbackAction:
 		// Storage $Type Microflows$ValidationFeedbackAction. Object bound to
@@ -962,6 +1023,8 @@ func microflowActionToGen(action microflows.MicroflowAction) element.Element {
 		*microflows.GetWorkflowDataAction,
 		*microflows.GetWorkflowsAction,
 		*microflows.GetWorkflowActivityRecordsAction,
+		*microflows.GenerateJumpToOptionsAction,
+		*microflows.ApplyJumpToOptionAction,
 		*microflows.WorkflowOperationAction,
 		*microflows.SetTaskOutcomeAction,
 		*microflows.OpenUserTaskAction,
@@ -1157,6 +1220,10 @@ func codeActionParameterValueToGen(v microflows.CodeActionParameterValue) elemen
 		g := newElem("Microflows$MicroflowParameterValue", string(val.ID))
 		addStr(g, "Microflow", val.Microflow)
 		return g
+	case *microflows.NanoflowParameterValue:
+		g := newElem("Nanoflows$NanoflowParameterValue", string(val.ID))
+		addStr(g, "Nanoflow", val.Nanoflow)
+		return g
 	case *microflows.EntityTypeCodeActionParameterValue:
 		g := newElem("Microflows$EntityTypeCodeActionParameterValue", string(val.ID))
 		addStr(g, "Entity", val.Entity)
@@ -1268,6 +1335,28 @@ func addStrList(b *element.Base, name string, vals []string) {
 }
 
 // addPart adds a dirty single-child property (BSON key = name).
+// meterTagsToGen builds the Microflows$MeterTagMapping children of a metrics
+// activity. Key and Value are expressions, stored as Studio Pro writes them
+// (`'region'`, quoted).
+func meterTagsToGen(tags []*microflows.MeterTag) []element.Element {
+	out := make([]element.Element, 0, len(tags))
+	for _, t := range tags {
+		if t == nil {
+			continue
+		}
+		m := genMf.NewMeterTagMapping()
+		id := t.ID
+		if id == "" {
+			id = model.ID(mmpr.GenerateID())
+		}
+		m.SetID(element.ID(id))
+		m.SetKey(t.Key)
+		m.SetValue(t.Value)
+		out = append(out, m)
+	}
+	return out
+}
+
 func addPart(b *element.Base, name string, child element.Element) {
 	p := property.NewPart[element.Element](name)
 	b.AddProperty(p, uint(len(b.Properties())))
@@ -1607,8 +1696,11 @@ func microflowParameterToGen(p *microflows.MicroflowParameter, idx int, params [
 	g.SetRelativeMiddlePoint(fmt.Sprintf("%d;%d", pos.X, pos.Y))
 	g.SetSize("30;30")
 	if v.hasParameterDefaults() {
-		g.SetDefaultValue("")
-		g.SetIsRequired(true)
+		// An optional parameter and its default (ako/mxcli#3046); writing
+		// required and "" unconditionally made every rebuild break the callers
+		// that leave the argument out (CE0127).
+		g.SetDefaultValue(p.DefaultValue)
+		g.SetIsRequired(!p.Optional)
 	}
 	g.SetParameterType(microflowDataTypeToGen(p.Type))
 	return g
@@ -1630,13 +1722,19 @@ func sequenceFlowToGen(f *microflows.SequenceFlow, v flowVersion) element.Elemen
 	g.SetIsErrorHandler(f.IsErrorHandler)
 	if v.hasCaseValueList() {
 		g.AddCaseValues(caseValueToGen(f.CaseValue))
+		// The further values of a flow carrying several (ako/mxcli#3009).
+		for _, cv := range f.ExtraCaseValues {
+			g.AddCaseValues(caseValueToGen(cv))
+		}
 	} else {
 		g.SetCaseValue(caseValueToGen(f.CaseValue))
 	}
 
 	originCV := orDefault(f.OriginControlVector, "0;0")
 	destCV := orDefault(f.DestinationControlVector, "0;0")
-	if v.hasLine() {
+	if f.Orthogonal && v.hasLine() {
+		g.SetLine(orthogonalPathToGen(f.SegmentPositions))
+	} else if v.hasLine() {
 		line := genMf.NewBezierCurve()
 		line.SetOriginControlVector(originCV)
 		line.SetDestinationControlVector(destCV)
@@ -1649,6 +1747,35 @@ func sequenceFlowToGen(f *microflows.SequenceFlow, v flowVersion) element.Elemen
 		}
 	}
 	return g
+}
+
+// orthogonalPathToGen builds the Microflows$OrthogonalPath line of a flow
+// Studio Pro draws with right angles (ako/mxcli#3310). OrthogonalPath only
+// exists from 10.16, with Flow.line; before that the caller writes vectors.
+//
+// SegmentPositions is a typed array — the int32 list marker 1, then one int64
+// per bent segment, empty for an auto-routed line — but modelsdk/gen binds it as
+// a string, and a new gen element writes only what was set through it. So the
+// line is decoded from the document Studio Pro stores, and the encoder passes
+// its bytes through as they are.
+func orthogonalPathToGen(segments []int) element.Element {
+	arr := bson.A{int32(1)}
+	for _, s := range segments {
+		arr = append(arr, int64(s))
+	}
+	doc, err := bson.Marshal(bson.D{
+		{Key: "$ID", Value: mmpr.IDToBsonBinary(mmpr.GenerateID())},
+		{Key: "$Type", Value: "Microflows$OrthogonalPath"},
+		{Key: "SegmentPositions", Value: arr},
+	})
+	if err == nil {
+		if el, derr := codec.NewDecoder(codec.DefaultRegistry).Decode(bson.Raw(doc)); derr == nil {
+			return el
+		}
+	}
+	// Unreachable for a document built above; an auto-routed line is the
+	// nearest shape that still loads.
+	return genMf.NewOrthogonalPath()
 }
 
 // stringTemplateToGen builds a Microflows$StringTemplate (the message body of a
@@ -1923,11 +2050,14 @@ func restResultHandlingToGen(rh microflows.ResultHandling, outputVar string) ele
 			forceSingle = *h.ForceSingleOccurrence
 		}
 		imc := newElem("Microflows$ImportMappingCall", "")
-		addStr(imc, "Commit", "YesWithoutEvents")
+		// Both were constants, so any rewrite reset a Studio Pro-authored
+		// Commit = No to YesWithoutEvents (ako/mxcli#3019) and a mapping with
+		// an input object could not be called (CE0244).
+		addStr(imc, "Commit", orDefault(h.Commit, "YesWithoutEvents"))
 		addStr(imc, "ContentType", orDefault(h.ContentType, "Json"))
 		addBool(imc, "ForceSingleOccurrence", forceSingle)
 		addStr(imc, "ObjectHandlingBackup", "Create")
-		addStr(imc, "ParameterVariableName", "")
+		addStr(imc, "ParameterVariableName", h.ParameterVariable)
 		addPart(imc, "Range", importMappingRangeToGen(h))
 		addStr(imc, "ReturnValueMapping", string(h.MappingID))
 		addPart(e, "ImportMappingCall", imc)

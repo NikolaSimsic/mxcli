@@ -7,6 +7,42 @@ parser grammar MDLService;
 options { tokenVocab = MDLLexer; }
 
 // =============================================================================
+// AUTHENTICATION DOCUMENT (Mendix 11.18, beta)
+// =============================================================================
+//
+// One set of outbound credentials, every value a constant:
+//
+//   create authentication M.Api basic ( Username: @M.User, Password: @M.Pass );
+//   create authentication M.Idp oauth client credentials (
+//     ClientId: @M.Id, ClientSecret: @M.Secret, TenantId: @M.Tenant,
+//     TokenEndPoint: @M.TokenUrl, Scopes: ('read', 'write'),
+//   );
+//
+// The detail type is a word after the name, so `basic ( … )` reads as it does
+// in a REST call's or Send Email's `Authentication: basic ( … )`. The keys are
+// checked by the visitor (unknown keys are errors, R11).
+
+createAuthenticationStatement
+    : AUTHENTICATION ifNotExists? qualifiedName (FOLDER STRING_LITERAL)? authenticationDetails
+    ;
+
+authenticationDetails
+    : BASIC authenticationProperties
+    | OAUTH CLIENT CREDENTIALS authenticationProperties
+    ;
+
+authenticationProperties
+    : LPAREN (authenticationProperty (COMMA authenticationProperty)* COMMA?)? RPAREN
+    ;
+
+authenticationProperty
+    : identifierOrKeyword COLON AT qualifiedName                                       // ClientId: @Module.Constant
+    | identifierOrKeyword COLON STRING_LITERAL                                         // Audience: '…'
+    | identifierOrKeyword COLON LPAREN (STRING_LITERAL (COMMA STRING_LITERAL)* COMMA?)? RPAREN  // Scopes: ('a', 'b')
+    | identifierOrKeyword COLON identifierOrKeyword                                    // ExportLevel: API
+    ;
+
+// =============================================================================
 // DATABASE / REST CLIENT
 // =============================================================================
 
@@ -130,6 +166,7 @@ alterConsumedRestServiceAction
 
 restClientProperty
     : identifierOrKeyword COLON STRING_LITERAL                       // BaseUrl: '...', Username: '...'
+    | identifierOrKeyword COLON DYNAMIC STRING_LITERAL               // BaseUrl: dynamic '...' (set by each call, ako/mxcli#2971)
     | identifierOrKeyword COLON VARIABLE /* @alias MDL-DEPR083 */    // Username: $Constant (a constant of the client's own module)
     | identifierOrKeyword COLON AT qualifiedName                     // Username: @Module.Constant (the one constant reference, R5)
     | identifierOrKeyword COLON NONE                                 // Authentication: NONE
@@ -158,6 +195,10 @@ restClientOpProp
     // `Response: json` and that has to run again (mendixlabs/mxcli#1608).
     | identifierOrKeyword COLON (JSON | FILE_KW | STRING_TYPE | STATUS) ((FROM | AS) VARIABLE)?
     | identifierOrKeyword COLON TEMPLATE STRING_LITERAL              // Body: TEMPLATE '...'
+    // Body: json '{ ... }' — the JSON text a Studio Pro-authored operation
+    // stores in Rest$JsonBody; `json from $v` is mxcli's variable form
+    // (ako/mxcli#2974).
+    | identifierOrKeyword COLON JSON STRING_LITERAL
     | identifierOrKeyword COLON MAPPING qualifiedName (LBRACE restClientMappingEntry* RBRACE)?  // Body/Response: MAPPING Entity { ... }
     ;
 
@@ -226,8 +267,10 @@ publishedRestResource
     : RESOURCE STRING_LITERAL LBRACE publishedRestOperation* RBRACE
     ;
 
+// HEAD is a published operation only (ako/mxcli#3061): Studio Pro stores it,
+// and DESCRIBE printed `head …` that the grammar then refused.
 publishedRestOperation
-    : restHttpMethod publishedRestOpPath?
+    : (restHttpMethod | HEAD) publishedRestOpPath?
       MICROFLOW qualifiedName
       (DEPRECATED)?
       (IMPORT MAPPING qualifiedName)?
@@ -359,6 +402,9 @@ odataAuthType
     | GUEST
     | MICROFLOW qualifiedName?
     | IDENTIFIER  // For custom types like 'Custom'
+    // CUSTOM became a token for `alter settings custom` (ako/mxcli#2947); the
+    // authentication method named Custom must still parse here.
+    | CUSTOM
     ;
 
 publishEntityBlock
@@ -428,6 +474,30 @@ odataHeaderEntry
 // property list and binds events from it (`consume …`). Both shapes are
 // accepted here and told apart in the visitor, which refuses a statement that
 // mixes them — a parse error could not say which half to drop (#2384 §5.1).
+// Entity change data capture (part C of PROPOSAL_kafka_event_integration.md).
+//
+// The members of a source are named, not typed: each resolves to an attribute or
+// an association of that entity, and its CDC type is derived from the domain
+// model. `id` is implicit and must NOT be authored -- Studio Pro's editor shows
+// it as a checked, disabled row but does not store it.
+//
+// The baseline is computed, never authored: it is what Studio Pro's "accept
+// changes" freezes, and it carries the GUIDs the runtime keys the database on.
+createChangeDataCaptureServiceStatement
+    : CHANGE DATA CAPTURE SERVICE ifNotExists? qualifiedName
+      (LPAREN odataPropertyAssignment (COMMA odataPropertyAssignment)* RPAREN)?
+      LBRACE cdcSourceDef+ RBRACE
+    ;
+
+cdcSourceDef
+    : ENTITY qualifiedName (AS STRING_LITERAL)?
+      LPAREN cdcMemberDef (COMMA cdcMemberDef)* RPAREN SEMICOLON
+    ;
+
+cdcMemberDef
+    : identifierOrKeyword (AS STRING_LITERAL)?
+    ;
+
 createBusinessEventServiceStatement
     : BUSINESS EVENT SERVICE ifNotExists? qualifiedName
       LPAREN odataPropertyAssignment (COMMA odataPropertyAssignment)* RPAREN
@@ -441,18 +511,56 @@ createBusinessEventServiceStatement
 // ServiceOperation would be unreadable even though R11 keeps them unambiguous.
 businessEventConsumeDef
     : CONSUME identifierOrKeyword
-      (ENTITY qualifiedName)?
-      (MICROFLOW qualifiedName)?
+      ( LPAREN (businessEventOpProp (COMMA businessEventOpProp)* COMMA?)? RPAREN
+      | (ENTITY qualifiedName)? /* @alias MDL-DEPR076 */
+        (MICROFLOW qualifiedName)?
+      )
       SEMICOLON
     ;
 
+// R2 (ADR-0010): a message's operations are its children, each with its
+// properties in ( ). One message may have both a publish and a subscribe
+// operation: a message the service publishes and consumes itself (an in-app
+// bus, a request/reply loop). Declaring the message twice, once per
+// operation, wrote two messages of one name, which fails the deployment
+// ("An item with the same key has already been added", ako/mxcli#2490).
+// The keyword clauses `publish|subscribe entity … microflow …` are the old
+// spelling.
 businessEventMessageDef
     : MESSAGE identifierOrKeyword
-      LPAREN businessEventAttrDef (COMMA businessEventAttrDef)* RPAREN
-      (PUBLISH | SUBSCRIBE)
-      (ENTITY qualifiedName)?
-      (MICROFLOW qualifiedName)?
+      LPAREN businessEventMessageItem (COMMA businessEventMessageItem)* RPAREN
+      ( LBRACE businessEventOperationDef* RBRACE
+      | (PUBLISH | SUBSCRIBE) /* @alias MDL-DEPR075 */
+        (ENTITY qualifiedName)?
+        (MICROFLOW qualifiedName)?
+      )
       SEMICOLON
+    ;
+
+// `publish ( Entity: M.PBE_X )`, `subscribe ( Entity: M.CBE_X, Microflow: M.H )`.
+businessEventOperationDef
+    : (PUBLISH | SUBSCRIBE)
+      LPAREN (businessEventOpProp (COMMA businessEventOpProp)* COMMA?)? RPAREN
+      SEMICOLON?
+    ;
+
+// A string value parses so that `Channel: '…'` on a consume or an operation
+// gets an error that says where the channel comes from (ako/mxcli#1407).
+businessEventOpProp
+    : identifierOrKeyword COLON (qualifiedName | STRING_LITERAL)
+    ;
+
+// A message's property list holds its payload attributes and, for a published
+// service, `Channel: '<id>'`: the channel the broker derives the Kafka topic
+// from (`businessevents.<channel id>.<space>`, ako/mxcli#1407). The two are
+// told apart by the value: an attribute's is a type, never a string literal.
+businessEventMessageItem
+    : businessEventMessageProp
+    | businessEventAttrDef
+    ;
+
+businessEventMessageProp
+    : identifierOrKeyword COLON STRING_LITERAL
     ;
 
 businessEventAttrDef

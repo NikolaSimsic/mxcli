@@ -65,6 +65,16 @@ type ExecContext struct {
 	// not the stored project, which does not hold it yet. Nil otherwise.
 	scriptFlows map[string]*selfFlow
 
+	// apiOnlyModules caches moduleStoresOnlyAPI per module ID: whether an
+	// 11.18+ app module, which stores every element API (ako/mxcli#3222).
+	apiOnlyModules map[model.ID]bool
+
+	// viewSourceScript is the script's context while check types a view
+	// entity's columns (validateViewEntityTypes): a source entity the script
+	// declares is not stored yet, and its attributes would otherwise leave
+	// the column untyped. Nil otherwise.
+	viewSourceScript *scriptContext
+
 	// checkMemo is what the check in progress has listed from the project,
 	// set for the length of one validateProgramWithWarnings and nil otherwise
 	// (validate_pass_memo.go).
@@ -96,8 +106,14 @@ type ExecContext struct {
 	// Fragments holds script-scoped fragment definitions.
 	Fragments map[string]*ast.DefineFragmentStmt
 
-	// Catalog provides MDL name resolution.
+	// Catalog provides MDL name resolution. Install one with setCatalog, so
+	// a catalog this context loaded is closed when it is replaced.
 	Catalog *catalog.Catalog
+
+	// sharedCatalog is the executor's catalog when this context was made. The
+	// executor owns it (syncBack hands it over and closes it); anything else in
+	// Catalog was loaded by this context and is this context's to close.
+	sharedCatalog *catalog.Catalog
 
 	// Cache holds per-session cached data for performance.
 	Cache *executorCache
@@ -149,8 +165,18 @@ type ExecContext struct {
 
 	// SyncCatalog propagates an asynchronously built catalog back to the
 	// Executor. Used by REFRESH CATALOG BACKGROUND so the goroutine can
-	// deliver the result after syncBack has already run.
-	SyncCatalog func(*catalog.Catalog)
+	// deliver the result after syncBack has already run. It reports whether
+	// the catalog was installed; when another catalog was installed after the
+	// statement that started the build, the result is closed instead.
+	SyncCatalog func(*catalog.Catalog) bool
+
+	// catalogGen is the executor's catalog generation this context's
+	// statement left behind: set when the context is made, and moved on by
+	// syncBack when the statement itself swapped the catalog. SyncCatalog
+	// compares against it, so a statement's own swap does not make its
+	// background build look stale (ako/mxcli#2770). Guarded by the
+	// executor's catalogMu.
+	catalogGen *uint64
 
 	// DescribingMicroflowHasReturnValue is set while rendering a microflow body.
 	// It lets activity formatting distinguish a terminal void EndEvent from an
@@ -173,6 +199,13 @@ type ExecContext struct {
 	// create or modify's diff (describedFlowStmt), which locates stored
 	// activities by the @position printed above them.
 	describeFullLayout bool
+
+	// describeExplicitLayout is `describe … with layout` (ako/mxcli#2591): a
+	// full-layout description that also states the annotations a full one
+	// leaves out because they equal the builder's default — @start at its
+	// derived spot, and each @anchor side. For tools that read a description
+	// back into a layout model, where "not stated" and "default" must differ.
+	describeExplicitLayout bool
 
 	// describeFallsOn is true while DESCRIBE walks a branch after which the
 	// description goes on printing statements within the same loop iteration —
@@ -365,15 +398,24 @@ func (ctx *ExecContext) ensureCache() {
 
 // trackModifiedDomainModel records a domain model that was modified during
 // execution, so it can be reconciled at the end of the program.
-func (ctx *ExecContext) trackModifiedDomainModel(moduleID model.ID, moduleName string) {
-	if ctx.Backend == nil || !ctx.Backend.IsConnected() {
+func (ctx *ExecContext) trackModifiedDomainModel(module *model.Module) {
+	if ctx.Backend == nil || !ctx.Backend.IsConnected() || module == nil {
 		return
 	}
 	ctx.ensureCache()
 	if ctx.Cache.modifiedDomainModels == nil {
 		ctx.Cache.modifiedDomainModels = make(map[model.ID]string)
 	}
-	ctx.Cache.modifiedDomainModels[moduleID] = moduleName
+	ctx.Cache.modifiedDomainModels[module.ID] = module.Name
+	// Whether it is a Marketplace module, from the module the statement already
+	// read, so the end-of-run layout reminder need not read it again
+	// (ako/mxcli#2555).
+	if isMarketplaceModule(nil, module) {
+		if ctx.Cache.marketplaceModules == nil {
+			ctx.Cache.marketplaceModules = make(map[model.ID]bool)
+		}
+		ctx.Cache.marketplaceModules[module.ID] = true
+	}
 }
 
 // trackCreatedMicroflow registers a microflow created during this session.
@@ -490,4 +532,23 @@ func (ctx *ExecContext) GetWidgetRegistry() *WidgetRegistry {
 	// widget rather than as an error.
 	ctx.widgetRegistry = LoadWidgetRegistry(ctx.MprPath)
 	return ctx.widgetRegistry
+}
+
+// setCatalog makes cat the context's catalog. The catalog it replaces is
+// closed when this context loaded it itself: overwriting it left its file
+// handle open, and on Windows .mxcli/catalog.db could then not be removed
+// (ako/mxcli#2861). The executor's shared catalog is never closed here.
+func (ctx *ExecContext) setCatalog(cat *catalog.Catalog) {
+	if old := ctx.Catalog; old != nil && old != cat && old != ctx.sharedCatalog {
+		old.Close()
+	}
+	ctx.Catalog = cat
+}
+
+// releaseCatalog closes a catalog this context loaded, for a context nothing
+// syncs back: an Executor method's throwaway context, or a statement the
+// wall-clock guard gave up on. Without it the catalog was installed nowhere
+// and never closed (ako/mxcli#2861).
+func (ctx *ExecContext) releaseCatalog() {
+	ctx.setCatalog(ctx.sharedCatalog)
 }

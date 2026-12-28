@@ -25,6 +25,11 @@ func ValidateMicroflow(stmt *ast.CreateMicroflowStmt) []linter.Violation {
 // action is not counted as declaring its output name (MDL063, #953). A nil
 // resolver knows no action, and every named call output counts.
 func validateMicroflowWith(stmt *ast.CreateMicroflowStmt, voids *voidCodeActions) []linter.Violation {
+	if body := restoreVoidReassignments(stmt.Parameters, stmt.Body, voids); len(body) > 0 && &body[0] != &stmt.Body[0] {
+		c := *stmt
+		c.Body = body
+		stmt = &c
+	}
 	v := &microflowValidator{
 		mfName:     stmt.Name.String(),
 		docType:    "microflow",
@@ -51,7 +56,21 @@ func validateMicroflowWith(stmt *ast.CreateMicroflowStmt, voids *voidCodeActions
 	}
 	v.params = stmt.Parameters
 	v.excluded = stmt.Excluded
+	v.appliesEntityAccess = stmt.ApplyEntityAccess != nil && *stmt.ApplyEntityAccess
 	v.validate(stmt.Body)
+	// A JavaScript action runs in the client: a microflow cannot call one.
+	// Measured on MxBuild 11.16.1, with and without an output variable: CE0009
+	// "This action is not supported in microflows." (check-gap f83)
+	forEachMicroflowStatement(stmt.Body, func(s ast.MicroflowStatement) {
+		js, ok := s.(*ast.CallJavaScriptActionStmt)
+		if !ok {
+			return
+		}
+		v.addViolation("MDL126", linter.SeverityError,
+			fmt.Sprintf("call javascript action %s: a JavaScript action runs in the client and is not supported in a microflow — "+
+				"mxbuild reports CE0009 \"This action is not supported in microflows.\"", js.ActionName),
+			"Call it from a nanoflow, or do the work in a Java action or the microflow itself.")
+	})
 	return v.violations
 }
 
@@ -104,6 +123,10 @@ type microflowValidator struct {
 	// validate_undefined_variable.go). Both are nil until initDefinedVariables.
 	definedVars       map[string]bool
 	undefinedReported map[string]bool
+	// iteratorExpr is set while an expression Mendix evaluates once per list
+	// item is checked: a find/filter predicate or an aggregate's expression.
+	// $currentObject is defined there and nowhere else in a flow.
+	iteratorExpr bool
 	// fragment marks the body of an `alter microflow|nanoflow` operation: a
 	// piece of a stored flow, whose notes `@annotation(existing: '…')` can
 	// attach to (ako/mxcli#1695). Anything else states a whole flow.
@@ -111,6 +134,10 @@ type microflowValidator struct {
 	// voids resolves which Java/JavaScript action calls target a void action;
 	// such a call declares no variable (MDL063, #953). May be nil.
 	voids *voidCodeActions
+	// appliesEntityAccess is a create with `@applyentityaccess`: it may not
+	// read System.Error or System.SoapFault attributes (CE0150,
+	// ako/mxcli#3161).
+	appliesEntityAccess bool
 }
 
 func (v *microflowValidator) addViolation(ruleID string, severity linter.Severity, message, suggestion string) {
@@ -132,6 +159,9 @@ func (v *microflowValidator) validate(body []ast.MicroflowStatement) {
 	v.checkListOperationIterator(body)
 	v.checkRetrieveLimitOneAsList(body)
 	v.checkRetrieveListAsObject(body)
+	// MDL-XPATH05: a list parameter, `create list` or list operation result in
+	// a retrieve's XPath is CE0161 (ako/mxcli#3115).
+	v.checkXPathListVariable(v.params, body)
 	v.checkShowMessageType(body)
 	// MDL-TEMPLATE01: a message written as an expression with `with (…)`
 	// (ako/mxcli#1683). Same function exec calls.
@@ -189,8 +219,20 @@ func (v *microflowValidator) validate(body []ast.MicroflowStatement) {
 	// by the build. See validate_microflow_ce_gaps.go for the measurements.
 	v.checkReturnInLoop(body)
 	v.checkDuplicateVariableNames(v.params, body)
+	// Check-gap sweep 14 f258/f259: system variable names. See
+	// validate_flow_system_variables.go.
+	v.checkReservedFlowVariableNames(v.params, body)
+	v.checkNanoflowSystemVariables(v.params, body)
 	// CE0023: a primitive where UNION/INTERSECT/SUBTRACT/EQUALS/CONTAINS need an object or list.
 	v.checkListOperandKinds(body)
+	v.checkObjectUsedAsList(v.params, body)
+	v.checkRollbackOfList(v.params, body)
+	// Check-gap sweep 9 f201-f204: loop events, nanoflow calls, list retrieve starts.
+	v.checkFlowStructure(v.params, body, true)
+	v.checkPrimitiveObjectAction(body)
+	v.checkCastPlacement(body)
+	// CE0771: a value two branches of one enumeration split both name.
+	v.checkEnumSplitDuplicateValues(body)
 	// ako/mxcli#962: the other half of #953's void-call finding — the name is
 	// inert both ways, so reading it is CE0109. See validate_void_call_output.go.
 	v.checkVoidCallOutputUse(v.params, body)
@@ -308,6 +350,7 @@ func (v *microflowValidator) walkBody(body []ast.MicroflowStatement) {
 			v.checkDivisionSlash("return", stmt.Value)
 			v.checkDateTimeLiterals("return", stmt.Value)
 		case *ast.IfStmt:
+			v.checkQualifiedCallInCondition(stmt.Condition)
 			v.checkDivisionSlash("if condition", stmt.Condition)
 			v.checkDateTimeLiterals("if condition", stmt.Condition)
 			v.walkBody(stmt.ThenBody)
@@ -358,52 +401,7 @@ func (v *microflowValidator) walkBody(body []ast.MicroflowStatement) {
 					v.emptyListVars[stmt.Variable] = true
 				}
 			}
-			// A bare `Module.X` declare type parses as TypeEnumeration with EnumRef
-			// (the documented entity/enum ambiguity); an explicit `Enumeration(...)`
-			// sets ExplicitEnum. Treat the ambiguous form — and a resolved
-			// TypeEntity — as an object declare.
-			if stmt.Type.Kind == ast.TypeEntity ||
-				(stmt.Type.Kind == ast.TypeEnumeration && stmt.Type.EnumRef != nil && !stmt.Type.ExplicitEnum) {
-				// Same restriction as lists (MDL040): a `declare` maps to a Create
-				// Variable activity, which only holds primitive types. An object type
-				// is rejected by Studio Pro/mxbuild with CE0053 ("Selected type is
-				// not allowed") — bare or initialized — plus CE0038 ("Value
-				// required") and CE7247 on any following `set`. Object variables must
-				// come from a microflow parameter, a retrieve, a create object, or a
-				// loop iterator; there is no Create Variable form for them. mxcli
-				// check previously passed this, so the invalid microflow surfaced
-				// only later in mxbuild.
-				typeName := stmt.Variable
-				switch {
-				case stmt.Type.EntityRef != nil:
-					typeName = stmt.Type.EntityRef.String()
-				case stmt.Type.EnumRef != nil:
-					typeName = stmt.Type.EnumRef.String()
-				}
-				// With a project (or a script that creates it), the bare name may be
-				// known to be an ENUMERATION: then this is no object declare, exec
-				// writes it as the enumeration variable and it builds (measured
-				// 11.15.0, mendixlabs/mxcli#1516). Say so, as a warning naming
-				// describe's spelling, instead of refusing it as an object.
-				if stmt.Type.Kind == ast.TypeEnumeration &&
-					v.voids.declaredTypeKindOf(typeName) == declKindEnumeration {
-					v.addViolation("MDL043", linter.SeverityWarning,
-						fmt.Sprintf("declare '$%s' names the enumeration %s bare, which reads as an object type "+
-							"wherever the project is not at hand — without -p, check refuses it as an object "+
-							"declare (CE0053). Write `declare $%s enum %s = empty`, the spelling describe prints "+
-							"(Enumeration(%s) is accepted too).",
-							stmt.Variable, typeName, stmt.Variable, typeName, typeName),
-						fmt.Sprintf("Write `declare $%s enum %s = empty;`", stmt.Variable, typeName))
-				} else {
-					v.addViolation("MDL043", linter.SeverityError,
-						fmt.Sprintf("declare '$%s' creates an object variable of type %s, but Mendix does not allow the "+
-							"Create Variable activity to hold an object (CE0053). "+
-							"Get the object from a microflow parameter, a retrieve, or a create object instead — do not declare an object variable. "+
-							"(If %s is an enumeration, write it as `enum %s`.)",
-							stmt.Variable, typeName, typeName, typeName),
-						"Accept the object as a parameter, use retrieve, or use create object — do not declare an object variable")
-				}
-			}
+			v.checkObjectDeclare(stmt)
 			// Register the declared variable's kind for later assignment checks,
 			// and flag a Decimal initial value assigned to an Integer/Long declare.
 			if k, ok := astKindToExprKind(stmt.Type.Kind); ok {
@@ -445,11 +443,23 @@ func (v *microflowValidator) walkBody(body []ast.MicroflowStatement) {
 				v.checkXPathOQLComparisons(stmt.Variable, stmt.Where)
 				v.checkXPathIdConstraint(stmt.Variable, xp)
 				v.checkXPathVariableTraversal(stmt.Variable, xp)
+				if !v.fragment {
+					// check-gap f281, measured on MxBuild 11.18.0: `[Name =
+					// $Nope]` with $Nope defined nowhere is CE0109 "Undefined
+					// variable 'Nope'."; a declared variable or a parameter builds.
+					for _, n := range xpathVariableOperands(stmt.Where) {
+						v.checkUndefinedVariables(fmt.Sprintf("retrieve $%s where […]", stmt.Variable), "$"+strings.TrimPrefix(n, "$"))
+					}
+				}
 			}
 		case *ast.SynchronizeStmt:
 			v.checkSynchronizeIsNanoflowOnly()
 		case *ast.SendEmailStmt:
 			v.checkSendEmail(stmt)
+		case *ast.IncrementCounterStmt:
+			v.checkMeterActivity("increment counter", stmt.Name, stmt.By)
+		case *ast.SetGaugeStmt:
+			v.checkMeterActivity("set gauge", stmt.Name, stmt.Value)
 		case *ast.ListOperationStmt:
 			v.checkRangeHasABound(stmt)
 		case *ast.WhileStmt:
@@ -604,9 +614,11 @@ func (v *microflowValidator) checkStmtExprFunctions(s ast.MicroflowStatement) {
 		// The #1033 repro put the unknown call in a log message, which was never
 		// walked — in a microflow either.
 		v.checkExprFunctions("log node", stmt.Node)
+		v.checkLogNodeString(stmt.Node)
 		v.checkExprFunctions("log message", stmt.Message)
 		for _, tp := range stmt.Template {
 			v.checkExprFunctions(fmt.Sprintf("log template {%d}", tp.Index), tp.Value)
+			v.checkTemplateArgumentString("log", tp.Index, tp.Value)
 		}
 	case *ast.ShowMessageStmt:
 		// ako/mxcli#2199: never walked, so `show message information (…)` — a
@@ -615,11 +627,151 @@ func (v *microflowValidator) checkStmtExprFunctions(s ast.MicroflowStatement) {
 		v.checkExprFunctions("show message", stmt.Message)
 		for i, arg := range stmt.TemplateArgs {
 			v.checkExprFunctions(fmt.Sprintf("show message template {%d}", i+1), arg)
+			v.checkTemplateArgumentString("show message", i+1, arg)
 		}
 	case *ast.ValidationFeedbackStmt:
 		v.checkExprFunctions("validation feedback", stmt.Message)
 		for i, arg := range stmt.TemplateArgs {
 			v.checkExprFunctions(fmt.Sprintf("validation feedback template {%d}", i+1), arg)
+			v.checkTemplateArgumentString("validation feedback", i+1, arg)
+		}
+	case *ast.RestCallStmt:
+		// ako/mxcli#2408: an unknown function in a REST call's URL, header,
+		// body or timeout passed check and exec and failed the build with
+		// CE0117 at the activity — none of them was walked.
+		v.checkExprFunctions("call rest service URL", stmt.URL)
+		for _, p := range stmt.URLParams {
+			v.checkExprFunctions(fmt.Sprintf("call rest service URL template {%d}", p.Index), p.Value)
+		}
+		for _, h := range stmt.Headers {
+			v.checkExprFunctions(fmt.Sprintf("call rest service header '%s'", h.Name), h.Value)
+		}
+		if stmt.Auth != nil {
+			v.checkExprFunctions("call rest service username", stmt.Auth.Username)
+			v.checkExprFunctions("call rest service password", stmt.Auth.Password)
+		}
+		if stmt.Body != nil {
+			v.checkExprFunctions("call rest service body", stmt.Body.Template)
+			for _, p := range stmt.Body.TemplateParams {
+				v.checkExprFunctions(fmt.Sprintf("call rest service body template {%d}", p.Index), p.Value)
+			}
+		}
+		v.checkExprFunctions("call rest service timeout", stmt.Timeout)
+	// ako/mxcli#3091: none of the statements below was walked, so an
+	// undefined variable or an unknown function in a call argument, a page
+	// parameter, a split or while condition, an e-mail or a metric passed
+	// check — the build reports CE0109 / CE0117 at the activity.
+	// TestEveryStatementExpressionIsChecked fails when a slot is missed.
+	case *ast.CallMicroflowStmt:
+		v.checkCallArgExprFunctions("call microflow "+stmt.MicroflowName.String(), stmt.Arguments)
+	case *ast.CallNanoflowStmt:
+		v.checkCallArgExprFunctions("call nanoflow "+stmt.NanoflowName.String(), stmt.Arguments)
+	case *ast.CallJavaActionStmt:
+		v.checkCallArgExprFunctions("call java action "+stmt.ActionName.String(), stmt.Arguments)
+	case *ast.CallJavaScriptActionStmt:
+		v.checkCallArgExprFunctions("call javascript action "+stmt.ActionName.String(), stmt.Arguments)
+	case *ast.CallExternalActionStmt:
+		v.checkCallArgExprFunctions("call external action "+stmt.ServiceName.String()+"."+stmt.ActionName, stmt.Arguments)
+	case *ast.CallWorkflowStmt:
+		v.checkCallArgExprFunctions("call workflow "+stmt.Workflow.String(), stmt.Arguments)
+	case *ast.CallWebServiceStmt:
+		v.checkCallArgExprFunctions("call web service "+stmt.OperationName, stmt.Arguments)
+		v.checkExprFunctions("call web service timeout", stmt.Timeout)
+	case *ast.ExecuteDatabaseQueryStmt:
+		v.checkCallArgExprFunctions("execute database query "+stmt.QueryName, stmt.Arguments)
+		v.checkCallArgExprFunctions("execute database query "+stmt.QueryName+" connection", stmt.ConnectionArguments)
+	case *ast.ShowPageStmt:
+		for _, a := range stmt.Arguments {
+			v.checkExprFunctions(fmt.Sprintf("show page %s parameter '$%s'", stmt.PageName.String(), a.ParamName), a.Value)
+		}
+		v.checkExprFunctions("show page NumberOfPagesToClose", stmt.NumberOfPagesToClose)
+	case *ast.EnumSplitStmt:
+		v.checkExprFunctions("split condition", stmt.Condition)
+	case *ast.WhileStmt:
+		v.checkExprFunctions("while condition", stmt.Condition)
+	case *ast.AddToListStmt:
+		v.checkExprFunctions(fmt.Sprintf("add to '$%s'", stmt.List), stmt.Value)
+	case *ast.ImportFromMappingStmt:
+		v.checkExprFunctions("import from mapping limit", stmt.LimitExpr)
+		v.checkExprFunctions("import from mapping offset", stmt.OffsetExpr)
+	case *ast.WorkflowOperationStmt:
+		v.checkExprFunctions("workflow operation reason", stmt.Reason)
+		for _, p := range stmt.ReasonParams {
+			v.checkExprFunctions("workflow operation reason", p.Value)
+		}
+	case *ast.SendEmailStmt:
+		for _, e := range stmt.Expressions() {
+			v.checkExprFunctions("send email", e)
+		}
+	case *ast.AssertStmt:
+		for _, e := range stmt.Expressions() {
+			v.checkExprFunctions("assert", e)
+		}
+	case *ast.IncrementCounterStmt:
+		for _, e := range stmt.Expressions() {
+			v.checkExprFunctions("increment counter", e)
+		}
+	case *ast.SetGaugeStmt:
+		for _, e := range stmt.Expressions() {
+			v.checkExprFunctions("set gauge", e)
+		}
+	case *ast.ListOperationStmt:
+		// ako/mxcli#3080: a find / filter predicate and a range's bounds were
+		// never walked, so an undefined variable or an unknown function there
+		// passed check. $currentObject is implicit (implicitVariables); an
+		// undefined path base is MDL-LISTOP01's, which runs first.
+		op := strings.ToLower(stmt.Operation.String())
+		v.checkListOperands(op, stmt.InputVariable, stmt.SecondVariable)
+		v.iteratorExpr = true
+		v.checkExprFunctions(fmt.Sprintf("%s $%s condition", op, stmt.InputVariable), stmt.Condition)
+		v.iteratorExpr = false
+		v.checkExprFunctions(fmt.Sprintf("%s $%s offset", op, stmt.InputVariable), stmt.OffsetExpr)
+		v.checkExprFunctions(fmt.Sprintf("%s $%s limit", op, stmt.InputVariable), stmt.LimitExpr)
+	case *ast.AggregateListStmt:
+		// ako/mxcli#3080: ANY/ALL WHERE, SUM … OF and REDUCE … USING.
+		op := strings.ToLower(stmt.Operation.String())
+		v.checkListOperands(op, stmt.InputVariable)
+		v.iteratorExpr = true
+		v.checkExprFunctions(fmt.Sprintf("%s $%s expression", op, stmt.InputVariable), stmt.Expression)
+		v.iteratorExpr = false
+		v.checkExprFunctions(fmt.Sprintf("%s $%s initial value", op, stmt.InputVariable), stmt.InitialValue)
+	case *ast.SendRestRequestStmt:
+		// The parameter values are expressions held as text.
+		for _, p := range stmt.Parameters {
+			if strings.TrimSpace(p.Expression) == "" {
+				continue
+			}
+			v.checkExprFunctions(fmt.Sprintf("send rest request %s parameter '$%s'", stmt.Operation.String(), p.Name),
+				&ast.SourceExpr{Source: p.Expression})
+		}
+	}
+}
+
+// checkListOperands runs MDL098 over the variables a list operation or an
+// aggregate operates on. They are names, not expressions, so the expression walk
+// above never read them: `$c = count $missing;` passed check while the build
+// fails it with CE0109 (follow-up to ako/mxcli#3080). An operand that did not
+// reduce to a variable leaves the name empty and is MDL-LISTOP02's report.
+func (v *microflowValidator) checkListOperands(op string, names ...string) {
+	if v.fragment {
+		// An alter fragment's variables are declared by the stored flow.
+		return
+	}
+	for _, n := range names {
+		if n != "" {
+			v.checkUndefinedVariables(fmt.Sprintf("%s $%s", op, n), "$"+n)
+		}
+	}
+}
+
+// checkCallArgExprFunctions walks a call's argument values and the template
+// parameters a text-template argument fills.
+func (v *microflowValidator) checkCallArgExprFunctions(call string, args []ast.CallArgument) {
+	for _, a := range args {
+		label := fmt.Sprintf("%s argument '%s'", call, a.Name)
+		v.checkExprFunctions(label, a.Value)
+		for _, p := range a.TemplateParams {
+			v.checkExprFunctions(fmt.Sprintf("%s template {%d}", label, p.Index), p.Value)
 		}
 	}
 }
@@ -638,7 +790,12 @@ func (v *microflowValidator) checkExprFunctions(label string, expr ast.Expressio
 	if src == "" {
 		return
 	}
-	v.checkUndefinedVariables(label, src)
+	v.checkErrorAttributeEntityAccess(label, src)
+	if !v.fragment {
+		// An alter fragment's variables are declared by the stored flow,
+		// which the fragment cannot see (ako/mxcli#3072).
+		v.checkUndefinedVariables(label, src)
+	}
 	for _, u := range exprcheck.UnknownFunctionCalls(src) {
 		var suggestion string
 		if mendixAggregateFuncs[strings.ToLower(u.Name)] {
@@ -673,8 +830,17 @@ func (v *microflowValidator) checkExprFunctions(label string, expr ast.Expressio
 	// parameters, declared variables — need no project. The codes are
 	// exprcheck's own, as on the catalog tier; that tier only runs on a script
 	// this one passed, so the two never report the same call.
-	for _, h := range exprcheck.BuiltinCallHints(src, v.varKinds) {
-		v.addViolation(h.Code, linter.SeverityError, label+": "+h.Problem, h.Fix)
+	if !v.fragment {
+		// The kinds come from the flow's parameters and declares.
+		// A nanoflow runs in the client, where formatDecimal and parseDecimal
+		// take no format (ako/mxcli#3219).
+		builtinHints := exprcheck.BuiltinCallHints
+		if v.docType == "nanoflow" {
+			builtinHints = exprcheck.BuiltinClientCallHints
+		}
+		for _, h := range builtinHints(src, v.varKinds) {
+			v.addViolation(h.Code, linter.SeverityError, label+": "+h.Problem, h.Fix)
+		}
 	}
 	v.checkRegexTrailingBackslash(label, src)
 }
@@ -826,11 +992,25 @@ func (h xpathAssocEmptyHit) test() string { return h.Assoc + " " + h.Op + " empt
 
 // fix is the spelling Mendix XPath accepts: a path to the associated object
 // tests its presence, `not(…)` around it its absence.
+//
+// Without the project the name cannot be told apart from `Assoc.Attr`, an
+// association and an attribute of its other end with the entity step
+// missing; that reading is the one an agent hit (ako/mxcli#2491), and the
+// absence fix kept the dotted name, so both are offered. `check -p` says
+// which it is.
 func (h xpathAssocEmptyHit) fix() string {
+	var fix string
 	if h.Op == "!=" {
-		return fmt.Sprintf("Test for the presence of the associated object with a path: `[%s/<Module.TargetEntity>]`.", h.Assoc)
+		fix = fmt.Sprintf("Test for the presence of the associated object with a path: `[%s/<Module.TargetEntity>]`.", h.Assoc)
+	} else {
+		fix = fmt.Sprintf("Test for the absence of the associated object with negation: `[not(%s/<Module.TargetEntity>)]`.", h.Assoc)
 	}
-	return fmt.Sprintf("Test for the absence of the associated object with negation: `[not(%s/<Module.TargetEntity>)]`.", h.Assoc)
+	if dot := strings.LastIndex(h.Assoc, "."); dot > 0 {
+		assoc, attr := h.Assoc[:dot], h.Assoc[dot+1:]
+		fix += fmt.Sprintf(" If `%s` is an association and `%s` an attribute of the entity it leads to, the entity step is missing: "+
+			"`[<Module>.%s/<Module.TargetEntity>/%s %s empty]`.", assoc, attr, assoc, attr, h.Op)
+	}
+	return fix
 }
 
 // xpathAssociationEmptyMatches returns the module-qualified associations an
@@ -862,10 +1042,17 @@ func (v *microflowValidator) checkXPathAssociationEmpty(variable, xpath string) 
 				"(CE0161 \"Error(s) in XPath constraint\") — `empty` compares attributes, not associations", variable, h.test()),
 			h.fix())
 	}
+	for _, path := range xpathBareAssociationTerms(xpath) {
+		v.addViolation("MDL047", linter.SeverityError,
+			bareAssociationMessage(fmt.Sprintf("retrieve '$%s' constraint", variable), path),
+			bareAssociationFix(path))
+	}
 }
 
-// xpathExpressionOnlyFunctions maps the Mendix EXPRESSION functions an XPath
-// constraint does not have to the XPath function that does the same thing. The
+// xpathExpressionOnlyFunctions gives specific advice for Mendix EXPRESSION
+// functions an XPath constraint does not have (what is flagged at all is the
+// allow-list xpathFunctions below): the XPath function that does the same thing.
+// The
 // two languages sit side by side in a microflow and are easy to mix: measured on
 // mxbuild 11.13.0, `startsWith(Title, 'X')` and `endsWith(Title, 'X')` in a
 // retrieve constraint are CE0161 "Error(s) in XPath constraint" while
@@ -889,34 +1076,103 @@ var xpathExpressionOnlyFunctionFixes = map[string]string{
 		"drop the getKey(): `[Status = $EnumVariable]`, or a literal `[Status = 'Key']`.",
 }
 
+// xpathFunctions are the functions an XPath constraint has — an ALLOW-list.
+// It used to be the deny-list above alone, so every other expression function
+// passed check and exec and failed the build: RoosterV2 FINDINGS.md S6 wrote
+// `[Datum = subtractDaysUTC($Datum, 1)]`, CE0161 on mx check 11.17.0.
+//
+// Each name is measured clean on mx check 11.17.0 in a retrieve constraint
+// (the full table is in xpath_function_allowlist_test.go). Two surprises the
+// docs do not prepare for: `length()` and the aggregates count/avg/sum/min/max
+// are accepted too, so they are here — this rule blocks exec, and a name
+// missing from this list refuses valid MDL. The names are case-sensitive:
+// `Contains(`, `True(`, `week-from-datetime(` are all CE0161. `reversed()` is
+// only meaningful as a path step (`[Assoc[reversed()]/…]`) and is allowed
+// wherever it appears.
+var xpathFunctions = map[string]bool{
+	"contains": true, "starts-with": true, "ends-with": true,
+	"not": true, "true": true, "false": true,
+	"string-length": true, "length": true,
+	"count": true, "avg": true, "sum": true, "min": true, "max": true,
+	"year-from-dateTime": true, "month-from-dateTime": true, "day-from-dateTime": true,
+	"hours-from-dateTime": true, "minutes-from-dateTime": true, "seconds-from-dateTime": true,
+	"quarter-from-dateTime": true, "day-of-year-from-dateTime": true,
+	"weekday-from-dateTime": true, "week-from-dateTime": true,
+	"reversed": true,
+}
+
+// xpathOperatorWords are words a `(` can follow without being a call: `and (`
+// groups, it does not call `and`.
+var xpathOperatorWords = map[string]bool{"and": true, "or": true, "not": true, "div": true, "mod": true}
+
 // xpathFunctionCallRe matches a function call and the character before it. A
-// `-` or word character before the name is part of another name.
+// `-` or word character before the name is part of another name; a `.` makes
+// it the last part of a qualified name.
 var xpathFunctionCallRe = regexp.MustCompile(`(^|[^\w.-])([A-Za-z_][\w-]*)\s*\(`)
 
-// xpathExpressionFunctionHits returns the expression-only functions an XPath
-// constraint calls, outside string literals.
+// xpathExpressionFunctionHits returns, in order, the functions an XPath
+// constraint calls outside string literals that XPath does not have.
 func xpathExpressionFunctionHits(xpath string) []string {
 	var out []string
 	for _, m := range xpathFunctionCallRe.FindAllStringSubmatch(blankXPathLiterals(xpath), -1) {
-		if _, ok := xpathExpressionOnlyFunctions[m[2]]; ok {
-			out = append(out, m[2])
+		name := m[2]
+		if xpathFunctions[name] || xpathOperatorWords[strings.ToLower(name)] {
+			continue
 		}
+		out = append(out, name)
 	}
 	return out
 }
 
-// checkXPathFunctionNames flags (MDL091) an expression-language function in a
-// retrieve constraint.
+// xpathFunctionCaseVariant returns the XPath spelling of a name that differs
+// from an XPath function only in letter case, or "".
+func xpathFunctionCaseVariant(name string) string {
+	for fn := range xpathFunctions {
+		if strings.EqualFold(fn, name) {
+			return fn
+		}
+	}
+	return ""
+}
+
+// xpathFunctionFix is the suggestion for a function XPath does not have. inFlow
+// says whether the constraint sits where a variable can hold a computed value.
+func xpathFunctionFix(fn string, inFlow bool) string {
+	if xp, ok := xpathExpressionOnlyFunctions[fn]; ok {
+		if xp != "" {
+			return fmt.Sprintf("Use the XPath function `%s()` in a retrieve constraint.", xp)
+		}
+		return xpathExpressionOnlyFunctionFixes[fn]
+	}
+	if xp := xpathFunctionCaseVariant(fn); xp != "" {
+		return fmt.Sprintf("XPath function names are case-sensitive: write `%s()`.", xp)
+	}
+	if inFlow {
+		return fmt.Sprintf("Compute it into a variable first, then compare with the variable: "+
+			"`declare $Value <its type> = %s(…);` before the retrieve, then `[Attr = $Value]` in the constraint.", fn)
+	}
+	return "This constraint has no variables to compute the value into. Use only XPath functions " +
+		"(contains, starts-with, ends-with, string-length, not, true, false, the *-from-dateTime family), " +
+		"or retrieve in a microflow, where the value can be computed into a variable first."
+}
+
+// xpathFunctionMessage is the MDL091 message for fn in the constraint at where.
+func xpathFunctionMessage(where, fn string) string {
+	if _, ok := xpathExpressionOnlyFunctions[fn]; ok {
+		return fmt.Sprintf("%s calls `%s()`, which is a Mendix expression function — XPath "+
+			"does not have it, and mxbuild reports CE0161 \"Error(s) in XPath constraint\"", where, fn)
+	}
+	return fmt.Sprintf("%s calls `%s()`, which is not an XPath function — mxbuild reports CE0161 "+
+		"\"Error(s) in XPath constraint\"", where, fn)
+}
+
+// checkXPathFunctionNames flags (MDL091) a function a retrieve constraint calls
+// that XPath does not have.
 func (v *microflowValidator) checkXPathFunctionNames(variable, xpath string) {
 	for _, fn := range xpathExpressionFunctionHits(xpath) {
-		fix := xpathExpressionOnlyFunctionFixes[fn]
-		if xp := xpathExpressionOnlyFunctions[fn]; xp != "" {
-			fix = fmt.Sprintf("Use the XPath function `%s()` in a retrieve constraint.", xp)
-		}
 		v.addViolation("MDL091", linter.SeverityError,
-			fmt.Sprintf("retrieve '$%s' constraint calls `%s()`, which is a Mendix expression function — XPath "+
-				"does not have it, and mxbuild reports CE0161 \"Error(s) in XPath constraint\"", variable, fn),
-			fix)
+			xpathFunctionMessage(fmt.Sprintf("retrieve '$%s' constraint", variable), fn),
+			xpathFunctionFix(fn, true))
 	}
 }
 
@@ -1315,6 +1571,8 @@ func stmtActivityName(stmt ast.MicroflowStatement) string {
 		return "call web service"
 	case *ast.ExecuteDatabaseQueryStmt:
 		return "execute database query"
+	case *ast.CallMLModelStmt:
+		return "call ml model"
 	default:
 		return "Activity"
 	}
@@ -1474,47 +1732,100 @@ func isUnconditionalTrueWhile(s *ast.WhileStmt) bool {
 // referenced in subsequent statements at the same level.
 func (v *microflowValidator) checkBranchScoping(body []ast.MicroflowStatement) {
 	// Collect variables that are only declared inside branches
-	branchVars := make(map[string]string) // varName -> "IF branch" / "ELSE branch" / "ON ERROR body"
+	branchVars := make(map[string]branchVar)
+
+	// note records what each branch of a split declares. A name declared in a
+	// branch that reaches the end of the split is certainly out of scope after it
+	// when another branch reaches the end too: measured on MxBuild 11.18.0
+	// (check-gap f257), `if $B then declare $v …; end if; return $v` is CE0108
+	// "Variable 'v' is defined but not in scope at this location.", and so are
+	// the same in an else branch, a case branch, and an if nested in a branch.
+	// When every other branch leaves the flow (return, raise error, break,
+	// continue) the name IS in scope after the split, and it builds clean
+	// (measured: else returns, then returns and else declares, the other case
+	// branches return) — those are not reported. A name declared in two
+	// branches that both reach the end is CE0111, another rule's. A branch that
+	// leaves the flow itself keeps the old warning: that was not measured.
+	note := func(branches [][]ast.MicroflowStatement, labels []string, judge bool) {
+		through := make([]bool, len(branches))
+		for i, b := range branches {
+			through[i] = !bodyLeavesFlow(b)
+		}
+		declaredIn := make([]map[string]bool, len(branches))
+		for i, b := range branches {
+			declaredIn[i] = collectDeclaredVars(b)
+		}
+		for i := range branches {
+			for name := range declaredIn[i] {
+				if !judge || !through[i] {
+					branchVars[name] = branchVar{scope: labels[i]}
+					continue
+				}
+				otherThrough, otherDeclares := false, false
+				for j := range branches {
+					if j == i || !through[j] {
+						continue
+					}
+					otherThrough = true
+					if declaredIn[j][name] {
+						otherDeclares = true
+					}
+				}
+				switch {
+				case otherDeclares:
+					// CE0111 "Duplicate variable name": not this rule's.
+				case otherThrough:
+					branchVars[name] = branchVar{scope: labels[i], certain: true}
+				case len(branches) == 1:
+					// No other branch to judge by (a one-branch case split is
+					// MDL056's): the old warning.
+					branchVars[name] = branchVar{scope: labels[i]}
+				default:
+					// Every other branch leaves: in scope after the split.
+				}
+			}
+		}
+	}
 
 	for i, s := range body {
 		switch stmt := s.(type) {
 		case *ast.MergeStmt:
 			// See the break below: past a merge, branch-declared variables
 			// are the joins' business, not this linear check's.
-			branchVars = make(map[string]string)
+			branchVars = make(map[string]branchVar)
 		case *ast.IfStmt:
-			// Collect vars declared in THEN branch
-			for varName := range collectDeclaredVars(stmt.ThenBody) {
-				branchVars[varName] = "if branch"
-			}
-			// Collect vars declared in ELSE branch
-			for varName := range collectDeclaredVars(stmt.ElseBody) {
-				branchVars[varName] = "else branch"
-			}
+			// A missing else is an empty branch that reaches the end.
+			note([][]ast.MicroflowStatement{stmt.ThenBody, stmt.ElseBody},
+				[]string{"if branch", "else branch"}, true)
 			// Recurse into branches for nested scoping checks
 			v.checkBranchScoping(stmt.ThenBody)
 			v.checkBranchScoping(stmt.ElseBody)
 		case *ast.EnumSplitStmt:
+			var branches [][]ast.MicroflowStatement
+			var labels []string
 			for _, c := range stmt.Cases {
-				for varName := range collectDeclaredVars(c.Body) {
-					branchVars[varName] = "enum split branch"
-				}
+				branches = append(branches, c.Body)
+				labels = append(labels, "enum split branch")
 				v.checkBranchScoping(c.Body)
 			}
-			for varName := range collectDeclaredVars(stmt.ElseBody) {
-				branchVars[varName] = "enum split else branch"
+			if len(stmt.ElseBody) > 0 {
+				branches = append(branches, stmt.ElseBody)
+				labels = append(labels, "enum split else branch")
 			}
+			note(branches, labels, true)
 			v.checkBranchScoping(stmt.ElseBody)
 		case *ast.InheritanceSplitStmt:
+			// Not measured for split type: the old warning, unjudged.
+			var branches [][]ast.MicroflowStatement
+			var labels []string
 			for _, c := range stmt.Cases {
-				for varName := range collectDeclaredVars(c.Body) {
-					branchVars[varName] = "split type branch"
-				}
+				branches = append(branches, c.Body)
+				labels = append(labels, "split type branch")
 				v.checkBranchScoping(c.Body)
 			}
-			for varName := range collectDeclaredVars(stmt.ElseBody) {
-				branchVars[varName] = "split type else branch"
-			}
+			branches = append(branches, stmt.ElseBody)
+			labels = append(labels, "split type else branch")
+			note(branches, labels, false)
 			v.checkBranchScoping(stmt.ElseBody)
 		case *ast.LoopStmt:
 			v.checkBranchScoping(stmt.Body)
@@ -1523,7 +1834,7 @@ func (v *microflowValidator) checkBranchScoping(body []ast.MicroflowStatement) {
 		// Check ON ERROR bodies
 		if eh := stmtErrorHandling(s); eh != nil && len(eh.Body) > 0 {
 			for varName := range collectDeclaredVars(eh.Body) {
-				branchVars[varName] = "on error body"
+				branchVars[varName] = branchVar{scope: "on error body"}
 			}
 			v.checkBranchScoping(eh.Body)
 		}
@@ -1540,18 +1851,62 @@ func (v *microflowValidator) checkBranchScoping(body []ast.MicroflowStatement) {
 					break
 				}
 				for _, refVar := range referencedVars(subsequent) {
-					if scope, ok := branchVars[refVar]; ok {
+					bv, ok := branchVars[refVar]
+					if !ok {
+						continue
+					}
+					if bv.certain {
+						v.addViolation("MDL005", linter.SeverityError,
+							fmt.Sprintf("variable '$%s' is declared inside %s but used after it, where another "+
+								"branch reaches too — mxbuild rejects this with CE0108 \"Variable '%s' is "+
+								"defined but not in scope at this location.\"", refVar, bv.scope, refVar),
+							fmt.Sprintf("Declare '$%s' before the split and set it in the branch, or use it "+
+								"inside the branch", refVar))
+					} else {
 						v.addViolation("MDL005", linter.SeverityWarning,
 							fmt.Sprintf("variable '$%s' is declared inside %s but used outside",
-								refVar, scope),
+								refVar, bv.scope),
 							fmt.Sprintf("Declare '$%s' before the if/else block", refVar))
-						// Remove to avoid duplicate warnings
-						delete(branchVars, refVar)
 					}
+					// Remove to avoid duplicate warnings
+					delete(branchVars, refVar)
 				}
 			}
 		}
 	}
+}
+
+// branchVar is a name declared inside a branch: where, and whether using it
+// after the split is certainly CE0108 (see checkBranchScoping).
+type branchVar struct {
+	scope   string
+	certain bool
+}
+
+// bodyLeavesFlow reports whether every path through the body leaves the flow
+// before its end: a return, a raise error, or a break or continue of the
+// enclosing loop. An empty body does not.
+func bodyLeavesFlow(stmts []ast.MicroflowStatement) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	switch s := stmts[len(stmts)-1].(type) {
+	case *ast.ReturnStmt, *ast.RaiseErrorStmt, *ast.BreakStmt, *ast.ContinueStmt:
+		return true
+	case *ast.IfStmt:
+		return len(s.ElseBody) > 0 && bodyLeavesFlow(s.ThenBody) && bodyLeavesFlow(s.ElseBody)
+	case *ast.EnumSplitStmt:
+		if len(s.Cases) == 0 {
+			return false
+		}
+		for _, c := range s.Cases {
+			if !bodyLeavesFlow(c.Body) {
+				return false
+			}
+		}
+		return true
+	}
+	return bodyReturns(stmts)
 }
 
 // collectDeclaredVars returns the set of variable names declared in a body.
@@ -1582,6 +1937,10 @@ func collectDeclaredVars(body []ast.MicroflowStatement) map[string]bool {
 				vars[stmt.OutputVariable] = true
 			}
 		case *ast.CallJavaScriptActionStmt:
+			if stmt.OutputVariable != "" {
+				vars[stmt.OutputVariable] = true
+			}
+		case *ast.CallMLModelStmt:
 			if stmt.OutputVariable != "" {
 				vars[stmt.OutputVariable] = true
 			}
@@ -1832,7 +2191,7 @@ func (v *microflowValidator) checkInheritanceSplitSpelling(stmt *ast.Inheritance
 		v.addViolation("MDL065", linter.SeverityWarning,
 			fmt.Sprintf("split type '$%s' uses `else`, which reads as a default branch and is not one: "+
 				"it is Mendix's `(empty)` flow, taken when the object is null. Mendix still requires an "+
-				"outgoing flow for every subtype and for the base entity (CE0090)", stmt.Variable),
+				"outgoing flow for the subject's own entity (CE0090)", stmt.Variable),
 			"Write `when (empty) then …` instead — same flow, accurate name. "+
 				"To handle unmatched types, add a `when <BaseEntity> then …` branch.")
 	}
@@ -1843,15 +2202,17 @@ func (v *microflowValidator) checkInheritanceSplitSpelling(stmt *ast.Inheritance
 // TestKnownAnnotationsMatchTheVisitor, because a name added to one and not the
 // other either rejects a valid annotation or silently drops an invalid one.
 var knownActivityAnnotations = map[string]bool{
-	"position":   true,
-	"caption":    true,
-	"color":      true,
-	"annotation": true,
-	"excluded":   true,
-	"anchor":     true,
-	"curve":      true,
-	"merge":      true,
-	"start":      true,
+	"position":      true,
+	"caption":       true,
+	"color":         true,
+	"annotation":    true,
+	"excluded":      true,
+	"anchor":        true,
+	"curve":         true,
+	"merge":         true,
+	"start":         true,
+	"documentation": true, // ako/mxcli#2328
+	"size":          true, // a loop's box, ako/mxcli#2369
 }
 
 // invalidAnchorRule refuses an @anchor parameter the visitor could not use.
@@ -1915,6 +2276,8 @@ func (v *microflowValidator) checkCaseAnchors(s ast.MicroflowStatement, ann *ast
 // An error rather than a warning: the statement's meaning silently differs from
 // what was written, and warnings on a generated script are not read. (#884)
 func (v *microflowValidator) checkUnknownAnnotations(s ast.MicroflowStatement) {
+	v.checkLoopBodyCoordinates(s) // MDL-LOOP01, ako/mxcli#2583
+	v.checkDecisionCaption(s)     // MDL-CAPTION01, ako/mxcli#2685
 	ann := ast.StatementAnnotations(s)
 	if ann == nil {
 		return
@@ -1923,7 +2286,22 @@ func (v *microflowValidator) checkUnknownAnnotations(s ast.MicroflowStatement) {
 		v.addViolation("MDL060", linter.SeverityError,
 			fmt.Sprintf("`@curve` parameter `%s` is not a whole-number (x, y) pair", bad),
 			"A sequence flow's shape is two bezier control vectors, each a pixel offset from its end "+
-				"of the line: `@curve(from: (40, -90), to: (-40, 90))`. Only `from:` and `to:` are accepted.")
+				"of the line: `@curve(from: (40, -90), to: (-40, 90))`. Only `from:` and `to:` are accepted, "+
+				"and on an IF one curve per outcome: `@curve(true: (from: …, to: …), false: (…))`.")
+	}
+	if _, isIf := s.(*ast.IfStmt); !isIf {
+		for _, key := range []struct {
+			name string
+			set  bool
+		}{{"true", ann.TrueCurve != nil}, {"false", ann.FalseCurve != nil}} {
+			if key.set {
+				v.addViolation("MDL060", linter.SeverityError,
+					fmt.Sprintf("`@curve` parameter `%s: (…)` names an IF outcome, but it is not on an IF, "+
+						"so the edge keeps its stored shape", key.name),
+					"Only an IF has true and false outcomes (ako/mxcli#2592); the flow leaving any other "+
+						"statement is `@curve(from: (x, y), to: (x, y))`.")
+			}
+		}
 	}
 	for _, bad := range ann.InvalidAnchors {
 		v.addViolation(invalidAnchorRule, linter.SeverityError,
@@ -1932,7 +2310,8 @@ func (v *microflowValidator) checkUnknownAnnotations(s ast.MicroflowStatement) {
 			"A side is top, right, bottom or left. The flow leaving a statement is "+
 				"`@anchor(from: right, to: left)`; an IF's branches are `@anchor(true: (from: …, to: …), "+
 				"false: (…))`, a CASE's outcomes `@anchor(Open: (from: right), (empty): (…))`, a loop's "+
-				"`@anchor(iterator: (…), tail: (…))` — either side of a pair may be left out (mendixlabs/mxcli#992).")
+				"`@anchor(iterator: (…), tail: (…))` — either side of a pair may be left out (mendixlabs/mxcli#992). "+
+				"`merge: <side>` belongs only in an IF branch or CASE outcome entry (ako/mxcli#2851).")
 	}
 	v.checkCaseAnchors(s, ann)
 	v.checkExcludedOnNonActivity(s, ann)
@@ -1949,8 +2328,10 @@ func (v *microflowValidator) checkUnknownAnnotations(s ast.MicroflowStatement) {
 			fmt.Sprintf("`@annotation` parameter `%s` is not one mxcli understands, so the note it "+
 				"belongs to is not written at all", bad),
 			"A note is either `@annotation 'text'`, or the long form "+
-				"`@annotation(id: n1, text: 'text', position: (x, y), size: (w, h))` where every parameter "+
-				"except one of `id:`/`text:` is optional. `id:` names a note so a later "+
+				"`@annotation(id: n1, text: 'text', position: (x, y), size: (w, h), link: start)` where every "+
+				"parameter except one of `id:`/`text:` is optional; `link:` draws a line to the start event "+
+				"or to the note declared `id: n1` (ako/mxcli#2670); `free: true` makes it a note attached to "+
+				"nothing, `free: false` attaches it (ako/mxcli#2826), and `existing:` takes neither. `id:` names a note so a later "+
 				"`@annotation(id: n1)` attaches THAT note to another activity instead of creating a "+
 				"second one (mendixlabs/mxcli#1077). In an `alter` fragment, `@annotation(existing: 'text')` "+
 				"attaches a note already stored in the flow (ako/mxcli#1695).")
@@ -1996,11 +2377,15 @@ func (v *microflowValidator) checkAnnotationLabels(body []ast.MicroflowStatement
 	// declares a note at its first mention in traversal order — so agreeing with
 	// the builder costs nothing and keeps `check` honest.
 	declared := map[string]bool{}
+	var links []string
 	var walk func([]ast.MicroflowStatement)
 	walk = func(stmts []ast.MicroflowStatement) {
 		for _, s := range stmts {
 			if ann := ast.StatementAnnotations(s); ann != nil {
 				for _, note := range append(append([]ast.MicroflowAnnotation{}, ann.Notes...), ann.FreeNotes...) {
+					if note.Existing == "" {
+						links = append(links, note.Links...)
+					}
 					switch {
 					case note.Label == "" || note.Existing != "":
 						// `existing:` beside `id:` is checkExistingNotes' to refuse.
@@ -2028,6 +2413,24 @@ func (v *microflowValidator) checkAnnotationLabels(body []ast.MicroflowStatement
 		}
 	}
 	walk(body)
+
+	// `link:` is resolved once the whole flow is built, so its target may be
+	// declared below it (ako/mxcli#2670) — checked against every declaration.
+	for _, target := range links {
+		switch {
+		case strings.EqualFold(target, noteLinkStart):
+			if v.fragment {
+				v.addViolation("MDL079", linter.SeverityError,
+					"`@annotation(… link: start)` links a note to the start event, which an alter fragment does not have",
+					"Link the note in the statement that states the whole flow (`create or modify microflow`).")
+			}
+		case !declared[target]:
+			v.addViolation("MDL079", linter.SeverityError,
+				fmt.Sprintf("`link: %s` names no note declared in this flow", target),
+				fmt.Sprintf("Declare the note it points at with `@annotation(id: %s, text: '…')`, or write "+
+					"`link: start` for a line to the start event.", target))
+		}
+	}
 }
 
 // excludedNonActivityRule is `@excluded` on a statement that builds no activity.
@@ -2125,4 +2528,57 @@ func matchesOuterIterator(inner *ast.LoopStmt, outer []string) bool {
 		found = readsInner && readsOuter
 	})
 	return found
+}
+
+// checkObjectDeclare is MDL043: a `declare` of an object type, which a Create
+// Variable activity cannot hold (CE0053). The create walker and an alter
+// fragment both run it; a fragment's declare passed check and exec and failed
+// mx check (ako/mxcli#3159).
+func (v *microflowValidator) checkObjectDeclare(stmt *ast.DeclareStmt) {
+	// A bare `Module.X` declare type parses as TypeEnumeration with EnumRef
+	// (the documented entity/enum ambiguity); an explicit `Enumeration(...)`
+	// sets ExplicitEnum. Treat the ambiguous form — and a resolved
+	// TypeEntity — as an object declare.
+	if stmt.Type.Kind == ast.TypeEntity ||
+		(stmt.Type.Kind == ast.TypeEnumeration && stmt.Type.EnumRef != nil && !stmt.Type.ExplicitEnum) {
+		// Same restriction as lists (MDL040): a `declare` maps to a Create
+		// Variable activity, which only holds primitive types. An object type
+		// is rejected by Studio Pro/mxbuild with CE0053 ("Selected type is
+		// not allowed") — bare or initialized — plus CE0038 ("Value
+		// required") and CE7247 on any following `set`. Object variables must
+		// come from a microflow parameter, a retrieve, a create object, or a
+		// loop iterator; there is no Create Variable form for them. mxcli
+		// check previously passed this, so the invalid microflow surfaced
+		// only later in mxbuild.
+		typeName := stmt.Variable
+		switch {
+		case stmt.Type.EntityRef != nil:
+			typeName = stmt.Type.EntityRef.String()
+		case stmt.Type.EnumRef != nil:
+			typeName = stmt.Type.EnumRef.String()
+		}
+		// With a project (or a script that creates it), the bare name may be
+		// known to be an ENUMERATION: then this is no object declare, exec
+		// writes it as the enumeration variable and it builds (measured
+		// 11.15.0, mendixlabs/mxcli#1516). Say so, as a warning naming
+		// describe's spelling, instead of refusing it as an object.
+		if stmt.Type.Kind == ast.TypeEnumeration &&
+			v.voids.declaredTypeKindOf(typeName) == declKindEnumeration {
+			v.addViolation("MDL043", linter.SeverityWarning,
+				fmt.Sprintf("declare '$%s' names the enumeration %s bare, which reads as an object type "+
+					"wherever the project is not at hand — without -p, check refuses it as an object "+
+					"declare (CE0053). Write `declare $%s enum %s = empty`, the spelling describe prints "+
+					"(Enumeration(%s) is accepted too).",
+					stmt.Variable, typeName, stmt.Variable, typeName, typeName),
+				fmt.Sprintf("Write `declare $%s enum %s = empty;`", stmt.Variable, typeName))
+		} else {
+			v.addViolation("MDL043", linter.SeverityError,
+				fmt.Sprintf("declare '$%s' creates an object variable of type %s, but Mendix does not allow the "+
+					"Create Variable activity to hold an object (CE0053). "+
+					"Get the object from a microflow parameter, a retrieve, or a create object instead — do not declare an object variable. "+
+					"(If %s is an enumeration, write it as `enum %s`.)",
+					stmt.Variable, typeName, typeName, typeName),
+				"Accept the object as a parameter, use retrieve, or use create object — do not declare an object variable")
+		}
+	}
 }

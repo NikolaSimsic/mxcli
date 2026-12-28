@@ -17,6 +17,7 @@ import (
 	modelsdk "github.com/mendixlabs/mxcli"
 	"github.com/mendixlabs/mxcli/internal/zipentry"
 	"github.com/mendixlabs/mxcli/mdl/backend"
+	"github.com/mendixlabs/mxcli/modelsdk/mpr"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -175,6 +176,9 @@ type SkippedFile struct {
 	Reason  string
 	Kept    string // version left in place, for a version skip
 	Offered string // version the package carried
+	// StyledBy is set when the widget was held back because the module that
+	// styles it is older (ako/mxcli#2537): "DataWidgets 3.5.0".
+	StyledBy string
 }
 
 // PerformUpdate replaces an installed module with the copy in referenceMpr,
@@ -188,10 +192,20 @@ type SkippedFile struct {
 // which would rewrite an MPR v2 project as v1), and only then are identity and
 // access put back.
 //
-// A failure partway leaves the project in a broken state. The caller must work
-// on a copy, or hold a backup: this does not roll back.
+// The package's bundled files are extracted before any of that, all or nothing,
+// into a staging folder, so a failed extraction leaves the old version whole
+// (ako/mxcli#641); they move into place after the drop (ako/mxcli#3311). A
+// failure after the drop leaves the project in a broken state. The caller must
+// work on a copy, or hold a backup: the model change does not roll back.
 func PerformUpdate(mprPath, referenceMpr, targetMpk, moduleName, fromVersion, toVersion, toVersionID string,
 	newBackend func() backend.FullBackend) (*UpdateResult, error) {
+
+	// Studio Pro holding the project refuses every write; asked here, it is
+	// one refusal and an untouched project, not hundreds of refused writes
+	// and a "mid-update" warning (ako/mxcli#2366).
+	if err := mpr.CheckStudioProOpen(mprPath); err != nil {
+		return nil, fmt.Errorf("%w; %w", err, ErrUpdateNotStarted)
+	}
 
 	// Everything below the drop is only worth starting if it can finish. The
 	// inputs it reads after the drop are checked first, so a missing or
@@ -201,18 +215,43 @@ func PerformUpdate(mprPath, referenceMpr, targetMpk, moduleName, fromVersion, to
 		return nil, fmt.Errorf("%w; %w", err, ErrUpdateNotStarted)
 	}
 
+	// The bundled files are extracted first, into a staging folder, and the
+	// model change is the commit point: an extraction that fails leaves every
+	// file as it was and the model not yet touched, so the project still has
+	// the old version, whole (ako/mxcli#641). Done after the old order — model,
+	// then files — a refused entry or a full disk left the new module in the
+	// model with none of its Java or theme files, which mx check and a build
+	// both accept. They move into place only after the drop, which removes the
+	// module's source folders: written there before it, they were deleted
+	// (ako/mxcli#3311).
+	staged, skippedFiles, err := stagePackageFiles(targetMpk, filepath.Dir(mprPath))
+	if err != nil {
+		return nil, fmt.Errorf("install the new version's bundled files: %w; %w", err, ErrUpdateNotStarted)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			staged.discard()
+		}
+	}()
+
 	ids, err := CaptureIdentities(mprPath, moduleName)
 	if err != nil {
-		return nil, fmt.Errorf("record the identities the database keys on: %w", err)
+		return nil, fmt.Errorf("record the identities the database keys on: %w; %w", err, ErrUpdateNotStarted)
 	}
 	grants, err := CaptureRoleGrants(mprPath, moduleName)
 	if err != nil {
-		return nil, fmt.Errorf("record role grants: %w", err)
+		return nil, fmt.Errorf("record role grants: %w; %w", err, ErrUpdateNotStarted)
 	}
 
 	if err := execStatements(mprPath, "drop module "+moduleName+";", newBackend); err != nil {
 		return nil, fmt.Errorf("remove the installed module: %w", err)
 	}
+	committed = true
+	if err := staged.commit(); err != nil {
+		return nil, fmt.Errorf("move the new version's bundled files into place (the project no longer has the module): %w", err)
+	}
+	files := staged.written()
 
 	copied, err := TransplantModule(referenceMpr, mprPath, moduleName)
 	if err != nil {
@@ -229,10 +268,6 @@ func PerformUpdate(mprPath, referenceMpr, targetMpk, moduleName, fromVersion, to
 	}
 	if err := StampMarketplaceVersion(mprPath, moduleName, toVersion, toVersionID); err != nil {
 		return nil, fmt.Errorf("record the installed version: %w", err)
-	}
-	files, skippedFiles, err := InstallPackageFiles(targetMpk, filepath.Dir(mprPath))
-	if err != nil {
-		return nil, fmt.Errorf("install the new version's bundled files: %w", err)
 	}
 
 	// The module is in place; its access rules are whatever the package shipped.
@@ -411,6 +446,30 @@ func setBoolField(doc bson.D, key string, value bool) {
 // because "the package wanted a different version" is exactly the thing that
 // was invisible before.
 func InstallPackageFiles(mpkPath, projectDir string) (written []string, skipped []SkippedFile, err error) {
+	pending, skipped, err := decidePackageFiles(mpkPath, projectDir)
+	if err != nil {
+		return nil, skipped, err
+	}
+	if err := writePendingFiles(pending); err != nil {
+		return nil, skipped, err
+	}
+	return pendingRels(pending), skipped, nil
+}
+
+// pendingRels is the sorted project-relative paths of the files to install.
+func pendingRels(pending []pendingFile) []string {
+	written := make([]string, 0, len(pending))
+	for _, p := range pending {
+		written = append(written, p.rel)
+	}
+	sort.Strings(written)
+	return written
+}
+
+// decidePackageFiles reads every entry of the package and decides which go
+// into the project and which are skipped, without writing anything. A refused
+// or unreadable entry fails it with nothing written (#641).
+func decidePackageFiles(mpkPath, projectDir string) (pending []pendingFile, skipped []SkippedFile, err error) {
 	// Anchor the project first. A relative projectDir ("." from `-p app.mpr`)
 	// made filepath.Join drop the dot, so "manifest.json" was compared against
 	// the prefix "./" and every legitimate entry was refused as a traversal.
@@ -425,6 +484,10 @@ func InstallPackageFiles(mpkPath, projectDir string) (written []string, skipped 
 	defer zr.Close()
 
 	declared, listed := declaredProjectFiles(zr.File)
+	// The module this package installs, and the version of each styling
+	// module the project has, read once and only when needed (#2537).
+	installing, _ := ModuleNameInPackage(mpkPath)
+	stylingVersions := map[string]string{}
 
 	// Which unpacked trees duplicate a .mpk in this same package.
 	twins := map[string]string{}
@@ -434,6 +497,9 @@ func InstallPackageFiles(mpkPath, projectDir string) (written []string, skipped 
 		}
 	}
 
+	// Every entry is read and decided on before the first byte is written, so
+	// a refused or unreadable entry stops the install with the project as it
+	// was (#641).
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -460,28 +526,25 @@ func InstallPackageFiles(mpkPath, projectDir string) (written []string, skipped 
 		// path — went unflagged. Same guard, one shape, no standing alert.
 		clean := filepath.Clean(f.Name)
 		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-			return written, skipped, fmt.Errorf("package entry %q would write outside the project", f.Name)
+			return nil, skipped, fmt.Errorf("package entry %q would write outside the project", f.Name)
 		}
 
 		dst := filepath.Join(projectDir, clean)
 		if !strings.HasPrefix(filepath.Clean(dst), filepath.Clean(projectDir)+string(os.PathSeparator)) {
-			return written, skipped, fmt.Errorf("package entry %q would write outside the project", f.Name)
+			return nil, skipped, fmt.Errorf("package entry %q would write outside the project", f.Name)
 		}
 		if !isProjectFile(f.Name, declared, listed) {
 			skipped = append(skipped, SkippedFile{Path: f.Name, Reason: ReasonNotAProjectFile})
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return written, skipped, fmt.Errorf("create %s: %w", filepath.Dir(dst), err)
-		}
 		rc, oerr := zipentry.Open(f)
 		if oerr != nil {
-			return written, skipped, fmt.Errorf("read %s from the package: %w", f.Name, oerr)
+			return nil, skipped, fmt.Errorf("read %s from the package: %w", f.Name, oerr)
 		}
 		body, rerr := io.ReadAll(rc)
 		_ = rc.Close()
 		if rerr != nil {
-			return written, skipped, fmt.Errorf("read %s: %w", f.Name, rerr)
+			return nil, skipped, fmt.Errorf("read %s: %w", f.Name, rerr)
 		}
 		// A bundled widget never rolls back a newer copy already in the project.
 		if isWidgetPackage(f.Name) {
@@ -495,15 +558,122 @@ func InstallPackageFiles(mpkPath, projectDir string) (written []string, skipped 
 				})
 				continue
 			}
+			// Nor moves a widget past the module that styles it (#2537).
+			if module := stylingModuleFor(f.Name); module != "" && have != "" && want != "" &&
+				!strings.EqualFold(module, installing) {
+				v, read := stylingVersions[module]
+				if !read {
+					v = stylingModuleVersion(projectDir, module)
+					stylingVersions[module] = v
+				}
+				if v != "" && versionLess(v, want) && versionLess(have, want) {
+					skipped = append(skipped, SkippedFile{
+						Path: clean,
+						Reason: fmt.Sprintf("package ships %s, but its styling comes from the %s module, which is %s here; "+
+							"kept %s — update %s to move both (`mxcli marketplace update <id> --to %s`)",
+							want, module, v, have, module, want),
+						Kept:     have,
+						Offered:  want,
+						StyledBy: module + " " + v,
+					})
+					continue
+				}
+			}
 		}
-		if err := os.WriteFile(dst, body, 0o644); err != nil {
-			return written, skipped, fmt.Errorf("write %s: %w", dst, err)
-		}
-		written = append(written, clean)
+		pending = append(pending, pendingFile{dst: dst, rel: clean, body: body})
 	}
-	sort.Strings(written)
 	sort.Slice(skipped, func(i, j int) bool { return skipped[i].Path < skipped[j].Path })
-	return written, skipped, nil
+	return pending, skipped, nil
+}
+
+// writePackageFile writes one bundled file. A variable so a test can make a
+// write fail partway, as a full disk or a permission error does (#641).
+var writePackageFile = os.WriteFile
+
+// pendingFile is one bundled file InstallPackageFiles has decided to write.
+type pendingFile struct {
+	dst, rel string
+	body     []byte
+}
+
+// writePendingFiles writes every file or none of them. A write that fails
+// partway (a full disk, a read-only folder) puts back each file it replaced,
+// removes each file it created and the directories it had to make, and returns
+// the failure: install and update extract before they touch the model, so an
+// all-or-nothing extraction is what keeps a failed run from leaving a module
+// in the model with none of its Java or theme files on disk (#641).
+func writePendingFiles(pending []pendingFile) (err error) {
+	type previous struct {
+		path   string
+		body   []byte
+		mode   os.FileMode
+		exists bool
+	}
+	var done []previous
+	var madeDirs []string
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := len(done) - 1; i >= 0; i-- {
+			p := done[i]
+			if p.exists {
+				_ = os.WriteFile(p.path, p.body, p.mode)
+			} else {
+				_ = os.Remove(p.path)
+			}
+		}
+		// Deepest first; os.Remove leaves a directory something else filled.
+		for i := len(madeDirs) - 1; i >= 0; i-- {
+			_ = os.Remove(madeDirs[i])
+		}
+	}()
+
+	for _, f := range pending {
+		dir := filepath.Dir(f.dst)
+		made, err := mkdirAllRecording(dir)
+		madeDirs = append(madeDirs, made...)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", dir, err)
+		}
+		prev := previous{path: f.dst}
+		if info, statErr := os.Stat(f.dst); statErr == nil {
+			body, rerr := os.ReadFile(f.dst)
+			if rerr != nil {
+				return fmt.Errorf("read %s before replacing it: %w", f.dst, rerr)
+			}
+			prev.body, prev.mode, prev.exists = body, info.Mode().Perm(), true
+		}
+		if werr := writePackageFile(f.dst, f.body, 0o644); werr != nil {
+			// A failed write may still have created or truncated the file.
+			done = append(done, prev)
+			return fmt.Errorf("write %s: %w", f.dst, werr)
+		}
+		done = append(done, prev)
+	}
+	return nil
+}
+
+// mkdirAllRecording is os.MkdirAll that returns the directories it created,
+// outermost first, so a rollback can remove exactly those.
+func mkdirAllRecording(dir string) ([]string, error) {
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		}
+		missing = append(missing, d)
+		if parent := filepath.Dir(d); parent == d {
+			break
+		}
+	}
+	made := make([]string, 0, len(missing))
+	for i := len(missing) - 1; i >= 0; i-- {
+		made = append(made, missing[i])
+	}
+	// On a partial failure the caller still removes what was made; removing
+	// one that was not is harmless.
+	return made, os.MkdirAll(dir, 0o755)
 }
 
 // duplicateOfPackagedWidget reports whether an entry sits inside an unpacked
@@ -590,6 +760,13 @@ func packagePath(p string) string {
 func PerformInstall(mprPath, referenceMpr, packageMpk, moduleName, version, versionID string,
 	newBackend func() backend.FullBackend) (*UpdateResult, error) {
 
+	// Files first, model second, as in PerformUpdate: a failed extraction
+	// leaves no module in the model and no file changed, so the retry is a
+	// plain re-run instead of "already installed" (ako/mxcli#641).
+	files, skippedFiles, err := InstallPackageFiles(packageMpk, filepath.Dir(mprPath))
+	if err != nil {
+		return nil, fmt.Errorf("install the package's bundled files (the model was not changed): %w", err)
+	}
 	copied, err := TransplantModule(referenceMpr, mprPath, moduleName)
 	if err != nil {
 		return nil, fmt.Errorf("copy the module in: %w", err)
@@ -603,10 +780,6 @@ func PerformInstall(mprPath, referenceMpr, packageMpk, moduleName, version, vers
 		if err := StampMarketplaceVersion(mprPath, moduleName, version, versionID); err != nil {
 			return nil, fmt.Errorf("record the installed version: %w", err)
 		}
-	}
-	files, skippedFiles, err := InstallPackageFiles(packageMpk, filepath.Dir(mprPath))
-	if err != nil {
-		return nil, fmt.Errorf("install the package's bundled files: %w", err)
 	}
 	// Same transplant, same gap: the package's access rules arrive verbatim and
 	// nothing has checked them against the entities they govern.

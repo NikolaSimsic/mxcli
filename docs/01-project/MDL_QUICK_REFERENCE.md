@@ -109,7 +109,7 @@ create persistent entity Module.Photo (
 | Association line anchors | `@anchor(from: (0, 54), to: (100, 54))` above `create association …` | Where the connector attaches to each entity box, as a **percentage** of the box (0..100, whole numbers). `from` = the FROM entity's box, `to` = the TO entity's. Omitting an end preserves what is stored, so a `create or modify` about something else never flattens a hand-tuned line. Cross-module associations have no anchors — Mendix stores none |
 | Set documentation | `alter entity\|association\|enumeration Module.Name set documentation 'text';` | `set comment` is the deprecated spelling (MDL-DEPR135) |
 | Retune anchors in place | `alter association Module.Name set anchor from (50, 100) to (50, 0);` | `(0, 50)` left-middle, `(100, 50)` right-middle, `(50, 100)` bottom-centre. `describe association` re-emits a non-default pair as the same `@anchor(...)`, so describe → edit → exec round-trips |
-| Export level | `create … entity M.E (A: String(50) export level api) export level api;` · `create association … export level api;` · `create enumeration … export level api;` · `alter entity\|association\|enumeration M.X set export level api\|hidden;` | Studio Pro's **Usable** (`api`) / Hidden. Matters in a **Protected (add-on)** module: CE5400 when an `api` microflow exposes a Hidden entity or enumeration, CE1406 when another module uses a Hidden element. An absent clause keeps the stored level; Mendix 9.3+. `mxcli syntax domain-model.export-level` |
+| Export level | `create … entity M.E (A: String(50) export level api) export level api;` · `create association … export level api;` · `create enumeration … export level api;` · `alter entity\|association\|enumeration M.X set export level api\|hidden;` | Studio Pro's **Usable** (`api`) / Hidden. Matters in a **Protected (add-on)** module: CE5400 when an `api` microflow exposes a Hidden entity or enumeration, CE1406 when another module uses a Hidden element. An absent clause keeps the stored level; Mendix 9.3+. From 11.18 an app module stores every element API, whatever the clause says, and `describe` omits it there. `mxcli syntax domain-model.export-level` |
 
 ## ALTER ENTITY
 
@@ -521,6 +521,7 @@ rather than updating the first.
 | Rename page | `rename page Module.Old to New;` | Updates all references |
 | Rename snippet | `rename snippet Module.Old to New;` | Updates every snippet call |
 | Rename constant | `rename constant Module.Old to New;` | Updates all references |
+| Rename mapping / JSON structure | `rename export mapping Module.Old to New;` (also `import mapping`, `json structure`) | Updates mapping activities, and the mappings and REST operations built on a JSON structure |
 | Drop microflow | `drop microflow [if exists] Module.Name;` | |
 | Drop nanoflow | `drop nanoflow [if exists] Module.Name;` | |
 | Create nanoflow | `create [or modify] nanoflow Module.Name (params) returns type [folder 'path'] begin ... end;` | Same body syntax as microflows |
@@ -581,6 +582,7 @@ it is for pages.
 | Call web service | `$Result = call web service Module.Service operation OperationName;` | Legacy SOAP; quoted refs are fallback for dangling raw IDs |
 | Call web service (arguments) | `$Result = call web service Module.Service operation GetOrder (OrderId = $Id) receive mapping Module.IMM;` | Binds the operation's parameters, same `(Name = value)` form as every other call. mxcli builds the stored `ParameterPath` from the operation, so the script names only the parameter. Needs the consumed service present — an operation it cannot resolve is refused, not guessed. Without them an operation that takes parameters is **CE0178** |
 | Call web service (send mapping) | `call web service Module.Service operation SaveOrder send mapping Module.EMM from $Order;` | Request body built by an export mapping. `from $var` is **required** — Mendix stores which object is mapped, and without it the call is **CE0369** |
+| Get authentication data | `$AuthenticationData = get authentication data Module.AuthDoc;` | Mendix 11.18+ (beta). The output is a `System.AuthenticationData` object; its headers are reached over `System.AuthenticationHeader_AuthenticationData`. A missing document is CE1613; `on error continue` is CE6035 (MDL076) |
 | Call web service raw | `$Result = call web service raw 'base64-bson';` | Escape hatch for byte-for-byte legacy SOAP round-trip |
 
 > **A call has ONE request body.** Arguments and a send mapping are alternatives —
@@ -601,7 +603,9 @@ it is for pages.
 | Show message | `show message 'text' [type Information\|Warning\|Error] [with ({1} = $a, {2} = $b)] [blocking];` | `blocking` halts the client until the user dismisses it — Studio Pro's checkbox. It goes after the `with` list and before `on error`. `with ({1} = $a, {2} = $b)` is the deprecated spelling of the list (MDL-DEPR009). Without it, a describe → exec round trip turned a blocking message into a non-blocking one (16 microflows measured). An expression message (`show message $Text`) is stored as `'{1}'` with it as the parameter; one followed by `with (…)` is refused (MDL-TEMPLATE01) |
 | Database connection | `create database connection Mod.Db ( Type: 'PostgreSQL', ConnectionString: @Mod.Url, Username: @Mod.User, Password: @Mod.Pass ) { query Q ( Sql: $$…$$, Parameters: ( p: Integer default '0' ), Returns: Mod.E, Map: ( Attr = column ) ) }` | Properties in `( )`, queries as children in `{ }` (R2). The clause form with `begin … end` still parses and warns (MDL-DEPR127) |
 | Database connection credentials | `ConnectionString: @Mod.Const`, `Username: @Mod.Const`, `Password: @Mod.Const` | Constant **references** only. A literal writes an unopenable project — MDL058 |
-| Send email (11.13+, microflow only) | `send email ( From: <expr>, To: <expr>, [Cc: …, Bcc: …,] Subject: 'Order {1}' with ({1} = …), [Body: template '…', HtmlBody: template '…', Headers: ('X-Name': 'value'), Attachment: $Doc,] Host: <expr>, Port: <expr>, [SecurityType: none\|ssl\|tls, CheckServerIdentity: true, ConnectionTimeout: ms, Authentication: basic (Username: …, Password: …)] );` | Built-in Send Email activity (`Microflows$SendEmailAction`), SMTP without the Email Connector. One settings list (ADR-0013); From, Host, Port and one of To/Cc/Bcc are required (CE0166). Addresses, host and credentials are String expressions, port Integer/Long (E009 at check, CE9528 at build). A subject or body written as an expression is stored as `'{1}'` with it as the parameter; one followed by `with (…)` is refused (MDL-TEMPLATE01). `mxcli syntax microflow.send-email` |
+| Send email (11.13+, microflow only) | `send email ( From: <expr>, To: <expr>, [Cc: …, Bcc: …,] Subject: 'Order {1}' with ({1} = …), [Body: template '…', HtmlBody: template '…', Headers: ('X-Name': 'value'), Attachment: $Doc,] Host: <expr>, Port: <expr>, [SecurityType: none\|ssl\|tls, CheckServerIdentity: true\|false, ConnectionTimeout: ms, Authentication: basic (Username: …, Password: …)] );` | Built-in Send Email activity (`Microflows$SendEmailAction`), SMTP without the Email Connector. One settings list (ADR-0013); From, Host, Port and one of To/Cc/Bcc are required (CE0166). Addresses, host and credentials are String expressions, port Integer/Long (E009 at check, CE9528 at build). A subject or body written as an expression is stored as `'{1}'` with it as the parameter; one followed by `with (…)` is refused (MDL-TEMPLATE01). `mxcli syntax microflow.send-email` |
+| Metrics (9.5+, microflow only) | `increment counter <name> [by <expr>] [(Tags: (<key>: <expr>, …))];` / `set gauge <name> to <expr> [(Tags: (…))];` | Studio Pro's Metrics Activities: Increment Counter (no `by`), Counter (`by`), Gauge. Name, value and tags are expressions (a literal or `@Module.Constant`); name and tags String, `by` Integer/Long, `to` Decimal (CE0117 otherwise). A literal name is letters/digits/dots/underscores from a letter, never `mx…` (MDL-METRIC01, CE7040/7048/7049); a negative `by` is MDL-METRIC02; `on error continue` is CE6035 (MDL076). `mxcli syntax microflow.metrics` |
+| Assert (11.18+, testflow only) | `assert <boolean> [(FailureMessage: '<template>' [with ({1} = <expr>, …)])];` | Fails the testflow when false. Outside a testflow it is CE0009 (MDL-ASSERT01). Testflows: `create [or modify] testflow M.Name [folder 'path'] begin … end;`, `list testflows`, `describe testflow`, `drop testflow`; run with `mxcli test --testflows`. `mxcli syntax microflow.testflow` |
 | Synchronize (nanoflow only) | `synchronize all;` / `synchronize unsynchronized;` / `synchronize $Obj, $List;` | Offline sync. `unsynchronized` needs Mendix 9.4+. In a microflow this is MDL057 / CE0009 |
 | Validation | `validation feedback $entity/attribute message 'message {1}' [with ({1} = $a)];` | Requires attribute path + MESSAGE. An expression message followed by `with (…)` is refused (MDL-TEMPLATE01) |
 | Log | `log [info\|warning\|error] [node 'name'] 'message';` | Level `info` and node `'Application'` are the defaults; `describe` leaves them out. The message is a template (`'… {1}' with ({1} = …)`); an expression (`log info $Msg;`) is stored as `'{1}'` with it as the parameter, and one followed by `with (…)` has no `{n}` to fill and is refused (MDL-TEMPLATE01, ako/mxcli#1683) |
@@ -614,7 +618,7 @@ it is for pages.
 | Unknown annotation | — | **MDL059**. An annotation that parses and does nothing loses whatever it was meant to express, so a name the target does not read is refused — on a statement *and* before a `create`. Covers a typo (`@applyentityacces`), an annotation on a document kind that reads none (`@excluded` on a queue), and an activity annotation written at document level. The message names what that document does accept |
 | Parameter position | `@position(x, y)` before a parameter, **inside** the `( … )` list | The only annotation a parameter takes. Omit it and parameters form a row at 200;53, 300;53, …; a parameter off that row is treated as hand-placed, survives a rewrite, and is emitted by DESCRIBE (#993) |
 | Start event | `@start(x, y)` | Canvas position of the start, on the **first** statement. Omit it and the start is placed one spacing unit left of the first activity and MOVES with it on a rewrite; a start that is not at that derived spot is treated as hand-placed, survives a rewrite, and is emitted by DESCRIBE (#951) |
-| Flow anchors | `@anchor(from: bottom, to: top)`; on an `if` also `true: (from: …, to: …)`, `false: (…)`; on a `case` one entry per outcome, `Open: (from: right)`, `(empty): (…)` | `to` = the flow arriving at the statement, `from` = the flow leaving it — never the far end of its own outgoing flow, which is the next statement's `to:`. On an `if` or a `case`, `from` is the flow out of its closing **merge**, which has no statement of its own (#767) |
+| Flow anchors | `@anchor(from: bottom, to: top)`; on an `if` also `true: (from: …, to: …, merge: …)`, `false: (…)`; on a `case` one entry per outcome, `Open: (from: right)`, `(empty): (…)` | `to` = the flow arriving at the statement, `from` = the flow leaving it — never the far end of its own outgoing flow, which is the next statement's `to:`. On an `if` or a `case`, `from` is the flow out of its closing **merge**, which has no statement of its own (#767) |
 | Caption | `@caption 'text'` | Custom caption (before activity). A decision with no `@caption` is captioned with its condition, so `describe` prints none for one whose caption is its condition |
 | Color | `@color Green` | Background color (before activity) |
 | Annotation | `@annotation 'text'` | Visual note attached to next activity. **Repeatable** — an activity can carry several, and each is its own note |
@@ -778,6 +782,8 @@ mandatory and a misplaced clause failed with a token error
 
 **Notifying a workflow** (a microflow statement): `[$Notified =] notify workflow $Workflow target Module.Workflow.ElementName;` — the element is a notification-started event sub-process's start, a notification activity, a notification boundary event or a wait for notification, and mxcli resolves which. The target is required (CE0166, MDL-WF16).
 
+**Jumping a workflow to another activity** (microflow statements, Studio Pro's "Generate jump-to options" / "Apply jump-to option"): `$Details = generate jump to options $Workflow;` returns a `System.WorkflowJumpToDetails`; set the chosen target on it, then `[$Wf =] apply jump to option $Details;` (output: the `System.Workflow`). Neither accepts `on error continue` (CE6035, MDL076). Mendix 9.14+ / 9.15+ (ako/mxcli#2703).
+
 **Completing a user task** (a microflow statement): `set task outcome $Task 'Approve';` — the outcome is a quoted **literal**, by design: Mendix stores it by name, a reference to one of the task's outcomes resolved at build time, so a variable is a parse error. A shared claim-and-complete flow branches once per outcome (`if $Outcome = 'Approve' then set task outcome $Task 'Approve'; else …`). Claim the task first (MDL-WORKFLOW10). On a task page the same is the button action `complete task 'Approve'`, one per outcome; check warns MDL-WF20 when a task's page cannot complete one of its outcomes, and the user must have claimed the task either way.
 
 **Workflow button actions**: `open user task [with (AssignOnOpen: false, OpenWhenAssigned: true)]` opens a task's page from a `System.WorkflowUserTask` data container (a task inbox's row or link button); `open workflow with (DefaultPage: M.P)` opens a workflow's admin page from a `System.Workflow` one (the page is required, CE1834); `call workflow M.WF [with (ClosePage: false, Confirmation: '…')]` starts a workflow on the data container's object; `complete task 'X' with (ClosePage: false, Commit: false)` keeps the page open and skips the commit. Outside the right data container mx check reports CE1843 (ako/mxcli#832).
@@ -927,14 +933,16 @@ alter workflow Module.OrderApproval {
 | Show menu tree | `list navigation menu [Profile];` | One row per item, with the **Address** `alter navigation` takes (`'Admin' > 'Users'`, `'Home'@2`) |
 | Show home pages | `list navigation homes;` | Home page assignments across profiles |
 | Describe navigation | `describe navigation [Profile];` | Full MDL output (round-trippable) |
-| Native home | `home nanoflow Mod.Flow` | A native profile's flow home; mxcli writes a native profile's home pages and sync only |
+| Native home | `home nanoflow Mod.Flow` | A native profile's flow home; mxcli writes a native profile's home pages, sync and bottom bar only |
 | Create/modify navigation | `create or modify navigation Profile ...;` | Writes the clauses it states (a `{ }` block replaces the whole menu) — and **creates** the profile if the project does not have it |
-| Alter navigation | `alter navigation Profile { insert after 'Home' { menu item … } drop 'Old'; … };` | Edits one profile in place: `insert before\|after\|into <item> { … }`, `insert { … }`, `replace <item> with { … }`, `move <item> before\|after\|into <item>`, `drop <item>, …`, `set ( Caption:, OnClick:, Icon: \| none ) on <item>`, `set home page\|microflow M.X [for Role]`, `drop home page for Role`, `set/drop login page`, `set/drop not found page`. `<item>` is a caption path `'Admin' > 'Users'` (`@n` among equal captions). Untouched items stay as stored; a refusal writes nothing |
+| Alter navigation | `alter navigation Profile { insert after 'Home' { menu item … } drop 'Old'; … };` | Edits one profile in place: `insert before\|after\|into <item> { … }`, `insert { … }`, `replace <item> with { … }`, `move <item> before\|after\|into <item>`, `drop <item>, …`, `set ( Caption:, OnClick:, Icon: \| none ) on <item>`, `set home page\|microflow M.X [for Role]`, `drop home page for Role`, `set/drop login page`, `set/drop not found page`, `set sync M.Entity <mode>` / `drop sync M.Entity` (one line of the sync block, web or native profile). `<item>` is a caption path `'Admin' > 'Users'` (`@n` among equal captions). Untouched items stay as stored; a refusal writes nothing |
 | Offline sync | `sync ( sync Mod.Entity all; ... )` | A clause of CREATE NAVIGATION. Modes: `online`, `all`, `where '<xpath>'`, `never`, `none`, `none preserve data`. **Not** Studio Pro's captions — its "All Objects" is `all`, its "By XPath" is `where`. An offline profile downloads nothing without this |
 | Progressive web app | `progressive web app ( Precaching: true )` / `progressive web app off` | A clause of CREATE NAVIGATION: Studio Pro's *Progressive web app* settings. An offline profile without them gets no service worker, so no page opens offline (mendixlabs/mxcli#1377). Keys: `Precaching` (default false), `InstallPrompt` (default true); omitted, the stored settings stay |
 | Application title / icon | `app title 'Order Desk'` · `app icon Mod.Images.Logo` / `app icon none` | Clauses of CREATE NAVIGATION: Studio Pro's *Application title* (the browser tab's `Mendix - <page>` prefix in a new project) and *Application icon*. The title is written in the project's default language, other languages kept; the icon is an image, resolved by `check --references` and exec, and must be a square PNG at least 512 px wide (CE6859; exec refuses another). Omitted, both stay as stored (ako/mxcli#1756) |
-| Profile kinds | `Responsive` · `Phone` · `Tablet` · `ResponsiveOffline` · `PhoneOffline` · `TabletOffline` | A closed set. An invented name (`Mobile`) is an error, not a new profile: the runtime routes on User-Agent to Mendix's own kinds. Native profiles are a different document type and are not creatable |
+| Profile kinds (web) | `Responsive` · `Phone` · `Tablet` · `ResponsiveOffline` · `PhoneOffline` · `TabletOffline` | A closed set. An invented name (`Mobile`) is an error, not a new profile: the runtime routes on User-Agent to Mendix's own kinds |
+| Profile kinds (native) | `NativePhone` | A separate closed set — different document type (`Navigation$NativeNavigationProfile`, no `Kind` property). Hybrid is not creatable (no reference document exists for it) |
 | Offline profiles | `create or modify navigation TabletOffline ...;` | Same properties as the online twin, but every page the profile can reach may bind an attribute across **at most one** association hop (**CE6206**). Creating one reports the documents that already exceed that |
+| Native profiles | `create or modify navigation NativePhone home page MyModule.Home_Native { menu item 'Home' ( OnClick: show page MyModule.Home_Native ) };` | The `{ }` block is the bottom bar: flat and page-only — no sub-menus, no `OnClick` other than `show page`. Its icon is `Icon: glyph <code>` (a numeric code); a collection or image icon is unconfirmed for a native item and rejected. Needed when the home page's layout requires a bottom bar (**CE6108**) |
 
 Menu items are the profile's children, in `{ }` after its clauses, with no `;`
 between them: `menu item 'Caption' ( OnClick: show page M.P, Icon: … )`, where
@@ -1020,6 +1028,10 @@ navigation` is a **full replacement**, re-running that output DELETED the icon
 the comment had just declined to describe. A `$Type` this build does not know is
 still flagged rather than guessed at.
 
+On a **native** bottom bar item, only `Icon: glyph <code>` is a confirmed,
+round-tripping shape (see the Native profiles row above) -- a collection or
+image icon there is rejected.
+
 ## Project Settings
 
 | Statement | Syntax | Notes |
@@ -1029,6 +1041,7 @@ still flagged rather than guessed at.
 | Alter runtime settings | `alter settings runtime (Key: value, ...);` | AfterStartupMicroflow, HashAlgorithm, JavaVersion, etc. |
 | Alter configuration | `alter settings configuration 'Name' (Key: value, ...);` | DatabaseType, DatabaseUrl, HttpPortNumber, etc. |
 | Alter constant | `alter settings constant @Module.Name value 'val' in configuration 'cfg';` | Override constant per configuration |
+| Custom setting | `alter settings custom 'Kafka.BootstrapServers' value 'val' in configuration 'cfg';` | Configuration ▸ Custom runtime setting; `alter settings drop custom 'Name' …` removes it |
 | Drop constant override | `alter settings drop constant @Module.Name in configuration 'cfg';` | Reset to default value |
 | Create or modify configuration | `create or modify configuration 'Name' [key = value, ...];` | Upsert — what `describe settings` emits, so a described project replays onto a target that already has `Default` |
 | Create configuration | `create configuration 'Name' [key = value, ...];` | New server configuration. `DatabaseType` must be `Db2`, `Hsqldb`, `MySql`, `Oracle`, `PostgreSql`, `SapHana` or `SqlServer` (case-insensitive) |
@@ -1193,6 +1206,18 @@ Icon collections (`CustomIcons$CustomIconCollection`, e.g. `Atlas_Core.Atlas_Fil
 
 **Export levels:** `'Hidden'` (default, internal to module), `'Public'` (accessible from other modules).
 
+## Authentication Documents (11.18+, beta)
+
+One set of outbound credentials, every value a String constant. `mxcli syntax authentication`.
+
+| Statement | Syntax | Notes |
+|-----------|--------|-------|
+| List | `list authentications [in module];` | Type: Basic or OAuth client credentials |
+| Describe | `describe authentication Module.Name;` | Re-executable MDL |
+| Create basic | `create [or modify] authentication Module.Name [folder 'path'] basic ( Username: @M.C, Password: @M.C );` | Both required |
+| Create client credentials | `create [or modify] authentication Module.Name oauth client credentials ( ClientId: @M.C, ClientSecret: @M.C, TenantId: @M.C, TokenEndPoint: @M.C [, Scopes: ('a', 'b')] [, Audience: '…'] [, ProviderName: '…'] [, WellKnownEndPoint: '…'] );` | The four constants are required (TenantId: CE0166) |
+| Drop | `drop authentication [if exists] Module.Name;` | |
+
 ## Consumed REST Services
 
 | Statement | Syntax | Notes |
@@ -1251,7 +1276,7 @@ Generate a consumed REST service document directly from an OpenAPI 3.0 spec (JSO
 
 ```sql
 mdl 1;
--- From a local file (relative to the .mpr file)
+-- From a local file (next to the .mdl script, else relative to the .mpr file)
 create or modify consumed rest service CapitalModule.CapitalAPI (
   OpenAPI: 'specs/capital.json'
 );
@@ -1511,6 +1536,7 @@ MDL uses explicit property declarations for pages:
 | Pop-up close button | `PopupCloseAction: <widgetName>` | `(Layout: Atlas_Core.PopupLayout, PopupCloseAction: cancelButton1)` — names a widget on this page. Not carried from the stored document on a rewrite: the statement rebuilds the widget tree, so a carried name could dangle |
 | Text area lines / autocomplete | `NumberOfLines: n, Autocomplete: true\|false` | `textarea t (Attribute: Notes, NumberOfLines: 2, Autocomplete: false)` — defaults 5 and true; `0` lines is a value Studio Pro stores. Also settable with `alter page … set` |
 | Input read-only style | `ReadOnlyStyle: Inherit\|Control\|Text` | `textbox t (Attribute: Name, ReadOnlyStyle: Text)` — on a text box, text area, date picker, check box and radio buttons. **Inherit** is the default; also `alter page … set (ReadOnlyStyle: Text) on t` |
+| DataView form orientation | `FormOrientation: Horizontal\|Vertical`, `LabelWidth: 0..12` | `dataview dv (datasource: $O, FormOrientation: Vertical)` — stored as `LabelWidth` (0 = Vertical, default 3). Also `alter page … set (FormOrientation: Vertical) on dv` / `set (LabelWidth: 4) on dv` |
 | DataView read-only style | `ReadOnlyStyle: Inherit\|Control\|Text` | `dataview dv (datasource: $O, ReadOnlyStyle: Text)` — a DataView's own, distinct from a checkbox's. **Control** is Studio Pro's default here, not Inherit |
 | Check box label position | `LabelPosition: Default\|BeforeControl\|AfterControl` | `checkbox c (Attribute: Done, LabelPosition: AfterControl)` |
 | Radio buttons orientation | `RenderHorizontal: true\|false` | `radiobuttons r (Attribute: Kind, RenderHorizontal: false)` — vertical; default horizontal |
@@ -1540,7 +1566,7 @@ MDL uses explicit property declarations for pages:
 | Microflow action | `action: call microflow Name(Param = val)` | `action: call microflow Mod.ACT_Process(Order = $Order)` |
 | Action settings | `action: … with (Key: value, …)` | `action: call microflow Mod.ACT_Delete(Order = $currentObject) with (ProgressBar: Blocking, ProgressMessage: 'Deleting…', Confirmation: 'Delete this order?', ProceedCaption: 'Delete', CancelCaption: 'Keep')` — `DisabledDuringExecution` on any action (default `true`); `ProgressBar` (`None`/`NonBlocking`/`Blocking`), `ProgressMessage`, `Confirmation`, `ProceedCaption`, `CancelCaption` on flow calls; `Asynchronous`, `FormValidations` (`All`/`Widget`/`None`) on `call microflow`. Omitted keys keep their defaults; describe prints only the ones that differ. Before this spelling existed a describe → exec dropped every button confirmation and progress bar (ako/mxcli#721) |
 | Return value mappings | `call microflow\|nanoflow M.F(…) returns (Target = Source, …)` | `action: call microflow Mod.ACT_Vehicle_Get returns (Brand = $ActionReturnValue/Brand, $stringResult = $ActionReturnValue, Brand = 'Demo brand')` — Studio Pro's "Return value mappings" (Mendix 11.5+). Target: an attribute of the enclosing data container's object (bare name, needs 11.15 — mx 11.13/11.14 report CE7006) or a page variable (`$name`). Source: `$ActionReturnValue`, `$ActionReturnValue/Attr` (flow must return an object), or an expression. Goes before `with ( … )`; describe prints the stored mappings, and a statement without the list removes them (ako/mxcli#977) |
-| Button icon | `icon: 'Module.IconCollection.IconName'` | `linkbutton btn (caption: 'Edit', action: nothing, icon: 'Atlas_Core.Atlas_Filled.pencil')` — the **icon-collection** icon; MxBuild rejects an unknown name (CE1613) |
+| Button icon | `icon: 'Module.IconCollection.IconName'` | `linkbutton btn (caption: 'Edit', action: nothing, icon: 'Atlas_Core.Atlas_Filled.pencil')` — the **icon-collection** icon; MxBuild rejects an unknown name (CE1613). On a stored widget: `alter page … set (Icon: '…' \| image … \| glyph n \| none) on btn` |
 | Image icon | `icon: image Module.ImageCollection.Name` | `actionbutton btn (caption: 'Logo', action: nothing, icon: image MyMod.Images.logo)` — an **image** collection is a different document from an icon collection, and the names are spelled the same, so the keyword is what separates them. Written without `image` it is stored as a custom-icon reference and the build fails **CE1613** |
 | Glyph icon | `icon: glyph <code>` | `actionbutton btn (caption: 'Home', action: nothing, icon: glyph 57377)` — a font code point with no name. Codes are sparse; an undefined one fails only at `mxbuild --target=deploy`, naming the **page**, so **MDL078** checks it. Browse with `list glyphs` |
 | Clickable container | `onclick: action` (alias of `action:`) | `container card (onclick: call microflow Mod.ACT_Open) { ... }` — takes an argument list like a button: `action: call nanoflow Mod.ACT_Ship(Order = $dgOrders)` |
@@ -1591,14 +1617,20 @@ MDL uses explicit property declarations for pages:
 | Simple menu bar | `simplemenubar name (menu: Module.Menu [, orientation: Horizontal\|Vertical])` | A phone layout's bottom bar (Atlas `Phone_BottomBar`). Any menu widget takes `menu: Module.Menu` (a menu document) **or** `profile: '…'`, never both |
 | Region as ALTER target | `<scrollContainerName>.<slot>` | A region has no name — its slot is its identity. `INSERT INTO layoutContainer.top { … }`. Only `INSERT INTO`; use a widget name for `BEFORE`/`AFTER` |
 
-**Snippets & Building Blocks (read-only discovery):**
+**Snippets & Building Blocks:**
 
 | Operation | Syntax | Notes |
 |-----------|--------|-------|
 | List snippets | `list snippets [in module];` | Editable via `create/alter snippet` |
 | Describe snippet | `describe snippet Module.Name;` | Round-trippable MDL output |
-| List building blocks | `list building blocks [in module];` | Read-only; cannot be authored via MDL |
-| Describe building block | `describe building block Module.Name;` | Informational (header comment + widget tree), not a `create` statement |
+| List building blocks | `list building blocks [in module];` | |
+| Describe building block | `describe building block Module.Name;` | Round-trippable `create or modify building block` |
+| Create building block | `create [or modify] building block Module.Name [folder 'path'] (DisplayName: '…', Platform: Web, Category: '…', CategoryWeight: n) { <widgets> };` | Widgets as in `create snippet`; no parameters. `or modify` keeps unstated header keys and the toolbox thumbnail |
+| Drop building block | `drop building block [if exists] Module.Name;` | |
+| List page templates | `list page templates [in module];` | Name, display name, type, category, layout |
+| Describe page template | `describe page template Module.Name;` | Round-trippable `create or modify page template` |
+| Create page template | `create [or modify] page template Module.Name [folder 'path'] (Layout: Module.Layout, TemplateType: Regular \| Edit \| Select \| Overview \| UserTask \| WorkflowOverview, DisplayName: '…', Category: '…', CategoryWeight: n) { <page body> };` | Body as in `create page`, placeholder blocks included; no parameters. `or modify` keeps unstated header keys and the thumbnail |
+| Drop page template | `drop page template [if exists] Module.Name;` | |
 | Create menu | `create [or modify] menu Module.Name [folder 'path'] { <items> };` | Standalone `Menus$MenuDocument`. Full replacement: the item list is the document's complete contents |
 | Describe menu | `describe menu Module.Name;` | Round-trippable MDL. Not the navigation-profile menu — see `list navigation menu` |
 | Alter menu | `alter menu Module.Name { insert … replace … move … drop … set ( … ) on … };` | The item operations of `alter navigation` on a menu document; no page clauses |

@@ -33,6 +33,22 @@ func (r *nameRegistry) has(docType, name string) (int, bool) {
 	return idx, ok
 }
 
+// hasLike is has, matching the way exec finds an existing element of the kind:
+// case-insensitively where exec folds case (execFoldsExistingName). Two module
+// roles `Sp.User` and `Sp.user` in one script passed check while exec refused
+// the second, "module role already exists: Sp.user" (check-gap f270).
+func (r *nameRegistry) hasLike(docType, name string) (int, bool) {
+	if idx, ok := r.has(docType, name); ok || !execFoldsExistingName[docType] {
+		return idx, ok
+	}
+	for qn, idx := range r.alive[docType] {
+		if strings.EqualFold(qn, name) {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
 func (r *nameRegistry) isAlive(docType, name string) bool {
 	_, ok := r.has(docType, name)
 	return ok
@@ -134,10 +150,16 @@ func stmtCreateKind(stmt ast.Statement) (docType, name string, idempotent bool) 
 		return "nanoflow", s.Name.String(), s.CreateOrModify
 	case *ast.CreateRuleStmt:
 		return "rule", s.Name.String(), s.CreateOrModify
+	case *ast.CreateTestflowStmt:
+		return "testflow", s.Name.String(), s.CreateOrModify
 	case *ast.CreatePageStmtV3:
 		return "page", s.Name.String(), s.IsModify || s.IsReplace
 	case *ast.CreateSnippetStmtV3:
 		return "snippet", s.Name.String(), s.IsModify || s.IsReplace
+	case *ast.CreateBuildingBlockStmt:
+		return "building-block", s.Name.String(), s.IsModify
+	case *ast.CreatePageTemplateStmt:
+		return "page-template", s.Name.String(), s.IsModify
 	case *ast.CreateLayoutStmt:
 		return "layout", s.Name.String(), s.IsModify || s.IsReplace
 	case *ast.CreateJavaActionStmt:
@@ -148,6 +170,8 @@ func stmtCreateKind(stmt ast.Statement) (docType, name string, idempotent bool) 
 		return "workflow", s.Name.String(), s.CreateOrModify
 	case *ast.CreateBusinessEventServiceStmt:
 		return "business-event-service", s.Name.String(), s.CreateOrModify
+	case *ast.CreateChangeDataCaptureServiceStmt:
+		return "change-data-capture-service", s.Name.String(), s.CreateOrModify
 	case *ast.CreatePublishedRestServiceStmt:
 		return "published-rest-service", s.Name.String(), s.CreateOrModify
 	case *ast.CreateJsonStructureStmt:
@@ -192,6 +216,8 @@ func stmtCreateKind(stmt ast.Statement) (docType, name string, idempotent bool) 
 		return "scheduled-event", s.Name.String(), s.CreateOrModify
 	case *ast.CreateRegularExpressionStmt:
 		return "regular-expression", s.Name.String(), s.CreateOrModify
+	case *ast.CreateAuthenticationStmt:
+		return "authentication", s.Name.String(), s.CreateOrModify
 	case *ast.CreateMessageDefinitionCollectionStmt:
 		return "message-definition-collection", s.Name.String(), s.CreateOrModify
 	case *ast.CreateMessageDefinitionStmt:
@@ -239,12 +265,18 @@ func stmtDropInfo(stmt ast.Statement) (docType, name string) {
 		return "nanoflow", s.Name.String()
 	case *ast.DropRuleStmt:
 		return "rule", s.Name.String()
+	case *ast.DropTestflowStmt:
+		return "testflow", s.Name.String()
 	case *ast.DropPageStmt:
 		return "page", s.Name.String()
 	case *ast.DropLayoutStmt:
 		return "layout", s.Name.String()
 	case *ast.DropSnippetStmt:
 		return "snippet", s.Name.String()
+	case *ast.DropBuildingBlockStmt:
+		return "building-block", s.Name.String()
+	case *ast.DropPageTemplateStmt:
+		return "page-template", s.Name.String()
 	case *ast.DropJavaActionStmt:
 		return "javaaction", s.Name.String()
 	case *ast.DropJavaScriptActionStmt:
@@ -253,6 +285,8 @@ func stmtDropInfo(stmt ast.Statement) (docType, name string) {
 		return "workflow", s.Name.String()
 	case *ast.DropBusinessEventServiceStmt:
 		return "business-event-service", s.Name.String()
+	case *ast.DropChangeDataCaptureServiceStmt:
+		return "change-data-capture-service", s.Name.String()
 	case *ast.DropPublishedRestServiceStmt:
 		return "published-rest-service", s.Name.String()
 	case *ast.DropJsonStructureStmt:
@@ -289,6 +323,8 @@ func stmtDropInfo(stmt ast.Statement) (docType, name string) {
 		return "scheduled-event", s.Name.String()
 	case *ast.DropRegularExpressionStmt:
 		return "regular-expression", s.Name.String()
+	case *ast.DropAuthenticationStmt:
+		return "authentication", s.Name.String()
 	case *ast.DropMessageDefinitionCollectionStmt:
 		return "message-definition-collection", s.Name.String()
 	case *ast.DropMessageDefinitionStmt:
@@ -329,6 +365,12 @@ func renameDocType(objectType string) string {
 		return "workflow"
 	case "javaaction":
 		return "javaaction"
+	case "importmapping":
+		return "import-mapping"
+	case "exportmapping":
+		return "export-mapping"
+	case "jsonstructure":
+		return "json-structure"
 	}
 	return ""
 }
@@ -340,6 +382,8 @@ func friendlyDocType(docType string) string {
 		return "model"
 	case "business-event-service":
 		return "business event service"
+	case "change-data-capture-service":
+		return "change data capture service"
 	case "consumed-mcp-service":
 		return "consumed MCP service"
 	case "published-mcp-service":
@@ -403,6 +447,8 @@ func friendlyDocType(docType string) string {
 func CheckScriptDuplicates(prog *ast.Program) []linter.Violation {
 	var violations []linter.Violation
 	reg := newNameRegistry()
+	// movedFrom maps a cross-module move's target to the element moved there.
+	movedFrom := map[string]string{}
 
 	for i, stmt := range prog.Statements {
 		stmtNum := i + 1
@@ -414,8 +460,33 @@ func CheckScriptDuplicates(prog *ast.Program) []linter.Violation {
 			} else if dt := renameDocType(s.ObjectType); dt != "" {
 				oldQN := s.Name.String()
 				newQN := s.Name.Module + "." + s.NewName
+				// Onto a name an earlier statement created (ako/mxcli#933):
+				// exec refuses it when it reaches the rename.
+				if v := checkScriptRenameClash(reg, fmt.Sprintf("rename %s %s to %s", friendlyDocType(dt), oldQN, newQN), dt, oldQN, newQN); v != nil {
+					violations = append(violations, *v)
+				}
 				reg.remove(dt, oldQN)
 				reg.add(dt, newQN, stmtNum)
+			}
+			continue
+		}
+
+		// MOVE to another module — the moved element takes its name there.
+		if s, ok := stmt.(*ast.MoveStmt); ok {
+			if dt, self, target, ok := moveTarget(s); ok {
+				// A target an earlier move of this same element filled is the
+				// element itself, not a clash.
+				key := strings.ToLower(dt + " " + target)
+				itself := ""
+				if movedFrom[key] == strings.ToLower(self) {
+					itself = target
+				}
+				if v := checkScriptRenameClash(reg, fmt.Sprintf("move %s %s to module %s", friendlyDocType(dt), self, s.TargetModule), dt, itself, target); v != nil {
+					violations = append(violations, *v)
+				}
+				reg.remove(dt, self)
+				reg.add(dt, target, stmtNum)
+				movedFrom[key] = strings.ToLower(self)
 			}
 			continue
 		}
@@ -444,7 +515,7 @@ func CheckScriptDuplicates(prog *ast.Program) []linter.Violation {
 			}
 			continue
 		}
-		if firstIdx, exists := reg.has(dt, name); exists {
+		if firstIdx, exists := reg.hasLike(dt, name); exists {
 			violations = append(violations, linter.Violation{
 				RuleID:   "MDL-DUPDEF",
 				Severity: linter.SeverityError,
@@ -504,6 +575,10 @@ func (ps *projectNameSets) setFor(docType string) map[string]bool {
 		set = buildPageQualifiedNames(ctx)
 	case "snippet":
 		set = buildSnippetQualifiedNames(ctx)
+	case "building-block":
+		set = listedQualifiedNames(h, ctx.Backend.ListBuildingBlocks)
+	case "page-template":
+		set = listedQualifiedNames(h, ctx.Backend.ListPageTemplates)
 	case "layout":
 		set = buildLayoutQualifiedNames(ctx)
 	case "javaaction":
@@ -512,6 +587,8 @@ func (ps *projectNameSets) setFor(docType string) map[string]bool {
 		set = listedQualifiedNames(h, ctx.Backend.ListWorkflows)
 	case "business-event-service":
 		set = listedQualifiedNames(h, ctx.Backend.ListBusinessEventServices)
+	case "change-data-capture-service":
+		set = listedQualifiedNames(h, ctx.Backend.ListChangeDataCaptureServices)
 	case "published-rest-service":
 		set = listedQualifiedNames(h, ctx.Backend.ListPublishedRestServices)
 	case "json-structure":
@@ -539,6 +616,8 @@ func (ps *projectNameSets) setFor(docType string) map[string]bool {
 		set = buildAssociationQualifiedNames(ctx)
 	case "rule":
 		set = buildRuleQualifiedNames(ctx)
+	case "testflow":
+		set = listedQualifiedNames(h, ctx.Backend.ListTestflows)
 	case "javascriptaction":
 		set = buildJavaScriptActionQualifiedNames(ctx)
 	case "module-role":
@@ -581,6 +660,8 @@ func (ps *projectNameSets) setFor(docType string) map[string]bool {
 		set = listedQualifiedNames(h, ctx.Backend.ListScheduledEvents)
 	case "regular-expression":
 		set = listedQualifiedNames(h, ctx.Backend.ListRegularExpressions)
+	case "authentication":
+		set = listedQualifiedNames(h, ctx.Backend.ListAuthentications)
 	case "message-definition-collection":
 		set = listedQualifiedNames(h, ctx.Backend.ListMessageDefinitionCollections)
 	case "message-definition":
@@ -621,6 +702,9 @@ var execFoldsExistingName = map[string]bool{
 	"rest-client":            true,
 	"odata-client":           true,
 	"odata-service":          true,
+	// execCreateModuleRole matches with strings.EqualFold — Mendix treats role
+	// names case-insensitively (CE0123) — check-gap f270.
+	"module-role": true,
 }
 
 // projectSetHas reports whether set holds name the way exec's handler for dt

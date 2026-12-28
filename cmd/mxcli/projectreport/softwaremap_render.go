@@ -31,10 +31,26 @@ var MapLimits = []string{
 // applyPurposes copies annotation notes keyed module:<Name> onto modules that
 // have no purpose of their own, or that the person wants to overrule.
 func applyPurposes(d *MapData, ann *Annotations) {
+	changed := false
 	for i := range d.Modules {
-		if n, ok := ann.Get("module:" + d.Modules[i].Name); ok && n.Note != "" {
+		n, ok := ann.Get("module:" + d.Modules[i].Name)
+		if !ok {
+			continue
+		}
+		if n.Note != "" {
 			d.Modules[i].Purpose = n.Note
 		}
+		// status integration / not integration decides when the conventions
+		// do not fit (ako/mxcli#2505).
+		switch strings.ToLower(n.Status) {
+		case "integration":
+			d.Modules[i].Integration, d.Modules[i].IntegrationWhy, changed = true, "annotated", true
+		case "not integration":
+			d.Modules[i].Integration, d.Modules[i].IntegrationWhy, changed = false, "", true
+		}
+	}
+	if changed {
+		addIntegrationSystems(d)
 	}
 }
 
@@ -63,13 +79,13 @@ func RenderMap(env *Envelope, ann *Annotations) (Doc, error) {
 	}
 
 	// Landscape.
-	rt := Table{Caption: "User roles", Columns: []string{"Role", "Starts at", "Pages reached", "May open, no path reaches"}}
+	rt := Table{Caption: "User roles", Columns: []string{"Role", "Starts at", "Pages reached", "Opened by a flow, no page access", "May open, no path reaches"}}
 	for _, r := range d.Roles {
 		name := r.Name
 		if r.Anonymous {
 			name += " (anonymous)"
 		}
-		rt.Rows = append(rt.Rows, []string{name, strings.Join(codeList(r.Starts), ", "), fmt.Sprintf("%d of %d", len(r.Reachable), r.Allowed), fmt.Sprint(len(r.Unreached))})
+		rt.Rows = append(rt.Rows, []string{name, strings.Join(codeList(r.Starts), ", "), fmt.Sprintf("%d of %d", len(r.Reachable), r.Allowed), fmt.Sprint(len(r.ViaFlow)), fmt.Sprint(len(r.Unreached))})
 	}
 	st := Table{Caption: "Systems around the app", Columns: []string{"Kind", "Name", "Detail"}}
 	for _, s := range d.Systems {
@@ -129,6 +145,24 @@ func RenderMap(env *Envelope, ann *Annotations) (Doc, error) {
 		em.Rows = append(em.Rows, row)
 	}
 	doc.Sections = append(doc.Sections, Section{ID: "conventions", Title: "Logic conventions", Blocks: []Block{pt, sh, em}})
+
+	// Commit scopes.
+	cs := Table{Columns: []string{"Entry point", "Started by", "Entity", "Committed in", "Validation in the use case"}}
+	last := ""
+	for _, s := range d.CommitScopes {
+		entry, kinds, val := "", "", ""
+		if s.Entry != last {
+			entry, kinds, val = "`"+s.Entry+"`", s.Kinds, strings.Join(s.Validates, ", ")
+			if val == "" {
+				val = "none"
+			}
+		}
+		last = s.Entry
+		cs.Rows = append(cs.Rows, []string{entry, kinds, "`" + s.Entity + "`", strings.Join(s.In, "; "), val})
+	}
+	doc.Sections = append(doc.Sections, Section{ID: "commits", Title: "Commit scopes",
+		Intro:  "Per use case, every entity its call tree commits and where. Several places for one entity, a commit without events, or error handling that keeps earlier commits is what to look at: does the use case store a set together, after validating all of it? The lint rules CONV022–CONV025 check each part; this shows the whole.",
+		Blocks: []Block{cs}})
 
 	// APIs and background.
 	ot := Table{Caption: "Published REST operations", Columns: []string{"Service", "Operation", "Microflow", "Call closure"}}

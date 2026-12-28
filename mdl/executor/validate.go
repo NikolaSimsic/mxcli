@@ -36,6 +36,13 @@ type scriptContext struct {
 	// association endpoint check from refusing what exec will find (#555).
 	indirectEntities      map[string]bool
 	externalEntityModules map[string]bool
+	// unreadableImports are the target modules of a bulk import whose contract
+	// the check could not read, with the reason, for the entity-not-found it
+	// then leaves standing (ako/mxcli#2674).
+	unreadableImports map[string]string
+	// externalEntities are the external entities the script creates one by one,
+	// with the service each comes from (CE6612 on add attribute, #2477).
+	externalEntities map[string]string
 	// indirectDocs is the same for every document kind ("microflow:M.Name"),
 	// and renamedModules the names a rename module gives, so the statement
 	// target check does not refuse what an earlier statement provides
@@ -47,19 +54,37 @@ type scriptContext struct {
 	opaqueModules  map[string]bool
 	opaqueScript   bool
 	enumerations   map[string]bool // Enumerations created (Module.Enum)
-	microflows     map[string]bool // Microflows created (Module.Microflow)
-	nanoflows      map[string]bool // Nanoflows created (Module.Nanoflow)
-	pages          map[string]bool // Pages created (Module.Page)
-	snippets       map[string]bool // Snippets created (Module.Snippet)
-	layouts        map[string]bool // Layouts created (Module.Layout)
-	menus          map[string]bool // Menu documents created (Module.Menu)
-	constants      map[string]bool // Constants created (Module.Constant)
-	workflows      map[string]bool // Workflows created (Module.Workflow)
+	// enumValues are the value names of the enumerations the script creates,
+	// and unjudgedEnums those a statement alters, renames or moves, whose
+	// values the script does not state (scriptEnumerationValues).
+	enumValues    map[string][]string
+	unjudgedEnums map[string]bool
+	microflows    map[string]bool // Microflows created (Module.Microflow)
+	nanoflows     map[string]bool // Nanoflows created (Module.Nanoflow)
+	pages         map[string]bool // Pages created (Module.Page)
+	snippets      map[string]bool // Snippets created (Module.Snippet)
+	// snippetDecls are the script's snippet declarations, by qualified name,
+	// for the snippet call parameter check (validate_mapping_snippet_gaps.go).
+	snippetDecls map[string]*ast.CreateSnippetStmtV3
+	layouts      map[string]bool // Layouts created (Module.Layout)
+	menus        map[string]bool // Menu documents created (Module.Menu)
+	constants    map[string]bool // Constants created (Module.Constant)
+	workflows    map[string]bool // Workflows created (Module.Workflow)
+	// workflowContexts maps a script workflow (lower-cased qualified name) to
+	// its context entity, for the call workflow checks (check-gap f170).
+	workflowContexts map[string]string
 	// Task queues created (Module.Queue, lower-cased — a queue is resolved
 	// case-insensitively, like buildQueueQualifiedNames). Missing, a queue the
 	// script creates was "not found" for every `in queue` call to it
 	// (mendixlabs/mxcli#1211).
 	queues map[string]bool
+	// Import and export mappings created (Module.Mapping), for the mapping an
+	// `import from mapping` / `export to mapping` names (ako/mxcli#3083).
+	importMappings map[string]bool
+	exportMappings map[string]bool
+	// Authentication documents created (Module.Name, lower-cased), for the
+	// document `get authentication data` names (ako/mxcli#3230).
+	authentications map[string]bool
 
 	// Image collections created (Module.Collection) and the images they declare
 	// (Module.Collection.Image), both spelled as declared, like
@@ -80,6 +105,12 @@ type scriptContext struct {
 	// creates (CustomDocumentTypeName + " " + Module.Name): what a call's
 	// template and document arguments are checked against (ako/mxcli#1451).
 	javaActionTemplateParams map[string]map[string]bool
+	// The parameters a call to a Java action the script creates must pass:
+	// its entity-type and its required ones (ako/mxcli#2464, #2577).
+	javaActionMustPass map[string]codeActionMustPass
+	// javaScriptActionMustPass is the same for the JavaScript actions the
+	// script creates (check-gap f85).
+	javaScriptActionMustPass map[string]codeActionMustPass
 	customDocuments          map[string]bool
 
 	// Entities the script declares, and those it alters, for resolving the
@@ -88,6 +119,14 @@ type scriptContext struct {
 	// not the declaration's, so it is not judged from it.
 	entityDecls     map[string]*ast.CreateEntityStmt
 	alteredEntities map[string]bool
+	// alterAddedAttrs are the attributes an `alter entity` adds (or renames
+	// to) earlier in the script, Module.Entity -> attribute names: the stored
+	// model has them only once the script runs (ako/mxcli#2764).
+	alterAddedAttrs map[string]map[string]bool
+	// viewEntityDecls is the same for a view entity the script declares: its
+	// columns are its members once the statement runs, the stored entity's
+	// not (mendixlabs/mxcli#1908).
+	viewEntityDecls map[string]*ast.CreateViewEntityStmt
 
 	// Java/JavaScript actions created in the script, mapped to their declared
 	// parameter names. A bool would be enough to stop the false "not found",
@@ -148,6 +187,10 @@ type scriptContext struct {
 	// demand.
 	storedReturns map[string]string
 
+	// projectLayouts caches the project's layouts by qualified name, for
+	// layoutResolves; nil until first read.
+	projectLayouts map[string]bool
+
 	// warnings are findings that do not block: dangling references in an
 	// EXCLUDED document, which Mendix itself does not validate. Reported so
 	// that relaxing the check hides nothing.
@@ -155,6 +198,28 @@ type scriptContext struct {
 }
 
 // newScriptContext creates a new script context.
+// recordAlterAddedAttribute notes the attribute an `alter entity` adds, or the
+// name one is renamed to.
+func (sc *scriptContext) recordAlterAddedAttribute(s *ast.AlterEntityStmt) {
+	var name string
+	switch s.Operation {
+	case ast.AlterEntityAddAttribute:
+		if s.Attribute != nil {
+			name = s.Attribute.Name
+		}
+	case ast.AlterEntityRenameAttribute:
+		name = s.NewName
+	}
+	if name == "" || s.Name.Module == "" {
+		return
+	}
+	qn := s.Name.String()
+	if sc.alterAddedAttrs[qn] == nil {
+		sc.alterAddedAttrs[qn] = map[string]bool{}
+	}
+	sc.alterAddedAttrs[qn][name] = true
+}
+
 func newScriptContext() *scriptContext {
 	return &scriptContext{
 		modules:      make(map[string]bool),
@@ -164,23 +229,34 @@ func newScriptContext() *scriptContext {
 
 		indirectEntities:      make(map[string]bool),
 		externalEntityModules: make(map[string]bool),
+		unreadableImports:     make(map[string]string),
+		externalEntities:      make(map[string]string),
 		microflows:            make(map[string]bool),
 		nanoflows:             make(map[string]bool),
 		pages:                 make(map[string]bool),
 		workflows:             make(map[string]bool),
+		workflowContexts:      make(map[string]string),
 		snippets:              make(map[string]bool),
+		snippetDecls:          make(map[string]*ast.CreateSnippetStmtV3),
 		layouts:               make(map[string]bool),
 		menus:                 make(map[string]bool),
 		constants:             make(map[string]bool),
 		queues:                make(map[string]bool),
+		importMappings:        make(map[string]bool),
+		exportMappings:        make(map[string]bool),
+		authentications:       make(map[string]bool),
 		imageCollections:      make(map[string]bool),
 		images:                make(map[string]bool),
 
 		javaActionFlowParams:     make(map[string]map[string]bool),
 		javaActionTemplateParams: make(map[string]map[string]bool),
+		javaActionMustPass:       make(map[string]codeActionMustPass),
+		javaScriptActionMustPass: make(map[string]codeActionMustPass),
 		customDocuments:          make(map[string]bool),
 		entityDecls:              make(map[string]*ast.CreateEntityStmt),
+		viewEntityDecls:          make(map[string]*ast.CreateViewEntityStmt),
 		alteredEntities:          make(map[string]bool),
+		alterAddedAttrs:          make(map[string]map[string]bool),
 
 		javaActions:       make(map[string][]string),
 		javaScriptActions: make(map[string][]string),
@@ -289,6 +365,31 @@ func (sc *scriptContext) collectDefinitions(prog *ast.Program) {
 	for _, stmt := range prog.Statements {
 		sc.collectSingle(stmt)
 	}
+	sc.enumValues, sc.unjudgedEnums = scriptEnumerationValues(prog)
+}
+
+// enumerationValues is an enumeration's value names as the script leaves them,
+// or the project's; false when neither states them.
+func (sc *scriptContext) enumerationValues(ctx *ExecContext, enumQN string) ([]string, bool) {
+	if enumQN == "" || sc == nil || sc.unjudgedEnums[enumQN] {
+		return nil, false
+	}
+	if v, ok := sc.enumValues[enumQN]; ok {
+		return v, true
+	}
+	if sc.enumerations[enumQN] {
+		return nil, false // created by a statement whose values were not collected
+	}
+	mod, name, _ := strings.Cut(enumQN, ".")
+	e := findEnumeration(ctx, mod, name)
+	if e == nil || len(e.Values) == 0 {
+		return nil, false
+	}
+	v := make([]string, 0, len(e.Values))
+	for _, ev := range e.Values {
+		v = append(v, ev.Name)
+	}
+	return v, true
 }
 
 // collectSingle records the object defined by a single statement.
@@ -305,17 +406,20 @@ func (sc *scriptContext) collectSingle(stmt ast.Statement) {
 		}
 	case *ast.AlterEntityStmt:
 		sc.alteredEntities[s.Name.String()] = true
+		sc.recordAlterAddedAttribute(s)
 	case *ast.CreateAssociationStmt:
 		sc.recordAssociation(s)
 	case *ast.CreateViewEntityStmt:
 		if s.Name.Module != "" {
 			sc.entities[s.Name.String()] = true
 			sc.viewEntities[s.Name.String()] = true
+			sc.viewEntityDecls[s.Name.String()] = s
 			sc.recordViewAssociations(s)
 		}
 	case *ast.CreateExternalEntityStmt:
 		if s.Name.Module != "" {
 			sc.entities[s.Name.String()] = true
+			sc.externalEntities[s.Name.String()] = s.ServiceRef.String()
 		}
 	case *ast.CreateExternalEntitiesStmt:
 		target := s.TargetModule
@@ -375,6 +479,7 @@ func (sc *scriptContext) collectSingle(stmt ast.Statement) {
 	case *ast.CreateSnippetStmtV3:
 		if s.Name.Module != "" {
 			sc.snippets[s.Name.String()] = true
+			sc.snippetDecls[s.Name.String()] = s
 		}
 	case *ast.AlterPageStmt:
 		if s.ContainerType == "PAGE" && s.PageName.Module != "" {
@@ -399,12 +504,14 @@ func (sc *scriptContext) collectSingle(stmt ast.Statement) {
 	case *ast.CreateWorkflowStmt:
 		if s.Name.Module != "" {
 			sc.workflows[s.Name.String()] = true
+			sc.workflowContexts[strings.ToLower(s.Name.String())] = s.ParameterEntity.String()
 		}
 	case *ast.CreateJavaActionStmt:
 		if s.Name.Module != "" {
 			sc.javaActions[s.Name.String()] = codeActionParamNames(s.Parameters)
 			sc.javaActionFlowParams[s.Name.String()] = microflowTypedParams(s.Parameters)
 			sc.javaActionTemplateParams[s.Name.String()] = templateTypedParams(s.Parameters)
+			sc.javaActionMustPass[s.Name.String()] = mustPassParams(s.Parameters)
 		}
 	case *ast.CreateAgentStmt:
 		sc.customDocuments["agenteditor.agent "+s.Name.String()] = true
@@ -418,9 +525,16 @@ func (sc *scriptContext) collectSingle(stmt ast.Statement) {
 		if s.Name.Module != "" {
 			sc.queues[strings.ToLower(s.Name.String())] = true
 		}
+	case *ast.CreateImportMappingStmt:
+		sc.importMappings[s.Name.String()] = true
+	case *ast.CreateExportMappingStmt:
+		sc.exportMappings[s.Name.String()] = true
+	case *ast.CreateAuthenticationStmt:
+		sc.authentications[strings.ToLower(s.Name.String())] = true
 	case *ast.CreateJavaScriptActionStmt:
 		if s.Name.Module != "" {
 			sc.javaScriptActions[s.Name.String()] = codeActionParamNames(s.Parameters)
+			sc.javaScriptActionMustPass[s.Name.String()] = mustPassParams(s.Parameters)
 		}
 	}
 }
@@ -527,6 +641,9 @@ func validateProgramWithWarnings(ctx *ExecContext, prog *ast.Program) ([]error, 
 	// Collect all objects defined in the script
 	sc := newScriptContext()
 	sc.collectDefinitions(prog)
+	// The entities a bulk external-entity import creates come from its
+	// contract, which needs the project to resolve (ako/mxcli#2674).
+	sc.collectBulkImportEntities(ctx, prog)
 
 	// Validate each statement
 	var errors []error
@@ -536,6 +653,9 @@ func validateProgramWithWarnings(ctx *ExecContext, prog *ast.Program) ([]error, 
 		}
 	}
 	errors = append(errors, validateForwardPageRefs(ctx, prog)...)
+	// A create or modify that moves a stored association's end, which exec
+	// refuses (ako/mxcli#3045).
+	errors = append(errors, validateMovedAssociationEnds(ctx, prog)...)
 	// A rewrite exec would refuse for the widgets MDL cannot author that it
 	// deletes (mendixlabs/mxcli#1622).
 	errors = append(errors, validateUnauthorableRewrites(ctx, prog)...)
@@ -586,16 +706,22 @@ func validateProgramWithWarnings(ctx *ExecContext, prog *ast.Program) ([]error, 
 	// Reference gives from its FROM end — a self-reference always — as a list
 	// is MDL-RETRIEVE01, CE0013 / CE0097 / CE0100 (ako/mxcli#1793).
 	errors = append(errors, validateAssociationRetrieveListUse(ctx, prog, sc)...)
+	errors = append(errors, validateImportListUse(ctx, prog, sc)...)
 	// Resolve the MEMBERS inside a widget's XPath constraint. The entity in
 	// `database from Mod.Entity` was resolved and the `where […]` was not, so a
 	// member that does not exist reached mxbuild as CE1613
 	// (mendixlabs/mxcli#1049).
 	errors = append(errors, validateXPathMembers(ctx, prog)...)
+	errors = append(errors, validateWidgetSortMembers(ctx, prog)...)
 	// Dry-run every ALTER … SET against the stored document. The properties of a
 	// widget the statement CARRIES are checked without a project; a SET names a
 	// widget that is already stored, so its property can only be resolved
 	// against the document — which is why it passed check and failed exec.
 	errors = append(errors, validateAlterSetProperties(ctx, prog, sc)...)
+	// A snippet call is built against the snippet as it is when its statement
+	// runs, so an argument for a parameter a LATER statement adds is dropped
+	// (ako/mxcli#3175). Judged in script order, as exec meets it.
+	errors = append(errors, validateSnippetCallArgumentOrder(ctx, prog)...)
 	// A SET or ALTER STYLING that styles a stored snippet call: valid, and
 	// useless — a snippet call renders no element (mendixlabs/mxcli#1511).
 	// What the target IS lives only in the document. Warns, never blocks.
@@ -620,6 +746,7 @@ func validateProgramWithWarnings(ctx *ExecContext, prog *ast.Program) ([]error, 
 	// `Module.Enum.Key` in any expression: the key must be one of the
 	// enumeration's values (mendixlabs/mxcli#1472).
 	errors = append(errors, validateEnumValueRefs(ctx, prog, sc)...)
+	errors = append(errors, validateConstantRefs(ctx, prog, sc)...)
 	// `[%UserRole_X%]` in any XPath constraint: X must be a user role, matched
 	// case-sensitively, or mxbuild reports CE1613 — and then no CE0161 at all
 	// (ako/mxcli#1723).
@@ -632,6 +759,30 @@ func validateProgramWithWarnings(ctx *ExecContext, prog *ast.Program) ([]error, 
 	// inherits (BusinessEvents.PublishedBusinessEvent's, read from the project):
 	// mxbuild reports the duplicate after exec wrote it (mendixlabs/mxcli#1525).
 	errors = append(errors, validateBusinessEventInheritedMembers(ctx, prog, sc)...)
+	// Check-gap sweep 8 f189 f190: the module a published service needs, and a
+	// message's attributes against its entities' own.
+	errors = append(errors, validateBusinessEventModule(ctx, prog, sc)...)
+	errors = append(errors, validateBusinessEventAttributeSets(ctx, prog, sc)...)
+	// The seven rules of #2384 §5.1 for a CONSUMED business event service:
+	// the contract, the messages it defines, the entity and handler each
+	// `consume` binds, and the module, startup wiring and broker constants the
+	// app needs. mxbuild reports none of them (measured, §6) — the failure is a
+	// silent runtime one, or a boot that stops.
+	errors = append(errors, validateBusinessEventConsumers(ctx, prog, sc)...)
+	// A stated channel another service already uses — earlier in the script
+	// or stored in the project: one topic for two services (MDL-BE10,
+	// ako/mxcli#1407).
+	errors = append(errors, businessEventChannelClashes(ctx, prog)...)
+	// A message declared twice (two messages of one name: the deployment
+	// fails) and the shape of `publish subscribe` (ako/mxcli#2490): what
+	// exec refuses, reported first.
+	for i, stmt := range prog.Statements {
+		if s, ok := stmt.(*ast.CreateBusinessEventServiceStmt); ok && !s.IsConsumer() {
+			for _, p := range businessEventMessageProblems(s) {
+				errors = append(errors, mdlerrors.NewValidationf("statement %d: business event service %s: %s", i+1, s.Name.String(), p))
+			}
+		}
+	}
 	// A member named like one already on its entity's generalization chain —
 	// inherited, a specialization's, or the entity's own other kind: mxbuild's
 	// CE0069, after exec wrote it (ako/mxcli#1645). Replayed in statement
@@ -680,8 +831,9 @@ func validateForwardPageRefs(ctx *ExecContext, prog *ast.Program) []error {
 		refs := &widgetRefCollector{}
 		refs.collectFromWidgets(widgets)
 		refs.dedupe()
+		self := selfPageName(stmt)
 		for _, ref := range refs.pages {
-			if known[ref] || definedEarlier[ref] {
+			if known[ref] || definedEarlier[ref] || ref == self {
 				continue
 			}
 			// Unknown to both project and earlier-in-script. A truly-missing page
@@ -699,6 +851,16 @@ func validateForwardPageRefs(ctx *ExecContext, prog *ast.Program) []error {
 		}
 	}
 	return errors
+}
+
+// selfPageName is the qualified name of the page a statement creates, or "" for
+// any other statement. A page's reference to itself resolves in the statement
+// that creates it, so it is never a forward reference (ako/mxcli#2677).
+func selfPageName(stmt ast.Statement) string {
+	if s, ok := stmt.(*ast.CreatePageStmtV3); ok && s.Name.Module != "" {
+		return s.Name.String()
+	}
+	return ""
 }
 
 // pageDefinedAfter reports whether a page named ref is created by a
@@ -719,7 +881,9 @@ func pageDefinedAfter(prog *ast.Program, ref string, fromIdx int) bool {
 func (e *Executor) ValidateProgram(prog *ast.Program) []error {
 	defer e.enterLanguage(prog.LanguageVersion)()
 	defer e.CacheUnitReads()()
-	return validateProgram(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return validateProgram(ctx, prog)
 }
 
 // ValidateProgramWithWarnings is ValidateProgram plus the findings that do not
@@ -730,7 +894,9 @@ func (e *Executor) ValidateProgramWithWarnings(prog *ast.Program) ([]error, []st
 	// (viewAutoNumberRefused), as it does for exec.
 	defer e.enterLanguage(prog.LanguageVersion)()
 	defer e.CacheUnitReads()()
-	return validateProgramWithWarnings(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return validateProgramWithWarnings(ctx, prog)
 }
 
 // CheckProjectConflicts walks prog in statement order and returns errors for
@@ -739,14 +905,18 @@ func (e *Executor) ValidateProgramWithWarnings(prog *ast.Program) ([]error, []st
 // excluded — those will be caught by CheckScriptDuplicates.
 func (e *Executor) CheckProjectConflicts(prog *ast.Program) []error {
 	defer e.CacheUnitReads()()
-	return CheckProjectConflicts(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return CheckProjectConflicts(ctx, prog)
 }
 
 // CheckProjectNameClashes returns an error for every create that would give an
 // element a name another kind already has in its module (ako/mxcli#793).
 func (e *Executor) CheckProjectNameClashes(prog *ast.Program) []error {
 	defer e.CacheUnitReads()()
-	return CheckProjectNameClashes(e.newExecContext(context.Background()), prog)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return CheckProjectNameClashes(ctx, prog)
 }
 
 // validateWithContext validates a statement, considering objects defined in the script.
@@ -938,6 +1108,9 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 		if len(validationErrors) > 0 || len(refErrors) > 0 {
 			return flowValidationError("microflow", s.Name.String(), validationErrors, refErrors)
 		}
+	case *ast.CreateTestflowStmt:
+		// A testflow body is a microflow body to every check (testflowAsMicroflow).
+		return validateWithContext(ctx, testflowAsMicroflow(s), sc)
 	case *ast.CreateRuleStmt:
 		if s.Name.Module != "" && !sc.modules[s.Name.Module] {
 			if _, err := findModule(ctx, s.Name.Module); err != nil {
@@ -1018,6 +1191,12 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 			return mdlerrors.NewValidationf("page '%s' has reference errors:\n  - %s",
 				s.Name.String(), strings.Join(paramErrors, "\n  - "))
 		}
+		// The layout the page is built on (ako/mxcli#3086), from this script
+		// or the project — exec refuses a page whose layout it cannot find.
+		if s.Layout != "" && !layoutResolves(ctx, sc, s.Layout) {
+			return mdlerrors.NewValidationf("page '%s' references layout '%s', which was not found",
+				s.Name.String(), s.Layout)
+		}
 		// Every widget-bearing field, not just the bare body — see pageWidgets.
 		pageWidgets := allPageWidgets(s)
 		// Validate widget references (DataSource, Action, Snippet). An EXCLUDED
@@ -1075,7 +1254,7 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 		}
 		// The layout it is built on (mendixlabs/mxcli#1411), from this script
 		// or the project.
-		if outer := s.OuterLayout(); outer != "" && !sc.layouts[outer] && !buildLayoutQualifiedNames(ctx)[outer] {
+		if outer := s.OuterLayout(); outer != "" && !layoutResolves(ctx, sc, outer) {
 			return mdlerrors.NewValidationf("layout '%s' is built on %s, which was not found",
 				s.Name.String(), outer)
 		}
@@ -1150,7 +1329,16 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 			return flowValidationError("javascript action", s.Name.String(), nil, errs)
 		}
 	case *ast.CreatePublishedRestServiceStmt:
-		return validatePublishedRestAuthMicroflow(ctx, s.Authentication, sc)
+		if err := validatePublishedRestAuthMicroflow(ctx, s.Authentication, sc); err != nil {
+			return err
+		}
+		errs := publishedRestPathParamErrors(ctx, sc, s)
+		errs = append(errs, publishedRestMappingErrors(ctx, sc, s)...)
+		errs = append(errs, publishedRestBodyErrors(ctx, sc, s)...)
+		if len(errs) > 0 {
+			return mdlerrors.NewValidation(strings.Join(errs, "\n  - "))
+		}
+		return nil
 	case *ast.CreateConsumedMCPServiceStmt:
 		return validateConsumedMCPRefs(ctx, sc, s.Name, s.Endpoint, s.AuthenticationMicroflow)
 	case *ast.AlterConsumedMCPServiceStmt:
@@ -1173,6 +1361,16 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 	case *ast.CreateMessageDefinitionStmt:
 		return messageDefinitionMemberErrors(ctx, sc, s.Name.String(), s.Definition)
 	case *ast.AlterPublishedRestServiceStmt:
+		// What exec refuses about the stored service's resources, said here
+		// (ako/mxcli#2449). A service the script creates is not stored yet,
+		// so the lookup finds nothing and there is nothing to judge.
+		if ctx.Connected() {
+			if stored, err := findPublishedRestService(ctx, s.Name.Module, s.Name.Name); err == nil && stored != nil {
+				if probs := publishedRestAlterResourceProblems(stored, s); len(probs) > 0 {
+					return mdlerrors.NewValidationf("alter published rest service %s:\n  - %s", s.Name, strings.Join(probs, "\n  - "))
+				}
+			}
+		}
 		for _, a := range s.Actions {
 			if set, ok := a.(*ast.PublishedRestSetAction); ok {
 				if err := validatePublishedRestAuthMicroflow(ctx, set.Authentication, sc); err != nil {
@@ -1185,6 +1383,12 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 			return mdlerrors.NewValidationf("workflow '%s' has reference errors:\n  - %s",
 				s.Name.String(), strings.Join(refErrors, "\n  - "))
 		}
+	case *ast.CreateODataServiceStmt:
+		// A published entity MxBuild rejects (check-gap sweep 7).
+		if errs := odataPublishErrors(ctx, sc, s); len(errs) > 0 {
+			return mdlerrors.NewValidationf("odata service '%s':\n  - %s", s.Name.String(), strings.Join(errs, "\n  - "))
+		}
+		return nil
 	case *ast.CreateViewEntityStmt:
 		if s.Name.Module != "" && !sc.modules[s.Name.Module] {
 			if _, err := findModule(ctx, s.Name.Module); err != nil {
@@ -1196,6 +1400,12 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 		if srcErrors := viewSourceEntityErrors(ctx, s.Query.RawQuery, sc); len(srcErrors) > 0 {
 			return mdlerrors.NewValidationf("view entity '%s':\n  - %s",
 				s.Name.String(), strings.Join(srcErrors, "\n  - "))
+		}
+		// An attribute of a source the query names but the entity does not have
+		// (check-gap f117).
+		if attrErrors := viewSourceAttributeErrors(ctx, s.Query.RawQuery, sc); len(attrErrors) > 0 {
+			return mdlerrors.NewValidationf("view entity '%s':\n  - %s",
+				s.Name.String(), strings.Join(attrErrors, "\n  - "))
 		}
 		// An `<alias>.ID` column names an association, and the name has to be
 		// free in the module — reported here because the fix is a rename, and a
@@ -1211,7 +1421,15 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 				s.Name.String(), strings.Join(objErrors, "\n  - "))
 		}
 		// Validate OQL types match declared attribute types
+		// Source entities the script declares type the columns of the view's
+		// last declaration only: an earlier one a later `create or modify`
+		// restates is gone before the build (01-domain-model-examples.mdl
+		// widens a source, then the view, in two steps).
+		if sc.viewEntityDecls[s.Name.String()] == s {
+			ctx.viewSourceScript = sc
+		}
 		typeErrors, typeWarnings := validateViewEntityTypes(ctx, s)
+		ctx.viewSourceScript = nil
 		sc.warnings = append(sc.warnings, typeWarnings...)
 		if len(typeErrors) > 0 {
 			return mdlerrors.NewValidationf("view entity '%s' has type mismatches:\n  - %s",
@@ -1301,6 +1519,7 @@ func validateWithContext(ctx *ExecContext, stmt ast.Statement, sc *scriptContext
 				ents = buildEntityQualifiedNames(ctx)
 			}
 			errs = validateSettingsReferences(s, mfs, ents, rets, sc)
+			errs = append(errs, beforeShutdownSignatureErrors(ctx, s, sc)...)
 			// A theme module order naming a module neither the project nor the
 			// script has is what exec refuses (ako/mxcli#1286).
 			if names, ok := s.Properties["ThemeModuleOrder"].([]string); ok && strings.EqualFold(s.Section, "webui") {
@@ -1354,7 +1573,9 @@ func validate(ctx *ExecContext, stmt ast.Statement) error {
 
 // Validate checks if a statement's references are valid without executing it.
 func (e *Executor) Validate(stmt ast.Statement) error {
-	return validate(e.newExecContext(context.Background()), stmt)
+	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
+	return validate(ctx, stmt)
 }
 
 // ----------------------------------------------------------------------------
@@ -1618,6 +1839,8 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 		}
 	}
 
+	errors = append(errors, validateFlowAuthenticationRefs(ctx, sc, refs.authentications)...)
+
 	if len(refs.queues) > 0 {
 		known := buildQueueQualifiedNames(ctx)
 		for _, ref := range refs.queues {
@@ -1659,9 +1882,6 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 	if len(refs.flowCalls) > 0 {
 		var stored map[string]*flowSignature
 		for _, call := range refs.flowCalls {
-			if len(call.argNames) == 0 {
-				continue
-			}
 			key := strings.ToLower(call.name)
 			sig, ok := sc.flowParams[key]
 			if !ok {
@@ -1673,8 +1893,17 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 			if !ok || sig == nil {
 				continue
 			}
-			errors = append(errors, validateCodeActionParams(call.kind,
-				codeActionCallRef{name: call.name, argNames: call.argNames}, sig.paramNames())...)
+			var unknown []string
+			if len(call.argNames) > 0 {
+				unknown = validateCodeActionParams(call.kind,
+					codeActionCallRef{name: call.name, argNames: call.argNames}, sig.paramNames())
+				errors = append(errors, unknown...)
+			}
+			// An argument naming no parameter is usually the missing one
+			// misspelled: report that, not the same mistake twice.
+			if len(unknown) == 0 {
+				errors = append(errors, missingFlowCallArgs(call, sig)...)
+			}
 		}
 	}
 
@@ -1684,6 +1913,7 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 
 	if len(refs.javaActions) > 0 {
 		known := buildJavaActionQualifiedNames(ctx)
+		excluded := excludedOnlyJavaActionNames(ctx)
 		for _, ref := range refs.javaActions {
 			// System.* Java actions (e.g. System.VerifyPassword,
 			// System.GenerateRandomString) are runtime-provided and never
@@ -1700,6 +1930,8 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 			// output. mxcli-chat FINDINGS §37.
 			if declared, inScript := sc.javaActions[ref.name]; inScript {
 				errors = append(errors, validateCodeActionParams("java action", ref, declared)...)
+				must := sc.javaActionMustPass[ref.name]
+				errors = append(errors, missingCodeActionArgs("java action", ref, declared, must.entityType, must.required)...)
 				errors = append(errors, microflowParamArgErrors(ref, sc.javaActionFlowParams[ref.name])...)
 				errors = append(errors, javaActionCallValueErrors(ctx, sc, ref, sc.javaActionTemplateParams[ref.name], nil)...)
 				continue
@@ -1708,14 +1940,24 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 				errors = append(errors, fmt.Sprintf("java action not found: %s (referenced by call java action)", ref.name))
 				continue
 			}
+			if excluded[ref.name] {
+				errors = append(errors, excludedCodeActionMessage("java action", "Java action", ref.name))
+				continue
+			}
 			if ja, err := ctx.Backend.ReadJavaActionByName(ref.name); err == nil && ja != nil {
 				declared := []string{} // read: an action with no parameters is known to have none
 				flowParams := map[string]bool{}
 				templates := map[string]bool{}
 				documents := map[string]string{}
+				var entityTypeParams, requiredParams []string
 				for _, p := range ja.Parameters {
 					declared = append(declared, p.Name)
+					if p.IsRequired {
+						requiredParams = append(requiredParams, p.Name)
+					}
 					switch pt := p.ParameterType.(type) {
+					case *javaactions.EntityTypeParameterType:
+						entityTypeParams = append(entityTypeParams, p.Name)
 					case *javaactions.MicroflowType:
 						flowParams[p.Name] = true
 					case *javaactions.StringTemplateParameterType:
@@ -1725,6 +1967,7 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 					}
 				}
 				errors = append(errors, validateCodeActionParams("java action", ref, declared)...)
+				errors = append(errors, missingCodeActionArgs("java action", ref, declared, entityTypeParams, requiredParams)...)
 				errors = append(errors, microflowParamArgErrors(ref, flowParams)...)
 				errors = append(errors, javaActionCallValueErrors(ctx, sc, ref, templates, documents)...)
 			}
@@ -1733,33 +1976,62 @@ func validateFlowBodyReferences(ctx *ExecContext, body []ast.MicroflowStatement,
 
 	if len(refs.javaScriptActions) > 0 {
 		known := buildJavaScriptActionQualifiedNames(ctx)
+		excluded := excludedOnlyJavaScriptActionNames(ctx)
 		for _, ref := range refs.javaScriptActions {
 			if isBuiltinModuleEntity(qualifiedNameModule(ref.name)) {
 				continue
 			}
 			if declared, inScript := sc.javaScriptActions[ref.name]; inScript {
 				errors = append(errors, validateCodeActionParams("javascript action", ref, declared)...)
+				must := sc.javaScriptActionMustPass[ref.name]
+				errors = append(errors, missingCodeActionArgs("javascript action", ref, declared, must.entityType, must.required)...)
 				continue
 			}
 			if !known[ref.name] {
 				errors = append(errors, fmt.Sprintf("javascript action not found: %s (referenced by call javascript action)", ref.name))
 				continue
 			}
+			if excluded[ref.name] {
+				errors = append(errors, excludedCodeActionMessage("javascript action", "JavaScript action", ref.name))
+				continue
+			}
 			if jsa, err := ctx.Backend.ReadJavaScriptActionByName(ref.name); err == nil && jsa != nil {
 				declared := []string{} // read: an action with no parameters is known to have none
+				var entityTypeParams, requiredParams []string
 				for _, p := range jsa.Parameters {
 					declared = append(declared, p.Name)
+					if p.IsRequired {
+						requiredParams = append(requiredParams, p.Name)
+					}
+					if _, ok := p.ParameterType.(*javaactions.EntityTypeParameterType); ok {
+						entityTypeParams = append(entityTypeParams, p.Name)
+					}
 				}
 				errors = append(errors, validateCodeActionParams("javascript action", ref, declared)...)
+				// A required parameter left out is CE0115 "The arguments that are
+				// passed to JavaScript action … do not match the expected
+				// parameters"; an optional one left out builds clean (measured
+				// on MxBuild 11.16.1, check-gap f85).
+				errors = append(errors, missingCodeActionArgs("javascript action", ref, declared, entityTypeParams, requiredParams)...)
 			}
 		}
 	}
+
+	for _, name := range refs.mlMappings {
+		// Made in Studio Pro from an ONNX model; MDL creates none, so the
+		// script cannot declare one.
+		if unit, err := ctx.Backend.GetRawUnitByName("mlmapping", name); err != nil || unit == nil {
+			errors = append(errors, fmt.Sprintf("ML model mapping not found: %s (referenced by call ml model; mxbuild CE1613)", name))
+		}
+	}
+
+	errors = append(errors, validateFlowMappingRefs(ctx, sc, refs)...)
 
 	if len(refs.entities) > 0 {
 		known := buildEntityQualifiedNames(ctx)
 		for _, ref := range refs.entities {
 			if !known[ref.name] && !sc.entities[ref.name] {
-				errors = append(errors, fmt.Sprintf("entity not found: %s (referenced by %s)", ref.name, ref.source))
+				errors = append(errors, fmt.Sprintf("entity not found: %s (referenced by %s)%s", ref.name, ref.source, sc.unreadableImportHint(ref.name)))
 			}
 		}
 	}
@@ -1983,14 +2255,23 @@ type flowRefCollector struct {
 	// flowCalls are the microflow and nanoflow calls with the parameter names
 	// written on them, for the CE1613 parameter-name check (#953).
 	flowCalls []flowCallRef
-	// pageCalls are the show page actions with arguments, for the same check
+	// pageCalls are the show page actions, for the same check
 	// (mendixlabs/mxcli#1617).
 	pageCalls         []codeActionCallRef
 	javaActions       []codeActionCallRef
 	javaScriptActions []codeActionCallRef
-	entities          []entityRef
-	retrieves         []retrieveConstraintRef
-	queues            []string
+	// mlMappings are the ML model mapping documents `call ml model` names
+	// (ako/mxcli#2623); one that does not exist is mxbuild's CE1613.
+	mlMappings []string
+	// importMappings / exportMappings are the mappings `import from mapping`,
+	// `export to mapping` and a REST call name (ako/mxcli#3083).
+	importMappings []mappingRef
+	exportMappings []mappingRef
+	entities       []entityRef
+	retrieves      []retrieveConstraintRef
+	queues         []string
+	// authentications are the documents `get authentication data` names.
+	authentications []string
 }
 
 // flowCallRef is a `call microflow` / `call nanoflow` and the parameter names
@@ -2009,6 +2290,9 @@ type codeActionCallRef struct {
 	name     string
 	argNames []string
 	args     []ast.CallArgument
+	// judgeMissing says a show page call is judged for the required page
+	// parameters it leaves out (validateShowPageParams).
+	judgeMissing bool
 }
 
 // callArgNames extracts the written parameter names from a code-action call's
@@ -2076,6 +2360,60 @@ func validateCodeActionParams(kind string, ref codeActionCallRef, declared []str
 	return errs
 }
 
+// missingCodeActionArgs reports the entity-type parameters (`ENTITY <pE>`) a
+// Java / JavaScript action call does not pass. Measured on mxbuild 11.12.6
+// with each parameter kind left out of a call: only an entity-type parameter
+// is CE0115 "The arguments that are passed to … do not match the expected
+// parameters and need to be refreshed" (ako/mxcli#2464); a missing Integer,
+// object, type-parameter object or Microflow argument builds clean, so it is
+// not reported. declared nil means the parameters are unknown.
+func missingCodeActionArgs(kind string, ref codeActionCallRef, declared, entityTypeParams, requiredParams []string) []string {
+	if declared == nil || len(entityTypeParams)+len(requiredParams) == 0 {
+		return nil
+	}
+	declaredSet := make(map[string]bool, len(declared))
+	for _, d := range declared {
+		declaredSet[d] = true
+	}
+	written := make(map[string]bool, len(ref.argNames))
+	for _, n := range ref.argNames {
+		if !declaredSet[n] {
+			// A misspelled argument is reported by validateCodeActionParams,
+			// and is most likely the one that looks missing here.
+			return nil
+		}
+		written[n] = true
+	}
+	unwritten := func(names []string, skip map[string]bool) []string {
+		var out []string
+		for _, d := range names {
+			if !written[d] && !skip[d] {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	var errs []string
+	entity := unwritten(entityTypeParams, nil)
+	if len(entity) > 0 {
+		errs = append(errs, fmt.Sprintf("%s %s: no argument for entity-type parameter(s) %s — the call must name "+
+			"the entity (`%s = Module.Entity`). Mendix build fails CE0115 \"The arguments that are passed to … "+
+			"do not match the expected parameters\".", kind, ref.name, strings.Join(entity, ", "), entity[0]))
+	}
+	// A required (`not null`) parameter left out is CE0115 too; a nullable
+	// one builds clean (measured on 11.14.0, ako/mxcli#2577).
+	isEntity := make(map[string]bool, len(entityTypeParams))
+	for _, e := range entityTypeParams {
+		isEntity[e] = true
+	}
+	if req := unwritten(requiredParams, isEntity); len(req) > 0 {
+		errs = append(errs, fmt.Sprintf("%s %s: no argument for required parameter(s) %s — each is declared `not null`, "+
+			"so the call must pass one (`%s = …`). Mendix build fails CE0115 \"The arguments that are passed to … "+
+			"do not match the expected parameters\".", kind, ref.name, strings.Join(req, ", "), req[0]))
+	}
+	return errs
+}
+
 // entityRef tracks an entity reference along with the statement that referenced it.
 type entityRef struct {
 	name   string
@@ -2103,7 +2441,8 @@ func (c *flowRefCollector) addQueue(q *ast.QualifiedName) {
 func (c *flowRefCollector) empty() bool {
 	return len(c.pages) == 0 && len(c.microflows) == 0 && len(c.nanoflows) == 0 &&
 		len(c.javaActions) == 0 && len(c.javaScriptActions) == 0 && len(c.entities) == 0 &&
-		len(c.retrieves) == 0 && len(c.queues) == 0
+		len(c.retrieves) == 0 && len(c.queues) == 0 && len(c.mlMappings) == 0 &&
+		len(c.importMappings) == 0 && len(c.exportMappings) == 0 && len(c.authentications) == 0
 }
 
 func (c *flowRefCollector) collectFromStatements(stmts []ast.MicroflowStatement) {
@@ -2112,8 +2451,13 @@ func (c *flowRefCollector) collectFromStatements(stmts []ast.MicroflowStatement)
 		case *ast.ShowPageStmt:
 			if s.PageName.Module != "" {
 				c.pages = append(c.pages, s.PageName.String())
-				if names := showPageArgNames(s.Arguments); len(names) > 0 {
-					c.pageCalls = append(c.pageCalls, codeActionCallRef{name: s.PageName.String(), argNames: names})
+				// Every call, arguments or none: a required parameter left out
+				// is CE0115 (check-gap f144). A `for $obj` call passes its object
+				// another way and is judged only on the names it writes.
+				names := showPageArgNames(s.Arguments)
+				if len(names) > 0 || s.ForObject == "" {
+					c.pageCalls = append(c.pageCalls, codeActionCallRef{name: s.PageName.String(), argNames: names,
+						judgeMissing: s.ForObject == ""})
 				}
 			}
 		case *ast.CallMicroflowStmt:
@@ -2143,6 +2487,31 @@ func (c *flowRefCollector) collectFromStatements(stmts []ast.MicroflowStatement)
 				c.javaScriptActions = append(c.javaScriptActions, codeActionCallRef{
 					name: s.ActionName.String(), argNames: callArgNames(s.Arguments),
 				})
+			}
+		case *ast.CallMLModelStmt:
+			if s.Mapping.Module != "" {
+				c.mlMappings = append(c.mlMappings, s.Mapping.String())
+			}
+		case *ast.GetAuthenticationDataStmt:
+			if s.Authentication.Module != "" {
+				c.authentications = append(c.authentications, s.Authentication.String())
+			}
+		case *ast.ImportFromMappingStmt:
+			if s.Mapping.Module != "" {
+				c.importMappings = append(c.importMappings, mappingRef{name: s.Mapping.String(), site: "import from mapping", execRefuses: true})
+			}
+		case *ast.ExportToMappingStmt:
+			if s.Mapping.Module != "" {
+				c.exportMappings = append(c.exportMappings, mappingRef{name: s.Mapping.String(), site: "export to mapping"})
+			}
+		case *ast.RestCallStmt:
+			// Follow-up to ako/mxcli#3083: exec writes either name as given and
+			// mx check reports CE1613 at the activity (measured on 11.13.0).
+			if s.Body != nil && s.Body.Type == ast.RestBodyMapping && s.Body.MappingName.Module != "" {
+				c.exportMappings = append(c.exportMappings, mappingRef{name: s.Body.MappingName.String(), site: "call rest service body"})
+			}
+			if s.Result.Type == ast.RestResultMapping && s.Result.MappingName.Module != "" {
+				c.importMappings = append(c.importMappings, mappingRef{name: s.Result.MappingName.String(), site: "call rest service returns"})
 			}
 		case *ast.CallWebServiceStmt:
 			// Web service and mapping references can be raw IDs; reference validation
@@ -2230,9 +2599,11 @@ var execEnforcedMicroflowRules = map[string]bool{
 	"MDL047": true,
 	"MDL048": true,
 	"MDL055": true,
-	// MDL091: `startsWith()` / `endsWith()` in a retrieve constraint are
-	// CE0161, measured on mxbuild 11.13.0 against `starts-with()` as the
-	// control (mendixlabs/mxcli#1213).
+	// MDL091: a function XPath does not have in a retrieve constraint is
+	// CE0161 — `startsWith()` / `endsWith()` measured on mxbuild 11.13.0
+	// against `starts-with()` (mendixlabs/mxcli#1213), and the allow-list
+	// (xpathFunctions) name by name on 11.17.0, so a name missing from it
+	// would refuse valid MDL.
 	"MDL091": true,
 	// MDL057: `synchronize` in a microflow is CE0009 at build time, verified on
 	// mxbuild 11.13.0 — the same class of "check caught it, exec did not" gap
@@ -2280,6 +2651,10 @@ var execEnforcedMicroflowRules = map[string]bool{
 	// member, measured on 11.6.6 (mendixlabs/mxcli#1422). The builder refuses
 	// it too, for the flows this AST walk cannot type.
 	"MDL-RETRIEVE03": true,
+	// MDL-XPATH05: a list parameter, `create list` or list operation result
+	// compared in a retrieve's XPath is CE0161, measured on 11.17.0 in a
+	// microflow and a nanoflow (ako/mxcli#3115).
+	"MDL-XPATH05": true,
 	// MDL-CHANGE01: a create or change object member naming System.owner /
 	// System.changedBy is CE1050 "Unknown association", measured on 11.12.5
 	// for every entity shape, microflow and nanoflow (mendixlabs/mxcli#1612).
@@ -2400,6 +2775,26 @@ func documentEntityParameters(stmt ast.Statement) []string {
 	return out
 }
 
+// documentPrimitiveParameters is the names of a page's or snippet's primitive
+// parameters — the ones an input binds directly (`Attribute: $Label`), as it
+// does a page variable.
+func documentPrimitiveParameters(stmt ast.Statement) []string {
+	var params []ast.PageParameter
+	switch s := stmt.(type) {
+	case *ast.CreatePageStmtV3:
+		params = s.Parameters
+	case *ast.CreateSnippetStmtV3:
+		params = s.Parameters
+	}
+	var out []string
+	for _, p := range params {
+		if pageParamBSONType(p.Type) != "" {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
 // documentVariables is a page's or snippet's `Variables:` declarations.
 func documentVariables(stmt ast.Statement) []ast.PageVariable {
 	switch s := stmt.(type) {
@@ -2416,10 +2811,19 @@ func documentVariables(stmt ast.Statement) []ast.PageVariable {
 // the script (re)creates as anything else is judged by that statement instead.
 func validateViewEntityAttributeSet(ctx *ExecContext, s *ast.AlterEntityStmt, sc *scriptContext) error {
 	qn := s.Name.String()
+	// An external entity the script creates: exec sees it once the create has
+	// run and refuses the attribute, so check must too (#2477).
+	if svc, ok := sc.externalEntities[qn]; ok && s.Operation == ast.AlterEntityAddAttribute && s.Attribute != nil {
+		return externalEntityAddAttributeRefusal(qn, s.Name.Name, svc, s.Attribute.Name)
+	}
 	isView := sc.viewEntities[qn]
 	if !isView && !sc.entities[qn] && s.Name.Module != "" && ctx.Connected() {
 		if ent, err := findEntity(ctx, s.Name.Module, s.Name.Name); err == nil {
 			isView = isViewEntity(ent)
+			// The same check for an external entity (CE6612, ako/mxcli#2477).
+			if ent.RemoteServiceName != "" && s.Operation == ast.AlterEntityAddAttribute && s.Attribute != nil {
+				return externalEntityAddAttributeRefusal(qn, ent.Name, ent.RemoteServiceName, s.Attribute.Name)
+			}
 		}
 	}
 	if !isView {
@@ -2503,4 +2907,58 @@ func validateConsumedMCPRefs(ctx *ExecContext, sc *scriptContext, name ast.Quali
 		return nil
 	}
 	return mdlerrors.NewValidationf("consumed mcp service %s: %s", name, strings.Join(problems, "; "))
+}
+
+// codeActionMustPass is what a call to a code action must give an argument
+// for: its entity-type parameters, and its required (`not null`) ones.
+type codeActionMustPass struct {
+	entityType, required []string
+}
+
+// mustPassParams lists them for a Java action the script declares.
+func mustPassParams(params []ast.JavaActionParam) codeActionMustPass {
+	var m codeActionMustPass
+	for _, p := range params {
+		if p.Type.Kind == ast.TypeEntityTypeParam {
+			m.entityType = append(m.entityType, p.Name)
+		}
+		if p.IsRequired {
+			m.required = append(m.required, p.Name)
+		}
+	}
+	return m
+}
+
+// missingFlowCallArgs reports a microflow or nanoflow call that leaves out a
+// parameter of the called flow. Measured on MxBuild 11.16.1 (check-gap f34):
+// leaving out one parameter, or all of them, is CE0115 "The arguments that are
+// passed to microflow 'Sp.Two' do not match the expected parameters and need to
+// be refreshed." for a microflow and a nanoflow call alike; exec wrote the call
+// as given. Names match case-insensitively, so a case slip stays the
+// unknown-argument check's (or silence), not a second report here.
+func missingFlowCallArgs(call flowCallRef, sig *flowSignature) []string {
+	given := make(map[string]bool, len(call.argNames))
+	for _, a := range call.argNames {
+		given[strings.ToLower(strings.TrimPrefix(a, "$"))] = true
+	}
+	var missing []string
+	for _, p := range sig.Params {
+		// An optional parameter may be left out: the flow gets its default
+		// (ako/mxcli#3046).
+		if !given[strings.ToLower(p.Name)] && !p.Optional {
+			missing = append(missing, p.Name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	fix := make([]string, 0, len(sig.Params))
+	for _, p := range sig.Params {
+		fix = append(fix, p.Name+" = …")
+	}
+	return []string{fmt.Sprintf(
+		"call %s %s has no argument for %s %s — every parameter needs one; mxbuild reports CE0115 "+
+			"\"The arguments that are passed to %s '%s' do not match the expected parameters\". Write `call %s %s(%s)`",
+		call.kind, call.name, plural(len(missing), "parameter", "parameters"), quoteJoin(missing),
+		call.kind, call.name, call.kind, call.name, strings.Join(fix, ", "))}
 }

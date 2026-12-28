@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"github.com/mendixlabs/mxcli/modelsdk/meta"
 	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
@@ -51,6 +52,38 @@ func (pb *pageBuilder) resolveAttributePath(attr string) string {
 		return pb.entityContext + "." + attr
 	}
 	return attr
+}
+
+// qualifyMemberOf qualifies the member part of a `$name.member` binding read
+// from a named object (a data container or a parameter) whose entity is
+// entityQN. member is a bare attribute name or a qualified
+// `Module.Entity.Attr`; either way the result names the entity that DECLARES
+// the attribute, as resolveAttributePath does for a bare name in context.
+//
+// Before ako/mxcli#3213 the member was appended to entityQN as written: an
+// inherited `Amount` became `Module.Child.Amount` (CE1613), and a qualified
+// member was prefixed a second time — `Module.Child.Module.Base.Amount`, a
+// value mx check cannot load at all (ArgumentNullException).
+func (pb *pageBuilder) qualifyMemberOf(entityQN, member string) string {
+	member = storedSystemMemberName(member)
+	if parts := strings.Split(member, "."); len(parts) == 3 {
+		// Qualified: keep the entity it names, moved to the declaring one when
+		// that entity only inherits the attribute.
+		named := parts[0] + "." + parts[1]
+		if declaring, ok := pb.declaringEntityFor(named, parts[2]); ok {
+			return declaring + "." + parts[2]
+		}
+		return member
+	}
+	if strings.Contains(member, ".") {
+		// No other dotted shape is a stored attribute name; leave it unprefixed
+		// rather than build a deeper path no model can resolve.
+		return member
+	}
+	if declaring, ok := pb.declaringEntityFor(entityQN, member); ok {
+		return declaring + "." + member
+	}
+	return entityQN + "." + member
 }
 
 // declaringEntityFor returns the entity in entityQN's generalization chain that
@@ -251,7 +284,8 @@ func (pb *pageBuilder) rejectAssociationAsAttributeOn(w *ast.WidgetV3, param, na
 			"`Attribute:` and no `DataSource:` is in enumeration mode, whose attribute property cannot hold a "+
 			"reference, and the build fails CE1613 \"The selected attribute '%s.%s' no longer exists\". "+
 			"To pick the associated object, use the combo box's association mode, which a `DataSource:` "+
-			"selects: `combobox %s (Attribute: %s, DataSource: database %s, CaptionAttribute: <attribute of %s>)`",
+			"selects, with the association written `Association:`: "+
+			"`combobox %s (Association: %s, DataSource: database %s, CaptionAttribute: <attribute of %s>)`",
 		where, name, fromEntity, toEntity, entityContext, name,
 		w.Name, binding, toEntity, toEntity)
 }
@@ -485,12 +519,32 @@ func (pb *pageBuilder) resolveMicroflow(qualifiedName string) (model.ID, error) 
 	moduleName := parts[0]
 	mfName := strings.Join(parts[1:], ".")
 
+	// A System microflow ships with the platform and is not stored in the
+	// project; the action names it and carries no ID. Studio Pro's "Show
+	// home page" on-click is a call of System.ShowHomePage, which describe
+	// prints and check accepts (#2247), so exec refusing it broke the round
+	// trip (ako/mxcli#2578).
+	for _, qn := range meta.SystemMicroflows {
+		if strings.EqualFold(qn, qualifiedName) {
+			return "", nil
+		}
+	}
+
 	// First, check if the microflow was created during this session
 	// (not yet visible via reader)
 	if pb.execCache != nil && pb.execCache.createdMicroflows != nil {
 		if info, ok := pb.execCache.createdMicroflows[qualifiedName]; ok {
 			return info.ID, nil
 		}
+	}
+
+	if hd, found, decided, err := pb.microflowHeaderNamed(moduleName, mfName); err != nil {
+		return "", mdlerrors.NewBackend("list microflows", err)
+	} else if decided {
+		if !found {
+			return "", mdlerrors.NewNotFound("microflow", qualifiedName)
+		}
+		return hd.ID, nil
 	}
 
 	// Get microflows from backend
@@ -530,6 +584,14 @@ func (pb *pageBuilder) resolvePageRef(pageRef string) (model.ID, error) {
 		pageName = parts[len(parts)-1]
 	} else {
 		pageName = pageRef
+	}
+
+	// The page being built names itself (ako/mxcli#2677).
+	if pb.selfPageID != "" && pb.selfPage != "" {
+		selfModule, selfName, _ := strings.Cut(pb.selfPage, ".")
+		if pageName == selfName && (moduleName == "" || moduleName == selfModule) {
+			return pb.selfPageID, nil
+		}
 	}
 
 	// First, check if the page was created during this session

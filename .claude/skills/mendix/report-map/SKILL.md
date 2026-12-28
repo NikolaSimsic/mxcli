@@ -11,10 +11,10 @@ description: "Produce and use the software map (mxcli report map): one interacti
 | lines | section |
 |---|---|
 | 26-39 | Run it |
-| 40-55 | Give each module a purpose |
-| 56-76 | The app by feature |
-| 77-94 | Reading it — and its traps |
-| 95-98 | Related |
+| 40-70 | Give each module a purpose |
+| 71-91 | The app by feature |
+| 92-120 | Reading it — and its traps |
+| 121-124 | Related |
 
 <!-- /skill-index -->
 # Software Map
@@ -53,6 +53,21 @@ Better still, put the sentence in the model, so every tool (and Studio Pro) sees
 `alter module Rooster set documentation 'Builds and publishes the monthly roster.';`
 Lint rule QUAL002 reports app modules that have none.
 
+**Integration ports** are the modules that talk to an outside system. The map flags a
+module as one when it holds outbound clients (consumed REST, OData or MCP, a database
+connection, business events), when its name follows a port convention (`Int_*`,
+`*Connector`, `*Integration`, `*Adapter`), or when its documentation starts "Port to …",
+"Integration with …", "Adapter for …" or "Wraps …". The last two find a port built
+against a mock before its real connection exists. Each flagged module says which.
+Publishing an API does not make a module an integration: the systems list shows the
+published service, whose clients are outside. Where the conventions do not fit:
+
+```yaml
+items:
+  "module:Legacy": {status: integration, note: "Wraps the old mainframe."}
+  "module:Int_Tools": {status: not integration}
+```
+
 ## The app by feature
 
 With a project brain that has a plan (`docs/brain/plan/`), the map adds a
@@ -85,9 +100,20 @@ reach). Group slices into milestones with `mxcli brain milestone`.
   `by_name` / `queue` references the catalog now records. A flow with no entry and
   no caller may still be called from Java (#1819): check before calling it dead.
 - **Page flows per role** follow home pages, menus, show-page actions and the flows
-  behind buttons, limited to what the role may open and execute. "May open, but no
+  behind buttons, limited to what the role may open and execute. A page a flow the
+  role may run opens counts without page access — Mendix checks page access only
+  when the client opens a page itself (navigation, a button, a URL) — and is listed
+  apart, as "opened by a flow, no page access". "May open, but no
   click path reaches" lists workflow task pages and notification links on purpose —
   read it as a question, not a verdict.
+- **Commit scopes** answer "does this use case store an order and its lines together,
+  after validating both?": per entry point (started by a page button, menu, service,
+  schedule, … or named `ACT_`), each entity its call tree commits (10 calls deep), the
+  microflows that commit it, and the `VAL_` flows and validation feedback in the tree.
+  An entity committed in several microflows of one use case, a note "error handling:
+  custom without rollback", or an empty validation column is where to look — the lint
+  rules CONV022–CONV025 each flag one part of that. The tree is not ordered: a
+  validation listed may still run after the commit (CONV024 checks order).
 - **Pop-ups** come from the page's layout type, not its name.
 - **Index:** attribute and enumeration-value references fold into their entity or
   enumeration, so an entity's "used by" is everything that touches it.

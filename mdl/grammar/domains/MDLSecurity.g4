@@ -82,8 +82,11 @@ grantEntityAccessStatement
 // R5 (ako/mxcli#753): the revoke mirrors the grant — rights first, then
 // `on entity`, the roles after `from`. `all` removes the roles' access rule
 // altogether; a rights list takes those rights away and keeps the rule.
+// `where [XPath]` picks the one rule with that constraint, of a role that has
+// several (ako/mxcli#3169).
 revokeEntityAccessStatement
     : REVOKE (ALL | entityAccessRightList) ON ENTITY qualifiedName FROM moduleRoleList
+      (WHERE xpathConstraint+)?
     | REVOKE moduleRoleList ON qualifiedName /* @alias MDL-DEPR082 */
       (LPAREN entityAccessRightList RPAREN)?
     ;
@@ -220,8 +223,11 @@ entityAccessRight
 // identifier so members whose name is a reserved word can be escaped, e.g.
 // READ ("Order", Status), and a keyword, as attributeName does — without it an
 // attribute named Region, Status or Title could be declared but not granted.
+//
+// An association may also be written Module.Association, as it is everywhere
+// else in MDL (RoosterV2 FINDINGS S1). The visitor keeps the qualification;
+// the executor checks it names an association of this entity and refuses a
+// wrong module rather than stripping it.
 entityMemberName
-    : IDENTIFIER
-    | QUOTED_IDENTIFIER
-    | keyword
+    : identifierOrKeyword (DOT identifierOrKeyword)*
     ;

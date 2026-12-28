@@ -3,6 +3,8 @@
 package modelsdkbackend
 
 import (
+	"strings"
+
 	"github.com/mendixlabs/mxcli/modelsdk/element"
 	genDT "github.com/mendixlabs/mxcli/modelsdk/gen/datatypes"
 	genPg "github.com/mendixlabs/mxcli/modelsdk/gen/pages"
@@ -61,13 +63,37 @@ func (b *Backend) ListPageTemplates() ([]*pages.PageTemplate, error) {
 
 func pageTemplateFromGen(pt *genPg.PageTemplate, containerID model.ID) *pages.PageTemplate {
 	out := &pages.PageTemplate{
-		ContainerID:   containerID,
-		Name:          pt.Name(),
-		Documentation: pt.Documentation(),
+		ContainerID:            containerID,
+		Name:                   pt.Name(),
+		Documentation:          pt.Documentation(),
+		Excluded:               pt.Excluded(),
+		DisplayName:            pt.DisplayName(),
+		TemplateCategory:       pt.TemplateCategory(),
+		TemplateCategoryWeight: int(pt.TemplateCategoryWeight()),
+		TemplateType:           pageTemplateTypeFromStorage(pt.TemplateType()),
+	}
+	if lc, ok := pt.LayoutCall().(*genPg.LayoutCall); ok && lc != nil {
+		out.LayoutName = lc.LayoutQualifiedName()
 	}
 	out.ID = model.ID(pt.ID())
 	out.TypeName = "Forms$PageTemplate"
 	return out
+}
+
+// pageTemplateTypeFromStorage names a template's TemplateType element by its
+// storage name minus the "Forms$" prefix and "PageTemplateType" suffix:
+// Forms$EditPageTemplateType is Edit. A template without one is Regular.
+func pageTemplateTypeFromStorage(el element.Element) pages.PageTemplateType {
+	if el == nil {
+		return pages.PageTemplateTypeRegular
+	}
+	// The workflow kinds drop "Page": Forms$UserTaskTemplateType.
+	name := strings.TrimPrefix(el.TypeName(), "Forms$")
+	name = strings.TrimSuffix(strings.TrimSuffix(name, "PageTemplateType"), "TemplateType")
+	if name == "" {
+		return pages.PageTemplateTypeRegular
+	}
+	return pages.PageTemplateType(name)
 }
 
 // GetPage decodes the page whose ID is id, and no other (#1850).
@@ -142,6 +168,9 @@ func snippetFromGen(u mprread.Unit[*genPg.Snippet]) *pages.Snippet {
 				p.EntityName = ot.EntityQualifiedName()
 			} else {
 				p.Type = pt.TypeName()
+				if et, ok := pt.(*genDT.EnumerationType); ok {
+					p.EnumerationName = et.EnumerationQualifiedName()
+				}
 			}
 		}
 		s.Parameters = append(s.Parameters, p)
@@ -166,6 +195,9 @@ func (b *Backend) ListBuildingBlocks() ([]*pages.BuildingBlock, error) {
 			DisplayName:      u.Element.DisplayName(),
 			Platform:         u.Element.Platform(),
 			TemplateCategory: u.Element.TemplateCategory(),
+			// Read so a rewrite carries them (ako/mxcli#2579).
+			TemplateCategoryWeight: int(u.Element.TemplateCategoryWeight()),
+			Excluded:               u.Element.Excluded(),
 		}
 		bb.ID = model.ID(u.Element.ID())
 		out = append(out, bb)
@@ -218,6 +250,9 @@ func pageFromGen(p *genPg.Page, containerID model.ID) *pages.Page {
 				pp.EntityName = ot.EntityQualifiedName()
 			} else {
 				pp.TypeName = pt.TypeName()
+				if et, ok := pt.(*genDT.EnumerationType); ok {
+					pp.EnumerationName = et.EnumerationQualifiedName()
+				}
 			}
 		}
 		out.Parameters = append(out.Parameters, pp)
@@ -278,6 +313,11 @@ func layoutFromGen(u mprread.Unit[*genPg.Layout]) *pages.Layout {
 		LayoutType:    layoutTypeOf(u.Element),
 		Native:        layoutIsNative(u.Element),
 		Class:         appearanceClassOf(u.Element),
+	}
+	// Whether a native layout shows the bottom bar: a home page drawn on one
+	// must be a bottom bar item, or mx check reports CE6108 (ako/mxcli#2560).
+	if c, ok := u.Element.Content().(*genPg.NativeLayoutContent); ok && c != nil {
+		l.ShowBottomBar = c.ShowBottomBar()
 	}
 	l.ID = model.ID(u.Element.ID())
 	return l

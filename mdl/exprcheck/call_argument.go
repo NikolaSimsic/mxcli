@@ -76,6 +76,31 @@ func checkCallArgumentKind(expr RobustExpr, ctx Context) []Hint {
 		wantRef, _ = rr.MicroflowParamRef(flowQN, param)
 	}
 	got := argKind(expr, ctx)
+	if (want == KindObject || want == KindList) && ctx.Scope != nil {
+		// An object where a list is wanted, or a list where an object is:
+		// CE0117 (check-gap f274, f275, measured on MxBuild 11.18.0). Only a
+		// variable the kind scope types for certain is judged — an
+		// association retrieve can be either, and stays unknown there.
+		if v, ok := unwrapParens(expr).(*VariableExpr); ok {
+			if k, known := ctx.Scope.Lookup(v.Name); known && (k == KindObject || k == KindList) && k != want {
+				where := hintsLocation(ctx, expr.Pos())
+				where.Context = "argument $" + param + " of the call to " + flowQN
+				wantName, gotName := "a list", "an object"
+				if want == KindObject {
+					wantName, gotName = "one object", "a list"
+				}
+				return []Hint{{
+					Code: "E009", Slug: "slot-type-mismatch", Severity: hints.SeverityError,
+					Where:    where,
+					YouWrote: "$" + param + " = $" + v.Name,
+					Problem: "Parameter $" + param + " of " + flowQN + " takes " + wantName + ", but $" + v.Name +
+						" is " + gotName + " — mxbuild reports CE0117 \"Error(s) in expression\" at the call activity.",
+					Fix: map[bool]string{true: "Pass one object: loop over the list, or use head $" + v.Name + ".",
+						false: "Pass a list: create one and add $" + v.Name + " to it."}[want == KindObject],
+				}}
+			}
+		}
+	}
 	gotEnum := exprEnumQN(expr, ctx)
 	if gotEnum != "" {
 		// Settles an enumeration variable the scope could only call Object.
@@ -209,4 +234,80 @@ func callArgFix(want TypeKind, wantRef string, got TypeKind) string {
 		return "Pass an object variable (or list) of the parameter's entity, or empty."
 	}
 	return "Pass an expression of type " + callArgTypeName(want, wantRef) + "."
+}
+
+// checkMemberKind compares a create/change member's value with the type of
+// the attribute it is assigned to (ako/mxcli#2464, mendixlabs/mxcli#1909).
+//
+// The expectations table resolves `ChangeItem.Value` / `CreateItem.Value`
+// "AttributeOf:Parent", and the adapter appends the attribute to the slot, but
+// nothing compared the two — so `change $O (Code = $I)` with an Integer for a
+// String attribute passed check and exec and failed the build with CE0117
+// "Error(s) in expression". Measured on mxbuild 11.12.6, a member converts as
+// a call argument does: Integer into Decimal or Long, the same enumeration,
+// `empty` anywhere; Integer into String, String into Integer, Decimal into
+// Integer, a number into Boolean and another enumeration are CE0117 — so the
+// call-argument predicate decides. An enumeration given a string LITERAL is
+// E001's case and is left to it; a String variable is reported here.
+func checkMemberKind(expr RobustExpr, ctx Context) []Hint {
+	if ctx.Catalog == nil {
+		return nil
+	}
+	base, qual := splitSlotQual(ctx.SlotPath)
+	if (base != "ChangeItem.Value" && base != "CreateItem.Value") || qual == "" {
+		return nil
+	}
+	entity, attr := splitEntityAttr(qual)
+	if entity == "" || attr == "" {
+		return nil
+	}
+	want, ok := ctx.Catalog.AttributeKind(entity, attr)
+	if !ok || want == KindUnknown || want == KindAny {
+		return nil
+	}
+	wantRef, _ := ctx.Catalog.AttributeEnumQN(entity, attr)
+	got := argKind(expr, ctx)
+	gotEnum := exprEnumQN(expr, ctx)
+	if gotEnum != "" {
+		got = KindEnumeration
+	}
+	if want == KindEnumeration && got == KindString && valueIsStringLit(expr) {
+		// A literal in the value position is E001's (checkValueLiterals); a
+		// bare one is even rewritten by exec to the qualified value. A String
+		// variable or expression is not, and is CE0117 (measured on 11.14.0,
+		// ako/mxcli#3092), so only the literal is left to E001.
+		return nil
+	}
+	if callArgAccepted(want, wantRef, got, gotEnum) {
+		return nil
+	}
+	wantName := callArgTypeName(want, wantRef)
+	gotName := callArgTypeName(got, gotEnum)
+	return []Hint{{
+		Code:     "E009",
+		Slug:     "slot-type-mismatch",
+		Severity: hints.SeverityError,
+		Where:    hintsLocation(ctx, expr.Pos()),
+		YouWrote: attr + " = <" + gotName + ">",
+		Problem: "Attribute " + attr + " of " + entity + " is " + withArticle(wantName) +
+			", but the value assigned to it is " + withArticle(gotName) + ". Mendix converts a member " +
+			"value only from Integer or Long to Decimal (and between Integer and Long); anything else is " +
+			"CE0117 \"Error(s) in expression\" at the activity.",
+		Fix: callArgFix(want, wantRef, got),
+	}}
+}
+
+// valueIsStringLit reports whether expr is, in the value position, a string
+// literal: the literal itself, a parenthesised one, or an if whose result
+// branch is one — the shapes checkValueLiterals reports as E001.
+func valueIsStringLit(expr RobustExpr) bool {
+	switch n := expr.(type) {
+	case *StringLit:
+		return true
+	case *ParenExpr:
+		return valueIsStringLit(n.Inner)
+	case *IfThenElseExpr:
+		return (n.Then != nil && valueIsStringLit(n.Then)) || (n.Else != nil && valueIsStringLit(n.Else))
+	}
+	return false
 }

@@ -42,6 +42,19 @@ type reportKindSpec struct {
 	renderHTML func(w io.Writer, env *projectreport.Envelope, ann *projectreport.Annotations) error
 	// flags adds the kind's own flags.
 	flags func(cmd *cobra.Command)
+	// prepare, when set, adjusts the envelope from the kind's flags after it
+	// is collected or read with --from, before it is written or rendered: a
+	// render-time setting that a saved run can be re-rendered with.
+	prepare func(cmd *cobra.Command, env *projectreport.Envelope) error
+}
+
+// reportKinds is every kind newReportKindCmd made, with its command, so
+// `report all` can run each with its own flag defaults.
+var reportKinds = map[string]reportKind{}
+
+type reportKind struct {
+	spec reportKindSpec
+	cmd  *cobra.Command
 }
 
 func newReportKindCmd(spec reportKindSpec) *cobra.Command {
@@ -65,6 +78,7 @@ func newReportKindCmd(spec reportKindSpec) *cobra.Command {
 	if spec.flags != nil {
 		spec.flags(cmd)
 	}
+	reportKinds[spec.name] = reportKind{spec: spec, cmd: cmd}
 	return cmd
 }
 
@@ -119,6 +133,11 @@ func runReportKind(cmd *cobra.Command, spec reportKindSpec) error {
 	} else {
 		projectPath, _ := cmd.Flags().GetString("project")
 		if env, err = spec.collect(cmd, projectPath); err != nil {
+			return err
+		}
+	}
+	if spec.prepare != nil {
+		if err := spec.prepare(cmd, env); err != nil {
 			return err
 		}
 	}
@@ -207,6 +226,22 @@ func settingsMicroflows(exec *executor.Executor) []string {
 	return out
 }
 
+// modelUnits reads every unit's raw contents for the architecture report's
+// unused-document name scan (ako/mxcli#2799).
+func modelUnits(exec *executor.Executor) func() ([]projectreport.ModelUnit, error) {
+	return func() ([]projectreport.ModelUnit, error) {
+		raw, err := exec.Backend().ListRawUnits("")
+		if err != nil {
+			return nil, err
+		}
+		out := make([]projectreport.ModelUnit, 0, len(raw))
+		for _, u := range raw {
+			out = append(out, projectreport.ModelUnit{Name: u.QualifiedName, Type: u.Type, Contents: u.Contents})
+		}
+		return out, nil
+	}
+}
+
 func scopeFlags(cmd *cobra.Command) {
 	cmd.Flags().Bool("include-marketplace", false, "Count Marketplace modules as part of the app")
 	cmd.Flags().StringSliceP("exclude", "e", nil, "Modules to leave out of the app")
@@ -236,19 +271,29 @@ links put every screen module in one cycle, so layers and cycles are computed
 from domain edges only. Marketplace modules are outside the app unless
 --include-marketplace.
 
-Annotation keys: module:<Name>, cluster:<key member>, cycle:<A+B>, unused:<Name>.`,
+Duplicated microflows: flows in the app's modules with the same body, or
+sharing most of their statements, compared without layout and variable names.
+
+Annotation keys: module:<Name>, cluster:<key member>, cycle:<A+B>, unused:<Name>,
+duplicate:<A+B>.`,
 	example: `  mxcli report architecture -p app.mpr -o architecture.html
   mxcli report architecture -p app.mpr --format json -o arch.json
+  mxcli report architecture -p app.mpr --exclude-docs 'Shop.FaultProbe*,RestClient.*' -o architecture.html
   mxcli report architecture --from arch.json --annotations arch-notes.yaml -o architecture.html`,
 	flags: func(cmd *cobra.Command) {
 		scopeFlags(cmd)
 		cmd.Flags().Int("top", 15, "Rows in the god node, bridge and hotspot tables")
 		cmd.Flags().Bool("no-communities", false, "Skip the clustering pass (no bounded-context section)")
+		cmd.Flags().StringSlice("exclude-docs", nil, "Name globs of documents to leave out, e.g. 'Shop.FaultProbe*,RestClient.*' (generated code, probes, fixtures)")
+		cmd.Flags().Bool("no-source", false, "Do not index microflow bodies (faster; duplicated microflows are then not checked)")
 	},
 	collect: func(cmd *cobra.Command, projectPath string) (*projectreport.Envelope, error) {
 		modes := []string{"full"}
 		if skip, _ := cmd.Flags().GetBool("no-communities"); !skip {
 			modes = []string{"communities"}
+		}
+		if noSrc, _ := cmd.Flags().GetBool("no-source"); !noSrc {
+			modes = append(modes, "source")
 		}
 		exec, cleanup, err := openReportCatalog(projectPath, modes...)
 		if err != nil {
@@ -256,8 +301,10 @@ Annotation keys: module:<Name>, cluster:<key member>, cycle:<A+B>, unused:<Name>
 		}
 		defer cleanup()
 		top, _ := cmd.Flags().GetInt("top")
+		excludeDocs, _ := cmd.Flags().GetStringSlice("exclude-docs")
 		data, err := projectreport.CollectArchitecture(exec.Catalog(), projectreport.ArchitectureOptions{
-			Scope: scopeOptions(cmd), Top: top, SettingsMicroflows: settingsMicroflows(exec),
+			Scope: scopeOptions(cmd), Top: top, SettingsMicroflows: settingsMicroflows(exec), ExcludeDocs: excludeDocs,
+			Units: modelUnits(exec),
 		})
 		if err != nil {
 			return nil, err
@@ -330,6 +377,10 @@ cover. Annotation keys: finding:<id>, flow:<Microflow>, rule:<ID>.`,
 				if r.ManageAllRoles {
 					settings.AdminRoles = append(settings.AdminRoles, r.Name)
 				}
+			}
+			// Strict mode exists with the React client only (ako/mxcli#2806).
+			if pset, err := exec.Backend().GetProjectSettings(); err == nil && pset != nil && pset.WebUI != nil {
+				settings.ClassicClient = pset.WebUI.UseOptimizedClient == "No"
 			}
 		} else {
 			warnings = append(warnings, fmt.Sprintf("Project security settings could not be read (%v); the settings checks are skipped.", err))
@@ -443,7 +494,7 @@ Annotation keys: step:<journey / step>, candidate:<Microflow>.`,
 			warnings = append(warnings, "No spans were read: server and database times are empty. Run the app with `mxcli run --local --trace-otlp http://127.0.0.1:4318` while the collector listens.")
 		}
 		if p, _ := cmd.Flags().GetString("plans"); p != "" {
-			if in.Plans, err = projectreport.ReadAutoExplain(p); err != nil {
+			if in.PlanLog, err = projectreport.ReadPlanLog(p); err != nil {
 				return nil, err
 			}
 		}
@@ -505,7 +556,9 @@ Milestones come from the plan ('mxcli brain milestone "M1" --slice 01-accounts')
 without any, each slice is a milestone. A milestones file (--milestones, or the
 older docs/brain/plan/traceability.json) is still read, with a warning;
 'mxcli brain milestone --import <file>' moves it into the plan. Evidence flags
-are the tests report's.
+are the tests report's. A journey proves a requirement anchored at a page
+when a record of its log lists the page in "pages" ('mxcli report tests --help'
+shows the record) — the only proof for a page fed by database data sources.
 
 Annotation keys: req:<id>.`,
 	example: `  mxcli report traceability -p app.mpr -o traceability.html

@@ -30,9 +30,11 @@ var nestedBuilderInherits = map[string]bool{
 	"hierarchy":            true,
 	"restServices":         true,
 	"isNanoflow":           true,
+	"isTestflow":           true,
 	"self":                 true,
 	"scriptFlows":          true,
 	"annotationsByLabel":   true,
+	"noteLinks":            true, // `link:` lines resolve over the whole flow (ako/mxcli#2670)
 	"storedNotes":          true,
 	"qualifiedMembersOnly": true,
 	"statedIncludes":       true, // the carry reads one registry (#1914)
@@ -45,12 +47,12 @@ var nestedBuilderInherits = map[string]bool{
 
 	// What the body builds, merged into the parent by the site.
 	"objects": false, "flows": false, "annotationFlows": false, "errors": false,
-	"statedNotes": false, "curveByOrigin": false, "rejoinMergeAt": false, "rejoinPastRowX": false,
+	"statedNotes": false, "curveByOrigin": false, "outcomeCurves": false, "rejoinMergeAt": false, "rejoinPastRowX": false,
 	"returnEndIDs": false, "fallThroughEndID": false, "endsWithReturn": false,
 	"lastReturnEndID": false, "returnValue": false,
 
 	// Per-statement pending state.
-	"nextConnectionPoint": false, "incomingRedirect": false, "nextFlowCase": false,
+	"nextConnectionPoint": false, "nextFlowCase": false,
 	"nextFlowAnchor": false, "atBodyTail": false, "pendingAnnotations": false,
 	"previousStmtAnchor": false, "manualLoopBackTarget": false, "pendingJoin": false,
 	"emptyErrorHandlerFrom": false, "errorHandlerTailFrom": false, "errorHandlerSource": false,

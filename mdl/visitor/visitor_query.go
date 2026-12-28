@@ -179,6 +179,26 @@ func (b *Builder) ExitShowStatement(ctx *parser.ShowStatementContext) {
 			}
 		}
 		b.statements = append(b.statements, stmt)
+	} else if ctx.AUTHENTICATIONS() != nil {
+		stmt := &ast.ShowStmt{ObjectType: ast.ShowAuthentications}
+		if ctx.IN() != nil {
+			if qn := ctx.QualifiedName(); qn != nil {
+				stmt.InModule = getQualifiedNameText(qn)
+			} else if id := ctx.IDENTIFIER(); id != nil {
+				stmt.InModule = id.GetText()
+			}
+		}
+		b.statements = append(b.statements, stmt)
+	} else if ctx.TESTFLOWS() != nil {
+		stmt := &ast.ShowStmt{ObjectType: ast.ShowTestflows}
+		if ctx.IN() != nil {
+			if qn := ctx.QualifiedName(); qn != nil {
+				stmt.InModule = getQualifiedNameText(qn)
+			} else if id := ctx.IDENTIFIER(); id != nil {
+				stmt.InModule = id.GetText()
+			}
+		}
+		b.statements = append(b.statements, stmt)
 	} else if ctx.RULES() != nil {
 		stmt := &ast.ShowStmt{ObjectType: ast.ShowRules}
 		if ctx.IN() != nil {
@@ -201,6 +221,16 @@ func (b *Builder) ExitShowStatement(ctx *parser.ShowStatementContext) {
 		b.statements = append(b.statements, stmt)
 	} else if ctx.PAGES() != nil {
 		stmt := &ast.ShowStmt{ObjectType: ast.ShowPages}
+		if ctx.IN() != nil {
+			if qn := ctx.QualifiedName(); qn != nil {
+				stmt.InModule = getQualifiedNameText(qn)
+			} else if id := ctx.IDENTIFIER(); id != nil {
+				stmt.InModule = id.GetText()
+			}
+		}
+		b.statements = append(b.statements, stmt)
+	} else if ctx.PAGE() != nil && ctx.TEMPLATES() != nil {
+		stmt := &ast.ShowStmt{ObjectType: ast.ShowPageTemplates}
 		if ctx.IN() != nil {
 			if qn := ctx.QualifiedName(); qn != nil {
 				stmt.InModule = getQualifiedNameText(qn)
@@ -544,6 +574,17 @@ func (b *Builder) ExitShowStatement(ctx *parser.ShowStatementContext) {
 			}
 		}
 		b.statements = append(b.statements, stmt)
+	} else if ctx.CHANGE() != nil && ctx.DATA() != nil && ctx.CAPTURE() != nil && ctx.SERVICES() != nil {
+		// SHOW CHANGE DATA CAPTURE SERVICES [IN module]
+		stmt := &ast.ShowStmt{ObjectType: ast.ShowChangeDataCaptureServices}
+		if ctx.IN() != nil {
+			if qn := ctx.QualifiedName(); qn != nil {
+				stmt.InModule = getQualifiedNameText(qn)
+			} else if id := ctx.IDENTIFIER(); id != nil {
+				stmt.InModule = id.GetText()
+			}
+		}
+		b.statements = append(b.statements, stmt)
 	} else if ctx.BUSINESS() != nil && ctx.EVENT() != nil && ctx.CLIENTS() != nil {
 		// SHOW BUSINESS EVENT CLIENTS [IN module]
 		stmt := &ast.ShowStmt{ObjectType: ast.ShowBusinessEventClients}
@@ -834,8 +875,14 @@ func (b *Builder) ExitDescribeStatement(ctx *parser.DescribeStatementContext) {
 			return
 		}
 		stmt := &ast.DescribeTranslationsStmt{Language: identifierOrKeywordText(ids[len(ids)-1])}
+		// `IN Module[.Document] FOR lang`: every identifier before the
+		// language is the scope (ako/mxcli#3172).
 		if len(ids) > 1 {
-			stmt.Module = identifierOrKeywordText(ids[0])
+			parts := make([]string, 0, len(ids)-1)
+			for _, id := range ids[:len(ids)-1] {
+				parts = append(parts, identifierOrKeywordText(id))
+			}
+			stmt.Module = strings.Join(parts, ".")
 		}
 		stmt.WithoutMarketplace = ctx.MARKETPLACE() != nil
 		b.statements = append(b.statements, stmt)
@@ -977,6 +1024,17 @@ func (b *Builder) ExitDescribeStatement(ctx *parser.DescribeStatementContext) {
 			b.statements = append(b.statements, &ast.DescribeStmt{
 				ObjectType: ast.DescribeExternalEntity,
 				Name:       name,
+			})
+		}
+		return
+	}
+
+	// Handle DESCRIBE CHANGE DATA CAPTURE SERVICE Module.Name
+	if ctx.CHANGE() != nil && ctx.DATA() != nil && ctx.CAPTURE() != nil && ctx.SERVICE() != nil {
+		if qn := ctx.QualifiedName(); qn != nil {
+			b.statements = append(b.statements, &ast.DescribeStmt{
+				ObjectType: ast.DescribeChangeDataCaptureService,
+				Name:       buildQualifiedName(qn),
 			})
 		}
 		return
@@ -1200,15 +1258,35 @@ func (b *Builder) ExitDescribeStatement(ctx *parser.DescribeStatementContext) {
 			Name:       name,
 		})
 	} else if ctx.MICROFLOW() != nil {
-		b.statements = append(b.statements, &ast.DescribeStmt{
-			ObjectType:  ast.DescribeMicroflow,
-			Name:        name,
-			Normalized:  ctx.NORMALIZED() != nil,
-			WithHandles: ctx.HANDLES() != nil,
-		})
+		stmt := &ast.DescribeStmt{
+			ObjectType: ast.DescribeMicroflow,
+			Name:       name,
+			Normalized: ctx.NORMALIZED() != nil,
+		}
+		for _, opt := range ctx.AllDescribeFlowOption() {
+			o := opt.(*parser.DescribeFlowOptionContext)
+			switch {
+			case o.HANDLES() != nil:
+				stmt.WithHandles = true
+			case o.LAYOUT() != nil:
+				stmt.WithLayout = true
+			}
+		}
+		b.statements = append(b.statements, stmt)
 	} else if ctx.NANOFLOW() != nil {
 		b.statements = append(b.statements, &ast.DescribeStmt{
 			ObjectType: ast.DescribeNanoflow,
+			Name:       name,
+			WithLayout: ctx.LAYOUT() != nil,
+		})
+	} else if ctx.TESTFLOW() != nil {
+		b.statements = append(b.statements, &ast.DescribeStmt{
+			ObjectType: ast.DescribeTestflow,
+			Name:       name,
+		})
+	} else if ctx.AUTHENTICATION() != nil {
+		b.statements = append(b.statements, &ast.DescribeStmt{
+			ObjectType: ast.DescribeAuthentication,
 			Name:       name,
 		})
 	} else if ctx.RULE() != nil {
@@ -1219,6 +1297,11 @@ func (b *Builder) ExitDescribeStatement(ctx *parser.DescribeStatementContext) {
 	} else if ctx.WORKFLOW() != nil {
 		b.statements = append(b.statements, &ast.DescribeStmt{
 			ObjectType: ast.DescribeWorkflow,
+			Name:       name,
+		})
+	} else if ctx.PAGE() != nil && ctx.TEMPLATE() != nil {
+		b.statements = append(b.statements, &ast.DescribeStmt{
+			ObjectType: ast.DescribePageTemplate,
 			Name:       name,
 		})
 	} else if ctx.PAGE() != nil {
@@ -1474,7 +1557,7 @@ func describeReport(ctx *parser.DescribeStatementContext) ast.Statement {
 		return 2
 	}
 	switch {
-	case ctx.APP() != nil && ctx.SECURITY() != nil:
+	case ctx.AppSecurityKw() != nil:
 		return &ast.ShowStmt{ObjectType: ast.ShowProjectSecurity}
 	case ctx.SECURITY() != nil && ctx.MATRIX() != nil:
 		return &ast.ShowStmt{ObjectType: ast.ShowSecurityMatrix, InModule: inModule()}

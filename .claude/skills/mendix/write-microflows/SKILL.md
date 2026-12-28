@@ -71,15 +71,15 @@ Choose the mode by who owns the microflow ([choose-edit-mode](../choose-edit-mod
   clause, `return` value, `if` condition, header clause, parameter (added/retyped; removed only if unused) or stated `@position`/`@start` change is
   patched in place (a move keeps the node's flows; an activity changed into one of the same kind — an expression, a `where`, a member value, an argument — keeps its `$ID` and its action's, and the properties MDL cannot state — its documentation, a REST call's proxy — reported `edited in place`), as are plain activities added, removed, reordered or changed in a loop body ([an insert needing room past a stated `@position`](reference/pitfalls.md#13-inserting-where-the-script-states-every-position)). A redrawn
   `@anchor`/`@curve`, a decision/loop/`return` added or changed inside a loop body, error handler or other `return` added/taken away rebuilds under
-  mdl 0 (`MDL-V1-REBUILD`: IDs renumbered, merges and curves lost) and is refused under `mdl 1;`. **To put a
-  decision or loop in a loop body, `alter … replace body of loop $X in $Xs with begin … end;`** — the loop keeps its `$ID` ([pitfalls](reference/pitfalls.md#11-changing-something-inside-a-loop-body)); a decision `alter … insert` put in is taken out by a re-run, `drop` or `replace` ([pitfalls](reference/pitfalls.md#15-taking-out-a-decision-another-script-put-in)). **To rebuild deliberately, `drop` and `create` in ONE script** — the grants carry only within it ([pitfalls](reference/pitfalls.md#drop--create-is-still-a-new-document)); a flow with an `-- Unsupported action` line cannot be rebuilt (the rebuild would delete it, so it is refused), so change it in place.
+  mdl 0 (`MDL-V1-REBUILD`: IDs renumbered, merges and curves lost); under `mdl 1;` it is rebuilt too when the stored flow is still exactly mxcli's own layout and the statement states no `@position` (`Replaced microflow: X (rebuilt: <why>)` — grants, documentation, folder and unit ID kept), and refused when anything was moved by hand. **To put a
+  decision or loop in a loop body, `alter … replace body of loop $X in $Xs with begin … end;`** — the loop keeps its `$ID` ([pitfalls](reference/pitfalls.md#11-changing-something-inside-a-loop-body)); a decision `alter … insert` put in is taken out by a re-run, `drop` or `replace` ([pitfalls](reference/pitfalls.md#15-taking-out-a-decision-another-script-put-in)). **To rebuild a hand-drawn flow deliberately, run the `create or modify` from a script without the `mdl 1;` header** (positions, curves, merges reset; grants and documentation kept) — `drop` + `create` keeps less (grants only within one script, [pitfalls](reference/pitfalls.md#drop--create-is-still-a-new-document)); a flow with an `-- Unsupported action` line cannot be rebuilt (the rebuild would delete it, so it is refused), so change it in place.
 
 ## When to Use a Microflow vs a Nanoflow
 
 | Scenario | Use |
 |----------|-----|
 | Querying the database | Microflow |
-| Calling REST services or external actions, or sending email (`send email`, 11.13+) | Microflow |
+| Calling REST services or external actions, sending email (`send email`, 11.13+), or reporting metrics (`increment counter`, `set gauge`; `mxcli syntax microflow.metrics`) | Microflow |
 | Running Java actions | Microflow |
 | File generation or download | Microflow |
 | Transactional commits (rollback on error) | Microflow |
@@ -380,7 +380,7 @@ set $Result = $A and $B;    -- Logical AND
 set $Result = $A or $B;     -- Logical OR
 set $Result = not $A;       -- Logical NOT
 
--- Complex expressions
+@caption 'Can process?'   -- a decision's caption is drawn in its diamond: a phrase, not the condition (MDL-CAPTION01)
 if $IsActive and $IsValid and $HasStock then
   set $CanProcess = true;
 end if;
@@ -602,7 +602,7 @@ Before executing a microflow script, verify:
 5. **Comment complex logic**: Use `--` for inline comments
 6. **Log important events**: Help with debugging and auditing
 7. **Handle empty cases**: Check for `= empty` before using objects
-8. **Use WITHOUT EVENTS appropriately**: Only when handlers must be skipped (events are on by default)
+8. **Decide the commit scope in the process microflow**: validate the whole set, then commit it once; sub-microflows change and return rather than commit, a step after a commit keeps rollback error handling, and WITHOUT EVENTS only where handlers must be skipped — it skips the before-commit handler's checks too (see patterns-crud, Commit Scope Pattern)
 9. **Validate before executing**: Use `mxcli check script.mdl -p app.mpr --references` to catch errors
 
 ## Related Documentation
@@ -631,7 +631,7 @@ commit $var [without events] [refresh];
 
 ### Flow Control Pattern
 ```mdl
-if condition then ... [else ...] end if;
+[@caption 'Order valid?'] if condition then ... [else ...] end if;   -- caption a compound or long condition with a short phrase
 loop $var in $list begin ... end loop;
 return $value;
 ```
@@ -645,8 +645,8 @@ $var/Module.AssociationName/attribute   -- Chained
 
 ### Annotation Pattern
 ```mdl
-@position(200, 200)          -- optional: omit it and mxcli lays the flow out in the project's layout-config.yaml style (never imitate a style with @position; keep, never hand-write, a `@mxcli-layout:` doc line); to re-arrange an existing flow run `mxcli layout flows`
-@caption 'Persist order'
+@position(200, 200)          -- optional: omit it and mxcli lays the flow out in the project's layout-config.yaml style (never imitate a style with @position; never write a `@mxcli-layout:` doc line — mxcli no longer stores the style in the flow and removes an old one on the next write); to re-arrange an existing flow run `mxcli layout flows`; inside a LOOP body @position is in the loop BOX's coordinates (from its top-left), not the canvas's (ako/mxcli#2564); `check` warns MDL-LOOP01 when a body looks written in canvas coordinates
+@caption 'Persist order'      -- on an if: a short phrase ('Has stints?'); without one the whole condition is the diamond's caption (MDL-CAPTION01, lint CONV012)
 @color Green
 @annotation 'Note about the next activity'
 commit $Order;                                          -- Annotations apply here
@@ -669,9 +669,9 @@ commit $Invoice;
 first. **Without it, identical text is two notes** — mxcli never merges on text.
 Geometry is `position: (x, y)` and `size: (w, h)`; omitted, the note goes 100px
 above the activity at 200×50 (60px per extra), and DESCRIBE omits it again.
-**An `@annotation` before a statement's `@position`/`@caption`/`@color`/`@anchor`
-is a free note**, attached to nothing (where DESCRIBE prints one): put an
-activity's own notes after them. In an `alter` fragment, attach a note the flow already has by its text, `@annotation(existing: '…')` — never by a describe `id:` ([pitfalls §14](reference/pitfalls.md#14-attaching-an-inserted-statement-to-a-note-the-flow-already-has)).
+**A free note (attached to nothing) is `@annotation(…, free: true)`**, as DESCRIBE
+prints it; without `free:`, one before the statement's `@position`/`@anchor`
+is free and one after them is the activity's own (ako/mxcli#2826). `@caption`/`@color`/`@excluded` make only a note with its own `position:` free — a bare `@annotation 'text'` is attached whichever side of them it is on (ako/mxcli#3094). In an `alter` fragment, attach a note the flow already has by its text, `@annotation(existing: '…')` — never by a describe `id:` ([pitfalls §14](reference/pitfalls.md#14-attaching-an-inserted-statement-to-a-note-the-flow-already-has)). A line from a note to the start event or to another note is `link: start` / `link: n1` on that note.
 
 ### Page Navigation Pattern
 ```mdl

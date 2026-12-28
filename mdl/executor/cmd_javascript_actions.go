@@ -96,6 +96,12 @@ func describeJavaScriptAction(ctx *ExecContext, name ast.QualifiedName) error {
 		sb.WriteString(" */\n")
 	}
 
+	// @excluded, which the statement reads back (ako/mxcli#3160). It used to be
+	// a trailing `-- EXCLUDED: true` comment, which re-executing dropped.
+	if jsa.Excluded {
+		sb.WriteString("@excluded\n")
+	}
+
 	// Type parameters have no clause of their own: as for Java actions, each is
 	// declared by an `entity <T>` parameter. The `Name<T>` this used to print
 	// after the action name does not parse.
@@ -111,12 +117,10 @@ func describeJavaScriptAction(ctx *ExecContext, name ast.QualifiedName) error {
 	// Clauses are emitted in grammar order (returns, exposed, platform, body) so
 	// the DESCRIBE output re-parses as a CREATE JAVASCRIPT ACTION.
 
-	// Return type
-	if jsa.ReturnType != nil {
-		sb.WriteString("\n  returns ")
-		sb.WriteString(formatJavaActionReturnType(jsa.ReturnType))
-	}
-	sb.WriteString(describeCodeActionReturnName(jsa.ActionDefaultReturnName, jsa.ReturnType != nil))
+	// Return type; Void is stated, as for a Java action (ako/mxcli#3145).
+	sb.WriteString("\n  returns ")
+	sb.WriteString(formatJavaActionReturnType(jsa.ReturnType))
+	sb.WriteString(describeCodeActionReturnName(jsa.ActionDefaultReturnName, true))
 
 	// EXPOSED AS clause
 	if jsa.MicroflowActionInfo != nil && jsa.MicroflowActionInfo.Caption != "" {
@@ -162,11 +166,8 @@ func describeJavaScriptAction(ctx *ExecContext, name ast.QualifiedName) error {
 	if jsa.MicroflowActionInfo != nil && len(jsa.MicroflowActionInfo.IconData) > 0 {
 		fmt.Fprintf(ctx.Output, "-- icon: %d bytes\n", len(jsa.MicroflowActionInfo.IconData))
 	}
-	if jsa.ExportLevel != "" && jsa.ExportLevel != "Hidden" {
+	if jsa.ExportLevel != "" && jsa.ExportLevel != "Hidden" && !moduleStoresOnlyAPI(ctx, jsa.ContainerID) {
 		fmt.Fprintf(ctx.Output, "-- export level: %s\n", jsa.ExportLevel)
-	}
-	if jsa.Excluded {
-		fmt.Fprintln(ctx.Output, "-- EXCLUDED: true")
 	}
 	if extraCode != "" {
 		fmt.Fprintln(ctx.Output, "-- EXTRA CODE:")

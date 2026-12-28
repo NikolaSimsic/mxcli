@@ -11,12 +11,12 @@ description: "Measure an app's main journeys at production volume and produce th
 | lines | section |
 |---|---|
 | 32-54 | 1. Seed (backup first) |
-| 55-69 | 2. Instrument (and write down what you change) |
-| 70-87 | 3. Measure |
-| 88-98 | 4. Before and after — fairly |
-| 99-104 | 5. Restore |
-| 105-119 | Reading it |
-| 120-123 | Related |
+| 55-91 | 2. Instrument (and write down what you change) |
+| 92-111 | 3. Measure |
+| 112-140 | 4. Before and after — fairly |
+| 141-158 | 5. Restore |
+| 159-186 | Reading it |
+| 187-190 | Related |
 
 <!-- /skill-index -->
 # Performance Report
@@ -58,12 +58,34 @@ with what production would show.
 mxcli run --local -p app.mpr --trace-otlp http://127.0.0.1:4318
 ```
 
-Postgres: `pg_stat_statements` and `auto_explain` (`log_format = json`,
-`log_analyze = on`, `log_buffers = on`, `log_min_duration = 20ms`).
+Postgres: `auto_explain`, logging JSON plans of statements over 20 ms, in UTC. **In
+this order** — the `auto_explain.*` settings do not exist until the library is loaded,
+which takes a restart; set before it, they fail with `unrecognized configuration
+parameter`, and the run then logs no plans (or text ones) without saying so
+(ako/mxcli#2941):
+
+```text
+-- 1. load the library, then restart Postgres
+ALTER SYSTEM SET shared_preload_libraries = auto_explain;
+-- 2. after the restart
+ALTER SYSTEM SET auto_explain.log_format = 'json';
+ALTER SYSTEM SET auto_explain.log_analyze = on;
+ALTER SYSTEM SET auto_explain.log_buffers = on;
+ALTER SYSTEM SET auto_explain.log_min_duration = '20ms';
+ALTER SYSTEM SET log_timezone = 'UTC';
+SELECT pg_reload_conf();
+-- 3. check: each must answer, not error
+SHOW auto_explain.log_format;            -- json
+SHOW auto_explain.log_min_duration;      -- 20ms
+```
 
 - `ALTER SYSTEM SET shared_preload_libraries = 'a,b'` stores **one** quoted name and
-  Postgres then refuses to start. Write it unquoted per name:
-  `ALTER SYSTEM SET shared_preload_libraries = pg_stat_statements, auto_explain;`
+  Postgres then refuses to start. Write it unquoted per name, and keep what was there
+  (`SHOW shared_preload_libraries` first): `… = pg_stat_statements, auto_explain;`
+- `log_timezone = 'UTC'` and a `log_line_prefix` starting with `%m` let the report
+  place each plan in its step; a plan whose time it cannot read is kept without one.
+- `pg_stat_statements` is not read by `report performance`. Load it only to query it
+  yourself — then also `CREATE EXTENSION pg_stat_statements;` in the app's database.
 - Record each change in the journey log so the page lists it:
   `{"meta":true,"database":"1.2M orders, seeded 2026-11-12","notes":["auto_explain on (restored)"]}`
 
@@ -83,7 +105,9 @@ mxcli report performance -p app.mpr --journeys-cmd "node perf/journeys.mjs" \
 ```
 
 Restart the app before measuring, keep run 0 as warm-up (it is not counted), and use
-five runs.
+five runs. A step logger that also calls the UI probe
+(`$MXCLI_UI_PROBE`, see report-ui) is left alone here: only `report ui` sets it, so
+a performance run is never measured by it.
 
 ## 4. Before and after — fairly
 
@@ -96,13 +120,51 @@ mxcli report performance -p app.mpr --journeys after.jsonl --spans after-spans.j
   --baseline perf/before.json -o perf/report.html
 ```
 
+Each median shows the min–max of its warm runs: a change inside that spread is
+run-to-run noise, not an effect of the fix — say so rather than claim it.
+
+Write what was found and done as findings, so the page groups the steps by them:
+
+```yaml
+items:
+  "finding:F1": {name: "Housekeeping held a 10-minute transaction", status: fixed,
+                 note: "deleted in batches of 500; checkout no longer blocks"}
+  "step:Guest orders a pizza / 6 place order and pay": {finding: F1}
+```
+
+Each finding becomes a card with its steps' before → after — server and DB time, with
+a change inside the run-to-run spread marked as such — and a finding no step names
+says so. Status is `fixed`, `open`, or a decision not to change it (`accepted`,
+`intended`, `by design`); `scope: background` marks work no journey step runs (a
+scheduled job, a traffic generator).
+
 ## 5. Restore
 
-Drop the seeded rows (or restore `before-seed.dump`), reset `shared_preload_libraries`
-and the auto_explain settings, restart Postgres. The page lists what was changed; it
-cannot check that you restored it.
+Drop the seeded rows (or restore `before-seed.dump`), then undo step 2 in reverse —
+the settings while the library is still loaded, the library last:
+
+```text
+ALTER SYSTEM RESET auto_explain.log_format;
+ALTER SYSTEM RESET auto_explain.log_analyze;
+ALTER SYSTEM RESET auto_explain.log_buffers;
+ALTER SYSTEM RESET auto_explain.log_min_duration;
+ALTER SYSTEM RESET log_timezone;
+ALTER SYSTEM RESET shared_preload_libraries;  -- or SET it back to what SHOW gave
+-- DROP EXTENSION pg_stat_statements;          -- only if you created it
+-- then restart Postgres
+```
+
+The page lists what was changed; it cannot check that you restored it.
 
 ## Reading it
+
+- **A step's numbers are its own requests.** The report counts the traces rooted in an
+  HTTP request to the app that start inside the step's window. Background work in the
+  same window — queued tasks, scheduled events, the task queue's polling — is listed apart
+  ("Background work ran during some steps"), not added to server or database time. Before
+  this, a simulator's 1.5 s queued tick made one step read 4.9 s instead of 0.3 s. If the
+  page warns that no span carries HTTP request attributes, the collector did not record
+  the runtime's request spans, and every span in the window is counted again.
 
 - **JIT can dominate a "slow query".** 171 of 197 ms was JIT compiling a plan whose
   scan took 28 ms. The plans table flags JIT ≥ 30% of the time: raise
@@ -116,6 +178,11 @@ cannot check that you restored it.
   an association. Name that in the finding instead of suggesting another index.
 - **auto_explain logs parameterised SQL** with "Query Parameters" apart; bind them
   before re-running `EXPLAIN (ANALYZE, BUFFERS)` by hand.
+- **Plans are the journeys' only.** Pass the whole Postgres log: plans logged before
+  or after the journeys (the seed) are counted and left out. "None in the log" means
+  nothing reached `log_min_duration` — or auto_explain was not loaded; check before
+  calling it a clean result. A plan with no readable time is kept without a step: log
+  in UTC with a `%m` prefix.
 
 ## Related
 

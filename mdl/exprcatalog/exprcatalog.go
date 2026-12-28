@@ -63,7 +63,14 @@ type Reader struct {
 	// detectable with it (ako/mxcli#2096).
 	mfParamRef map[string]string
 	// assoc maps an association's qualified name to its two ends, FROM first.
-	assoc map[string][2]string
+	// constKind is each constant's type, by qualified name.
+	constKind map[string]exprcheck.TypeKind
+	assoc     map[string][2]string
+	// parent maps an entity to the entity it extends. An attribute is stored
+	// on the entity that declares it, so a path through a specialization —
+	// `$Note/Sticky` with Sticky on Log — typed Unknown without it, and every
+	// kind rule stayed silent there (ako/mxcli#3057).
+	parent map[string]string
 }
 
 var _ exprcheck.CatalogReader = (*Reader)(nil)
@@ -86,10 +93,12 @@ func Load(db Querier) (*Reader, error) {
 		mfParam:    map[string]exprcheck.TypeKind{},
 		mfParamRef: map[string]string{},
 		assoc:      map[string][2]string{},
+		parent:     map[string]string{},
+		constKind:  map[string]exprcheck.TypeKind{},
 	}
 	for _, load := range []func(Querier) error{
 		r.loadAttributes, r.loadEnumValues, r.loadMicroflows, r.loadParameters,
-		r.loadAssociations,
+		r.loadAssociations, r.loadGeneralizations, r.loadConstants,
 	} {
 		if err := load(db); err != nil {
 			return nil, err
@@ -212,6 +221,49 @@ func (r *Reader) loadAssociations(db Querier) error {
 	return rows.Err()
 }
 
+func (r *Reader) loadGeneralizations(db Querier) error {
+	rows, err := db.Query(`SELECT QualifiedName, Generalization FROM entities_data`)
+	if err != nil {
+		return missingTableOK(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var qn, gen sql.NullString
+		if err := rows.Scan(&qn, &gen); err != nil {
+			return err
+		}
+		if qn.String != "" && gen.String != "" {
+			r.parent[qn.String] = gen.String
+		}
+	}
+	return rows.Err()
+}
+
+// DeclareGeneralization records the entity a script-created entity extends,
+// replacing what the catalog held; an empty parent removes it.
+func (r *Reader) DeclareGeneralization(entityQN, parentQN string) {
+	if entityQN == "" {
+		return
+	}
+	if parentQN == "" {
+		delete(r.parent, entityQN)
+		return
+	}
+	r.parent[entityQN] = parentQN
+}
+
+// lineage returns entityQN followed by the entities it extends, nearest first.
+// A cycle — impossible in a valid model, possible mid-script — ends the walk.
+func (r *Reader) lineage(entityQN string) []string {
+	out := []string{entityQN}
+	seen := map[string]bool{entityQN: true}
+	for qn := r.parent[entityQN]; qn != "" && !seen[qn]; qn = r.parent[qn] {
+		seen[qn] = true
+		out = append(out, qn)
+	}
+	return out
+}
+
 // DeclareEnumeration records an enumeration a script creates, replacing what
 // the catalog held under that name (a CREATE OR MODIFY redefines the cases).
 //
@@ -289,6 +341,22 @@ func (r *Reader) DeclareFlow(qn string, params []FlowParam) {
 	}
 }
 
+// DeclareFlowReturn records the primitive return kind of a flow a script
+// creates, replacing the stored one; KindUnknown (an object, a list, nothing,
+// or a flow the script drops) forgets it. Without it a script that recreates a
+// flow with a different return type had its callers' results typed from the
+// stored signature (ako/mxcli#2791).
+func (r *Reader) DeclareFlowReturn(qn string, kind exprcheck.TypeKind) {
+	if qn == "" {
+		return
+	}
+	if kind == exprcheck.KindUnknown {
+		delete(r.mfReturn, qn)
+		return
+	}
+	r.mfReturn[qn] = kind
+}
+
 // KnowsEntity reports whether any attribute of entityQN is indexed. It is how
 // a script's bare `Module.Name` parameter type — which the parser cannot tell
 // from an enumeration — is settled as an entity; an entity with no attributes
@@ -329,14 +397,22 @@ func (r *Reader) AssociationTarget(assocQN, fromEntityQN string) (string, bool) 
 
 // AttributeKind returns the kind of Module.Entity.Attr.
 func (r *Reader) AttributeKind(entityQN, attrName string) (exprcheck.TypeKind, bool) {
-	k, ok := r.attrKind[entityQN+"."+attrName]
-	return k, ok
+	for _, qn := range r.lineage(entityQN) {
+		if k, ok := r.attrKind[qn+"."+attrName]; ok {
+			return k, true
+		}
+	}
+	return exprcheck.KindUnknown, false
 }
 
 // AttributeEnumQN returns which enumeration an enumeration-typed attribute uses.
 func (r *Reader) AttributeEnumQN(entityQN, attrName string) (string, bool) {
-	qn, ok := r.attrEnum[entityQN+"."+attrName]
-	return qn, ok
+	for _, e := range r.lineage(entityQN) {
+		if qn, ok := r.attrEnum[e+"."+attrName]; ok {
+			return qn, true
+		}
+	}
+	return "", false
 }
 
 // EnumCases returns an enumeration's value names in model order.
@@ -434,4 +510,40 @@ func missingTableOK(err error) error {
 		return nil
 	}
 	return err
+}
+
+var _ exprcheck.ConstantKindReader = (*Reader)(nil)
+
+// loadConstants reads each constant's type.
+func (r *Reader) loadConstants(db Querier) error {
+	rows, err := db.Query(`SELECT QualifiedName, DataType FROM constants`)
+	if err != nil {
+		return missingTableOK(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var qn, dt sql.NullString
+		if err := rows.Scan(&qn, &dt); err != nil {
+			return err
+		}
+		if k, ok := attributeKind(dt.String); ok && qn.String != "" {
+			r.constKind[qn.String] = k
+		}
+	}
+	return rows.Err()
+}
+
+// DeclareConstant records a constant the script creates, ahead of the stored
+// model.
+func (r *Reader) DeclareConstant(qn string, kind exprcheck.TypeKind) {
+	if r.constKind == nil {
+		r.constKind = map[string]exprcheck.TypeKind{}
+	}
+	r.constKind[qn] = kind
+}
+
+// ConstantKind is the constant's type, when it is known.
+func (r *Reader) ConstantKind(qn string) (exprcheck.TypeKind, bool) {
+	k, ok := r.constKind[qn]
+	return k, ok && k != exprcheck.KindUnknown
 }

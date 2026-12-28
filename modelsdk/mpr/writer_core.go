@@ -70,6 +70,13 @@ type Writer struct {
 	// simulating says the deferred run is a simulation (writer_simulated.go):
 	// it is discarded, never flushed, and any write it cannot hold is refused.
 	simulating bool
+
+	// stale is what writer_stale_units.go found in mprcontents with no Unit
+	// row, scanned at the first insert; staleScanned says the scan ran.
+	// replacedStale holds the units an insert put in place of a stale one.
+	stale         []staleUnitFile
+	staleScanned  bool
+	replacedStale map[string]bool
 }
 
 // removedUnit is everything about a deleted unit that a re-insert has to be
@@ -262,7 +269,7 @@ func (wt *WriteTransaction) WriteUnit(unitID string, contents []byte) error {
 	// UpdateRawUnit's stopped — a difference no caller could reason about.
 	//
 	// The stored bytes are the transaction's view of the unit (storedBytes).
-	contents, unchanged, err := wt.writer.reconcileAgainst(unitID, contents, wt.storedBytes)
+	contents, unchanged, err := wt.writer.reconcileAgainst(wt.tx, unitID, contents, wt.storedBytes)
 	if err != nil {
 		return err
 	}
@@ -302,18 +309,24 @@ func (wt *WriteTransaction) WriteUnit(unitID string, contents []byte) error {
 		})
 
 		// Update hash in DB
-		_, err := wt.tx.Exec(`
+		res, err := wt.tx.Exec(`
 			UPDATE Unit SET ContentsHash = ? WHERE UnitID = ?
 		`, contentsHashOf(contents), unitIDBlob)
-		return err
+		if err != nil {
+			return err
+		}
+		return requireUnitRow(res, unitID)
 	}
 
 	// V1: contents live in the row, and so does their hash. Studio Pro fills
 	// ContentsHash on every v1 unit too (ako/mxcli#1159), so it moves with them.
-	_, err = wt.tx.Exec(`
+	res, err := wt.tx.Exec(`
 		UPDATE Unit SET Contents = ?, ContentsHash = ? WHERE UnitID = ?
 	`, contents, contentsHashOf(contents), unitIDBlob)
-	return err
+	if err != nil {
+		return err
+	}
+	return requireUnitRow(res, unitID)
 }
 
 // Commit commits the transaction.
@@ -600,7 +613,7 @@ func (w *Writer) insertUnit(unitID, containerID, containmentName, unitType strin
 		return fmt.Errorf("invalid container ID (not a valid UUID): %q", containerID)
 	}
 
-	contents, normErr := w.normalizeForStorage(unitID, contents)
+	contents, normErr := w.normalizeForStorageIn(w.reader.db, unitID, containerIDBlob, contents)
 	if normErr != nil {
 		return normErr
 	}
@@ -621,23 +634,56 @@ func (w *Writer) insertUnit(unitID, containerID, containmentName, unitType strin
 			return fmt.Errorf("failed to create directory %s: %w", dir, err)
 		}
 
-		// Write content file
-		if err := os.WriteFile(filePath, contents, 0644); err != nil {
+		// A UnitID that already has a row is refused before anything touches
+		// its file. The INSERT below would refuse it too, but only after the
+		// file had been replaced — and the clean-up then deleted the existing
+		// unit's file, keeping its row (ako/mxcli#2788).
+		var existing int
+		if err := w.reader.db.QueryRow(`SELECT COUNT(*) FROM Unit WHERE UnitID = ?`, unitIDBlob).Scan(&existing); err != nil {
+			return fmt.Errorf("check unit %s: %w", unitID, err)
+		}
+		if existing > 0 {
+			return fmt.Errorf("insert unit %s: a unit with this ID already exists", unitID)
+		}
+
+		// The contents go to a temporary name and take the unit's name only
+		// once the row is in, so a failed INSERT — another writer that took the
+		// ID between the check and here — leaves whatever file is there alone.
+		tmp, err := os.CreateTemp(dir, swappedUUID+".*.tmp")
+		if err != nil {
 			return fmt.Errorf("failed to write unit file: %w", err)
+		}
+		tmpPath := tmp.Name()
+		_, werr := tmp.Write(contents)
+		if cerr := tmp.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr == nil {
+			werr = os.Chmod(tmpPath, 0644)
+		}
+		if werr != nil {
+			os.Remove(tmpPath)
+			return fmt.Errorf("failed to write unit file: %w", werr)
 		}
 
 		// Insert reference to database
 		hash := contentsHashOf(contents)
-		_, err := w.reader.db.Exec(`
+		_, err = w.reader.db.Exec(`
 			INSERT INTO Unit (UnitID, ContainerID, ContainmentName, TreeConflict, ContentsHash, ContentsConflicts)
 			VALUES (?, ?, ?, 0, ?, '')
 		`, unitIDBlob, containerIDBlob, containmentName, hash)
 		if err != nil {
-			// Clean up the file we just wrote — otherwise it becomes an orphan
-			os.Remove(filePath)
+			os.Remove(tmpPath)
 			return err
 		}
+		if err := os.Rename(tmpPath, filePath); err != nil {
+			os.Remove(tmpPath)
+			// The row must not outlive a file that never arrived.
+			_, _ = w.reader.db.Exec(`DELETE FROM Unit WHERE UnitID = ?`, unitIDBlob)
+			return fmt.Errorf("failed to write unit file: %w", err)
+		}
 		w.reader.noteUnitWritten(unitIDBlob, containerIDBlob, containmentName, contents, hash, true)
+		w.removeStaleCopies(unitID, containerID, contents)
 		w.updateTransactionID()
 		w.restoreTransactionID(restoreTransactionID)
 		return nil
@@ -767,16 +813,16 @@ func (w *Writer) updateUnit(unitID string, contents []byte, opts ...canon.Option
 // reconcileWithStored applies the shared no-op-elision policy (canon.Reconcile,
 // ADR-0008 decision 1) to a write against this project.
 func (w *Writer) reconcileWithStored(unitID string, contents []byte, opts ...canon.Option) (out []byte, unchanged bool, err error) {
-	return w.reconcileAgainst(unitID, contents, w.reader.GetRawUnitBytes, opts...)
+	return w.reconcileAgainst(w.reader.db, unitID, contents, w.reader.GetRawUnitBytes, opts...)
 }
 
 // reconcileAgainst is reconcileWithStored reading the stored unit with
 // readStored, so a write inside a transaction can read through it.
-func (w *Writer) reconcileAgainst(unitID string, contents []byte, readStored func(string) ([]byte, error), opts ...canon.Option) (out []byte, unchanged bool, err error) {
+func (w *Writer) reconcileAgainst(q rowQuerier, unitID string, contents []byte, readStored func(string) ([]byte, error), opts ...canon.Option) (out []byte, unchanged bool, err error) {
 	w.writesOffered++
 	// Normalised before comparing, so a rebuild of a Studio Pro document that
 	// differed from it only by the properties the writer leaves out is elided.
-	contents, err = w.normalizeForStorage(unitID, contents)
+	contents, err = w.normalizeForStorageIn(q, unitID, nil, contents)
 	if err != nil {
 		return nil, false, err
 	}
@@ -877,7 +923,15 @@ func (w *Writer) carryIdentityFromRemovedUnit(
 	delete(w.removedUnits, unitID)
 
 	w.writesOffered++
-	out, _ = canon.Reconcile(contents, prev.contents)
+	out, unchanged := canon.Reconcile(contents, prev.contents)
+	// What means the same lands as the bytes that were there. The write path
+	// puts what it writes in Studio Pro's key order (canon.SortKeys,
+	// ako/mxcli#2467), so a recreate of a unit stored in another order would
+	// otherwise move every key while changing nothing; only a real change
+	// reorders it, as on the update path, where an unchanged write is elided.
+	if unchanged {
+		out = prev.contents
+	}
 
 	// A delete+insert that put back exactly what it removed changed nothing, so
 	// the project's transaction id — which is how Studio Pro decides there is
@@ -1106,5 +1160,19 @@ func (w *Writer) UpdateUnitContainer(unitID, newContainerID string) error {
 // edit — kept whatever an older build wrote, on every later rewrite
 // (ako/mxcli#1640).
 func (w *Writer) normalizeForStorage(unitID string, contents []byte) ([]byte, error) {
-	return storageFormFor(w.reader.ProjectVersion(), unitID, contents, true)
+	return w.normalizeForStorageIn(w.reader.db, unitID, nil, contents)
+}
+
+// normalizeForStorageIn is normalizeForStorage reading through q, for a unit
+// whose container is given (an insert) or looked up (nil). On an 11.18+ app
+// module it also stores every element API (writer_app_module_export_level.go).
+func (w *Writer) normalizeForStorageIn(q rowQuerier, unitID string, container []byte, contents []byte) ([]byte, error) {
+	out, err := storageFormFor(w.reader.ProjectVersion(), unitID, contents, true)
+	if err != nil {
+		return nil, err
+	}
+	if bytes.Contains(out, hiddenLevel) && w.inAppModuleFrom1118(q, unitID, container) {
+		out = appModuleExportLevels(out)
+	}
+	return out, nil
 }

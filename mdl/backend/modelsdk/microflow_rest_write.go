@@ -34,6 +34,10 @@ func init() {
 // serializeRestOperationCallAction field-for-field.
 func restOperationCallActionToGen(a *microflows.RestOperationCallAction) element.Element {
 	g := newElem("Microflows$RestOperationCallAction", string(a.ID))
+	// The action carries its own error handling like every other call action;
+	// it was never written, so an `on error` clause stored Rollback
+	// (ako/mxcli#2534).
+	addStr(g, "ErrorHandlingType", orDefault(string(a.ErrorHandlingType), "Rollback"))
 	addStr(g, "Operation", a.Operation)
 
 	if a.OutputVariable != nil {
@@ -46,7 +50,14 @@ func restOperationCallActionToGen(a *microflows.RestOperationCallAction) element
 		addStr(bv, "VariableName", a.BodyVariable.VariableName)
 		addPart(g, "BodyVariable", bv)
 	}
-	// BaseUrlParameterMapping: null (via NullFields).
+	// BaseUrlParameterMapping: the base URL of a service whose base URL is
+	// Dynamic (ako/mxcli#2971); null (via NullFields) otherwise.
+	if m := a.BaseUrlParameterMapping; m != nil {
+		p := newElem("Microflows$RestParameterMapping", "")
+		addStr(p, "Parameter", m.Parameter)
+		addStr(p, "Value", m.Value)
+		addPart(g, "BaseUrlParameterMapping", p)
+	}
 
 	params := make([]element.Element, 0, len(a.ParameterMappings))
 	for _, pm := range a.ParameterMappings {

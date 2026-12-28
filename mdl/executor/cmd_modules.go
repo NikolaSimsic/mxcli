@@ -171,6 +171,9 @@ func execDropModule(ctx *ExecContext, s *ast.DropModuleStmt) error {
 		}
 	}
 
+	// Each dropped entity's generalization, for repointing demo users (#3186).
+	droppedGeneralization := map[string]string{}
+
 	// Delete entities in domain models belonging to this module
 	if dms, err := ctx.Backend.ListDomainModels(); err == nil {
 		for _, dm := range dms {
@@ -185,6 +188,7 @@ func execDropModule(ctx *ExecContext, s *ast.DropModuleStmt) error {
 				}
 				// Delete all entities in this domain model
 				for _, entity := range dm.Entities {
+					droppedGeneralization[s.Name+"."+entity.Name] = entity.GeneralizationRef
 					if err := ctx.Backend.DeleteEntity(dm.ID, entity.ID); err != nil {
 						fmt.Fprintf(ctx.Output, "Warning: failed to delete entity %s: %v\n", entity.Name, err)
 					} else {
@@ -341,16 +345,25 @@ func execDropModule(ctx *ExecContext, s *ast.DropModuleStmt) error {
 	// Remove module roles from user roles in ProjectSecurity
 	if ms, err := ctx.Backend.GetModuleSecurity(targetModule.ID); err == nil {
 		if ps, err := ctx.Backend.GetProjectSecurity(); err == nil {
+			before := userRolesWithProjectModuleRoles(ps)
 			for _, mr := range ms.ModuleRoles {
 				qualifiedRole := s.Name + "." + mr.Name
 				if n, err := ctx.Backend.RemoveModuleRoleFromAllUserRoles(ps.ID, qualifiedRole); err == nil && n > 0 {
 					fmt.Fprintf(ctx.Output, "Removed %s from %d user role(s)\n", qualifiedRole, n)
 				}
 			}
-			if err := pruneInvalidUserRoles(ctx, ps); err != nil {
-				return mdlerrors.NewBackend("cleanup invalid user roles", err)
-			}
+			warnUserRolesLeftWithOnlySystemRoles(ctx, before)
 		}
+	}
+
+	// Demo users bound to a dropped entity (the module's account entity).
+	if err := repointDroppedDemoUserEntities(ctx, droppedGeneralization); err != nil {
+		return mdlerrors.NewBackend("repoint demo users", err)
+	}
+
+	// The module's entry in App Settings > Theme > module order (#3215).
+	if err := removeDroppedThemeModuleOrderEntry(ctx, s.Name); err != nil {
+		return mdlerrors.NewBackend("update theme module order", err)
 	}
 
 	// Delete the module itself (and clean up themesource directory)
@@ -406,6 +419,86 @@ func execDropModule(ctx *ExecContext, s *ast.DropModuleStmt) error {
 		fmt.Fprintf(ctx.Output, "Dropped module: %s (empty)\n", s.Name)
 	}
 	return nil
+}
+
+// removeDroppedThemeModuleOrderEntry takes a dropped module out of App
+// Settings > Theme > module order, keeping the other entries in their order.
+// Left in place the Settings$ThemeModuleEntry names a module the project no
+// longer has, and mx check says nothing about it (ako/mxcli#3215, upstream
+// mendixlabs/mxcli#2230), so the stale entry lingers until Studio Pro rewrites
+// the settings. A module that is not listed leaves the settings unit unwritten.
+func removeDroppedThemeModuleOrderEntry(ctx *ExecContext, moduleName string) error {
+	ps, err := ctx.Backend.GetProjectSettings()
+	if err != nil || ps == nil || ps.WebUI == nil {
+		return nil // no settings to keep in step
+	}
+	order := ps.WebUI.ThemeModuleOrder
+	kept := make([]string, 0, len(order))
+	for _, n := range order {
+		if n != moduleName {
+			kept = append(kept, n)
+		}
+	}
+	if len(kept) == len(order) {
+		return nil
+	}
+	ps.WebUI.ThemeModuleOrder = kept
+	if err := ctx.Backend.UpdateProjectSettings(ps); err != nil {
+		return err
+	}
+	fmt.Fprintf(ctx.Output, "Removed %s from the theme module order (App Settings > Theme)\n", moduleName)
+	return nil
+}
+
+// repointDroppedDemoUserEntities moves every demo user whose Entity is one of
+// the entities just dropped onto the nearest generalization that survives the
+// drop — System.User for a Marketplace Administration.Account. Left alone the
+// demo user names an entity that no longer exists: mx check CE1613 "The selected
+// entity 'Administration.Account' no longer exists." at each demo user
+// (ako/mxcli#3186). Measured on a blank 11.18.0 app, the same demo users
+// repointed at System.User check clean.
+//
+// The demo user keeps its name, password and roles: it is a sample login, and
+// the roles were already cleaned of the dropped module's by the caller.
+func repointDroppedDemoUserEntities(ctx *ExecContext, dropped map[string]string) error {
+	if len(dropped) == 0 {
+		return nil
+	}
+	ps, err := ctx.Backend.GetProjectSecurity()
+	if err != nil {
+		return err
+	}
+	for _, du := range ps.DemoUsers {
+		if _, gone := dropped[du.Entity]; !gone {
+			continue
+		}
+		target := survivingGeneralization(du.Entity, dropped)
+		if err := ctx.Backend.AddDemoUser(ps.ID, du.UserName, du.Password, target, du.UserRoles); err != nil {
+			return err
+		}
+		if !ctx.Quiet {
+			fmt.Fprintf(ctx.Output, "Repointed demo user '%s' from %s to %s\n", du.UserName, du.Entity, target)
+		}
+	}
+	return nil
+}
+
+// survivingGeneralization walks entity's generalization chain past every
+// dropped entity. A dropped entity with no generalization recorded falls back
+// to System.User, the root every demo-user entity specializes.
+func survivingGeneralization(entity string, dropped map[string]string) string {
+	cur := entity
+	for i := 0; i <= len(dropped); i++ {
+		gen, gone := dropped[cur]
+		if !gone {
+			return cur
+		}
+		if gen == "" {
+			break
+		}
+		cur = gen
+	}
+	return "System.User"
 }
 
 // Executor method wrapper — kept during migration for callers not yet
@@ -1105,7 +1198,8 @@ func pluralItIsTheyAre(n int) string {
 }
 
 // applyJarDepAction applies one action to ms. A non-empty skip is the notice
-// for an ADD … IF NOT EXISTS whose coordinate is already declared: ms is left
+// for an ADD … IF NOT EXISTS whose coordinate is already declared, or an ADD
+// EXCLUSION already present (ako/mxcli#3163): ms is left
 // as it was, and the caller decides whether to print it (exec) or not (check's
 // replay, which calls this same function so the two cannot disagree).
 func applyJarDepAction(ms *types.ModuleSettings, action ast.JarDepAction, moduleName string) (skip string, err error) {
@@ -1158,9 +1252,14 @@ func applyJarDepActionTo(ms *types.ModuleSettings, action ast.JarDepAction, modu
 		if dep == nil {
 			return fmt.Errorf("jar dependency '%s' not found in module '%s'", a.Coordinate, moduleName)
 		}
+		// An exclusion is a set member: when it is already there the statement's
+		// outcome holds, and a re-run is unchanged rather than an error that
+		// rolls back the whole script (ako/mxcli#3163).
 		for _, e := range dep.Exclusions {
 			if e.GroupID+":"+e.ArtifactID == a.Exclusion {
-				return fmt.Errorf("exclusion '%s' already exists on '%s'", a.Exclusion, a.Coordinate)
+				*skip = fmt.Sprintf("Exclusion '%s' is already on jar dependency '%s' in module '%s' — unchanged",
+					a.Exclusion, a.Coordinate, moduleName)
+				return nil
 			}
 		}
 		parts := strings.SplitN(a.Exclusion, ":", 2)

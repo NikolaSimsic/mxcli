@@ -26,11 +26,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/backend"
 	"github.com/mendixlabs/mxcli/mdl/executor"
 	"github.com/mendixlabs/mxcli/mdl/langver"
+	"github.com/mendixlabs/mxcli/modelsdk/mpr"
 )
 
 // Options configures a run.
@@ -83,17 +85,34 @@ func Run(mprPath string, prog *ast.Program, opts Options) (*Report, error) {
 	if opts.NewBackend == nil {
 		return nil, errors.New("scriptdiff: no backend to open the scratch copy with")
 	}
+	// MXCLI_DIFF_TIMING=1 prints how long each stage takes (to stderr).
+	timing := os.Getenv("MXCLI_DIFF_TIMING") == "1"
+	t0 := time.Now()
+	stage := func(name string) {
+		if timing {
+			fmt.Fprintf(os.Stderr, "diff-timing %-18s %6.2fs\n", name, time.Since(t0).Seconds())
+			t0 = time.Now()
+		}
+	}
 	scratch, err := NewScratch(mprPath)
 	if err != nil {
 		return nil, err
 	}
-	defer scratch.Close()
+	defer func() {
+		scratch.Close()
+		stage("cleanup")
+	}()
 	src, copyMpr := scratch.src, scratch.Mpr
+	stage("copy-project")
 
-	before, err := TakeSnapshot(copyMpr)
+	// The snapshots are the Unit table's stamps; compare reads the bytes of
+	// only the units a run changed, the "before" bytes from the project itself
+	// (ako/mxcli#2757).
+	before, err := takeStamps(copyMpr, src)
 	if err != nil {
 		return nil, err
 	}
+	stage("snapshot-before")
 
 	rep := &Report{}
 	var out bytes.Buffer
@@ -124,22 +143,29 @@ func Run(mprPath string, prog *ast.Program, opts Options) (*Report, error) {
 	_ = x.Execute(&ast.DisconnectStmt{})
 	x.Close()
 	rep.Output = out.String()
+	stage("preflight+exec")
 	if g.refused != nil {
 		return nil, g.refused
 	}
 
-	after, err := TakeSnapshot(copyMpr)
+	after, err := takeStamps(copyMpr, copyMpr)
 	if err != nil {
 		return nil, err
 	}
-	rep.Units, rep.Files = before.Compare(after)
+	stage("snapshot-after")
+	if rep.Units, rep.Files, err = before.compare(after); err != nil {
+		return nil, err
+	}
+	stage("compare")
 	if len(rep.Units) > 0 {
 		r, err := newRenderer(src, copyMpr, before, after, opts)
 		if err != nil {
 			return nil, err
 		}
+		stage("renderer-open")
 		rep.Results = r.render(rep.Units)
 		r.close()
+		stage("render")
 	}
 	return rep, nil
 }
@@ -151,6 +177,9 @@ func Run(mprPath string, prog *ast.Program, opts Options) (*Report, error) {
 type Scratch struct {
 	dir string // the scratch folder, removed by Close
 	src string // the project's .mpr, absolute
+	// release ends the copy's standing in for the project at the Studio Pro
+	// lock guard.
+	release func()
 	// Mpr is the copy's .mpr.
 	Mpr string
 }
@@ -173,11 +202,23 @@ func NewScratch(mprPath string) (*Scratch, error) {
 		os.RemoveAll(dir)
 		return nil, fmt.Errorf("copy the project to %s: %w", copyDir, err)
 	}
-	return &Scratch{dir: dir, src: src, Mpr: filepath.Join(copyDir, filepath.Base(src))}, nil
+	copyMpr := filepath.Join(copyDir, filepath.Base(src))
+	// Studio Pro's lock on the project, not the copy of it made just now,
+	// decides whether a write is refused, and the refusal names it
+	// (ako/mxcli#2922).
+	release := mpr.GuardAsProject(copyMpr, src)
+	return &Scratch{dir: dir, src: src, Mpr: copyMpr, release: release}, nil
 }
 
-// Close removes the scratch folder.
-func (s *Scratch) Close() error { return os.RemoveAll(s.dir) }
+// Close removes the scratch folder. The folder holds thousands of small files,
+// and removing them one by one is slow on Windows, so the first levels are
+// removed in parallel.
+func (s *Scratch) Close() error {
+	if s.release != nil {
+		s.release()
+	}
+	return removeAllParallel(s.dir, 3)
+}
 
 // Apply executes prog against the copy as exec would — stopping at the first
 // error — and returns what exec printed. A statement that would act outside
@@ -226,6 +267,15 @@ func newExecutor(w io.Writer, opts Options) *executor.Executor {
 // and the others would change a database. A connect to the project itself is
 // followed on the copy; anything else is refused, and Run reports it as an
 // error rather than as a verdict of exec's.
+// OutsideError is the refusal of a statement that would act outside the
+// scratch copy — a CONNECT to another project, SQL, an IMPORT. diff cannot run
+// such a statement for real, so it reports no changes; the caller tells this
+// refusal apart from a failure to run diff at all, so `--format json` can still
+// print a report that says the script was refused (ako/mxcli#2757).
+type OutsideError struct{ msg string }
+
+func (e *OutsideError) Error() string { return e.msg }
+
 type outsideGuard struct {
 	project, copyMpr string
 	refused          error
@@ -241,11 +291,11 @@ func (g *outsideGuard) check(stmt ast.Statement) (ast.Statement, error) {
 		case sameFile(s.Path, g.project):
 			return &ast.ConnectStmt{Path: g.copyMpr}, nil
 		}
-		err = fmt.Errorf("the script connects to %s, outside the scratch copy of %s that diff runs it on; diff cannot show what exec would write there", s.Path, g.project)
+		err = &OutsideError{fmt.Sprintf("the script connects to %s, outside the scratch copy of %s that diff runs it on; diff cannot show what exec would write there", s.Path, g.project)}
 	case *ast.SQLQueryStmt:
-		err = fmt.Errorf("the script runs a SQL query on %q, a database outside the scratch copy diff runs it on; diff does not run it for real", s.Alias)
+		err = &OutsideError{fmt.Sprintf("the script runs a SQL query on %q, a database outside the scratch copy diff runs it on; diff does not run it for real", s.Alias)}
 	case *ast.ImportStmt:
-		err = fmt.Errorf("the script imports into %s's database, outside the scratch copy diff runs it on; diff does not run it for real", s.TargetEntity)
+		err = &OutsideError{fmt.Sprintf("the script imports into %s's database, outside the scratch copy diff runs it on; diff does not run it for real", s.TargetEntity)}
 	default:
 		return stmt, nil
 	}

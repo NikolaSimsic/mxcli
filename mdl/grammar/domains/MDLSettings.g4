@@ -14,6 +14,8 @@ options { tokenVocab = MDLLexer; }
  * ALTER SETTINGS RUNTIME ( Key: Value, ... );   (MODEL is a deprecated alias)
  * ALTER SETTINGS CONFIGURATION 'name' ( Key: Value, ... );
  * ALTER SETTINGS CONSTANT @Module.Name VALUE 'value' [IN CONFIGURATION 'name'];
+ * ALTER SETTINGS CUSTOM 'Kafka.BootstrapServers' VALUE 'value' [IN CONFIGURATION 'name'];
+ * ALTER SETTINGS DROP CUSTOM 'Kafka.BootstrapServers' [IN CONFIGURATION 'name'];
  * ALTER SETTINGS LANGUAGE ( Key: Value, ... );
  * ALTER SETTINGS LANGUAGE ADD [OR MODIFY] 'ar_SD' [(Key: Value, ...)];
  * ALTER SETTINGS LANGUAGE MODIFY 'ar_SD' (Key: Value, ...);
@@ -52,6 +54,12 @@ alterSettingsClause
     | settingsSection settingsAssignment (COMMA settingsAssignment)*        // old spelling (MDL-DEPR060)
     | CONSTANT settingsConstantRef (VALUE settingsValue | DROP) (IN CONFIGURATION STRING_LITERAL)?
     | DROP CONSTANT settingsConstantRef (IN CONFIGURATION STRING_LITERAL)?
+    // A configuration's custom runtime settings (Settings$CustomSetting), Studio
+    // Pro's Configuration ▸ Custom tab (ako/mxcli#2947). The same shape as a
+    // constant override: a setting is identified by its name within one
+    // configuration, and omitting IN CONFIGURATION targets the first one.
+    | CUSTOM STRING_LITERAL (VALUE settingsValue | DROP) (IN CONFIGURATION STRING_LITERAL)?
+    | DROP CUSTOM STRING_LITERAL (IN CONFIGURATION STRING_LITERAL)?
     | CONFIGURATION STRING_LITERAL settingsItemOptions                      // configuration 'X' ( Key: value, … )
     | CONFIGURATION STRING_LITERAL settingsAssignment (COMMA settingsAssignment)*  // old spelling (MDL-DEPR060)
     ;
@@ -365,7 +373,7 @@ comparisonExpression
       ( comparisonOperator additiveExpression
       | IS_NULL
       | IS_NOT_NULL
-      | IN LPAREN (oqlQuery | expressionList) RPAREN
+      | NOT? IN LPAREN (oqlQuery | expressionList) RPAREN   // NOT IN: catalog SQL and OQL (mendixlabs/mxcli#2103)
       | NOT? BETWEEN additiveExpression AND additiveExpression
       | NOT? LIKE additiveExpression
       | MATCH additiveExpression
@@ -396,14 +404,20 @@ unaryExpression
 primaryExpression
     : LPAREN expression RPAREN
     | LPAREN oqlQuery RPAREN          // Scalar subquery
-    | EXISTS LPAREN oqlQuery RPAREN   // EXISTS / NOT EXISTS subquery
+    // EXISTS / NOT EXISTS subquery. NOT is part of the alternative because
+    // notExpression's `not(expr)` needs parentheses: without it `not exists (…)`
+    // did not parse, and catalog SQL reported the error at the table alias
+    // before it (mendixlabs/mxcli#2103).
+    | NOT? EXISTS LPAREN oqlQuery RPAREN
     | ifThenElseExpression            // Inline if...then...else (Mendix expression)
     | caseExpression
-    | castExpression                  // CAST(expr AS type) for OQL type conversion
-    | listAggregateOperation          // COUNT, SUM, etc. on lists as expressions (must be before aggregateFunction)
-    | listOperation                   // HEAD, TAIL, FIND, etc. as expressions
-    | aggregateFunction               // SQL aggregate functions (COUNT, SUM, AVG, etc.) for OQL
-    | functionCall
+    // A word, a space and `( Word :` is an activity's settings list after the
+    // operand, never one of these (OpensSettingsList, in MDLParser.g4).
+    | {!OpensSettingsList(p.GetTokenStream())}? castExpression          // CAST(expr AS type) for OQL type conversion
+    | {!OpensSettingsList(p.GetTokenStream())}? listAggregateOperation  // COUNT, SUM, etc. on lists as expressions (must be before aggregateFunction)
+    | {!OpensSettingsList(p.GetTokenStream())}? listOperation           // HEAD, TAIL, FIND, etc. as expressions
+    | {!OpensSettingsList(p.GetTokenStream())}? aggregateFunction       // SQL aggregate functions (COUNT, SUM, AVG, etc.) for OQL
+    | {!OpensSettingsList(p.GetTokenStream())}? functionCall
     | atomicExpression
     ;
 
@@ -535,11 +549,13 @@ booleanLiteral
  * module update replaces (ako/mxcli#970). Additive: without it the statement
  * still reaches the whole project, as it always has, and warns when it wrote
  * into a Marketplace module. `IN <Module>` already names one module, so the two
- * are alternatives rather than combinable.
+ * are alternatives rather than combinable. `IN <Module>.<Document>` names one
+ * document: a source text used elsewhere with another meaning keeps its own
+ * translation (ako/mxcli#3172).
  * See docs/11-proposals/PROPOSAL_translations.md.
  */
 createTranslationsStatement
-    : TRANSLATIONS (IN identifierOrKeyword | WITHOUT MARKETPLACE)? FOR identifierOrKeyword
+    : TRANSLATIONS (IN qualifiedName | WITHOUT MARKETPLACE)? FOR identifierOrKeyword
       LPAREN (translationEntry (COMMA translationEntry)* COMMA?)? RPAREN
     ;
 
@@ -569,6 +585,7 @@ annotationName
     | ANNOTATION
     | ANCHOR
     | MERGE       // @merge(x, y) — the layout hint predates the `merge` keyword
+    | DOCUMENTATION // @documentation 'text' — an activity's documentation (ako/mxcli#2328)
     ;
 
 annotationParams
@@ -660,7 +677,7 @@ keyword
     | ACTIONS | ARTIFACT | COLLECTION | DEPENDENCIES | DEPENDENCY | EXCLUSION | FOLDER | FOLDERS
     | INCLUDED | JAR | LAYOUT | LAYOUTS | LOCAL | MODEL | MODELS | MODULE | MODULES
     | PAGE | PAGES | PROJECT | SNIPPET | SNIPPETS
-    | BUILDING | BLOCK | BLOCKS
+    | BUILDING | BLOCK | BLOCKS | TEMPLATES
     | STORE | STRUCTURE | STRUCTURES | VIEW
 
     // Agent editor
@@ -702,7 +719,7 @@ keyword
     | INSERT | IMPORT | EXPORT | INTO | BATCH | NOTHING
 
     // Database / connection
-    | CONNECT | CONNECTION | CONNECTIONS | DATABASE | DISCONNECT | QUERY
+    | CONNECT | CONNECTION | CONNECTIONS | DATA | DATABASE | DISCONNECT | QUERY | CAPTURE
     | HOST | PORT | TOKEN | RUNTIME | BRANCH | INTROSPECT
     | SCHEMA | KEY | VALUES | RECORDS
 
@@ -755,7 +772,7 @@ keyword
     | H1 | H2 | H3 | H4 | H5 | H6 | PARAGRAPH | ROW
 
     // Security
-    | ACCESS | AI | APP | APPLY | AUTH | AUTHENTICATION | BASIC | DEMO
+    | ACCESS | AI | APP | APPLY | AUTH | AUTHENTICATION | AUTHENTICATIONS | BASIC | CREDENTIALS | DEMO
     | DESCRIPTION | GRANT | GUEST | LEVEL | MANAGE | MATRIX
     | OFF | OWNER | PASSWORD | PRODUCTION | PROTOTYPE
     | REVOKE | ROLE | ROLES | SECURITY | SESSION | STRICT | USER | USERNAME | USERS
@@ -794,6 +811,15 @@ keyword
     | SOURCE_KW | TIMEOUT | VERSION | WEB | PROGRESSIVE | XML
     | FILE_KW | LINK | DYNAMIC
     | EMAIL
+    | INCREMENT | COUNTER | GAUGE
+    | ASSERT | TESTFLOW | TESTFLOWS
+    // `call ml model` (ako/mxcli#2623). ML stays a name: `ML` is a plausible
+    // module, entity or attribute name.
+    | ML
+    // `alter settings custom 'Kafka.BootstrapServers' value …` (ako/mxcli#2947).
+    // CUSTOM stays a name: it is an ordinary word for a module, entity or
+    // attribute.
+    | CUSTOM
 
     // HTTP methods
     | GET | POST | PUT | PATCH
@@ -802,7 +828,7 @@ keyword
     | ABORT | ACTIVITY | ANNOTATION | ANNOTATIONS | AT_KW | BOUNDARY | BY | COMPLETE_TASK
     | CONDITION | DATE | DECISION | DUE | GROUPS | INTERRUPTING | JUMP
     | LOCK | MULTI | NODE | NON | NOTIFICATION | NOTIFY
-    | OPEN | OUTCOME | OUTCOMES | OVERVIEW | PARALLEL | PAUSE
+    | OPEN | OPTION | OPTIONS | OUTCOME | OUTCOMES | OVERVIEW | PARALLEL | PAUSE
     | REASON | RESTART | RETRY | SPLIT | SUBPROCESS | TARGET | TARGETING | TASK | TIMER
     | UNLOCK | UNPAUSE | WAIT | WORKFLOW | WORKFLOWS
 

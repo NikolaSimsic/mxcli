@@ -69,6 +69,26 @@ func workflowActionFromGen(el element.Element) microflows.MicroflowAction {
 		out.ID = model.ID(a.ID())
 		return out
 
+	case *genMf.GenerateJumpToOptionsAction:
+		raw := a.Raw()
+		out := &microflows.GenerateJumpToOptionsAction{
+			ErrorHandlingType:  microflows.ErrorHandlingType(a.ErrorHandlingType()),
+			OutputVariableName: rawStr(raw, "OutputVariableName"),
+			WorkflowVariable:   rawStr(raw, "WorkflowVariable"),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
+	case *genMf.ApplyJumpToOptionAction:
+		raw := a.Raw()
+		out := &microflows.ApplyJumpToOptionAction{
+			ErrorHandlingType:             microflows.ErrorHandlingType(a.ErrorHandlingType()),
+			OutputVariableName:            rawStr(raw, "OutputVariableName"),
+			WorkflowJumpToDetailsVariable: rawStr(raw, "WorkflowJumpToDetailsVariable"),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
 	case *genMf.WorkflowOperationAction:
 		out := &microflows.WorkflowOperationAction{
 			ErrorHandlingType: microflows.ErrorHandlingType(a.ErrorHandlingType()),
@@ -124,7 +144,7 @@ func workflowOperationFromRaw(raw bson.Raw) microflows.WorkflowOperation {
 	case "Microflows$AbortOperation":
 		op := &microflows.AbortOperation{WorkflowVariable: variable}
 		if reason, ok := opDoc.Lookup("Reason").DocumentOK(); ok {
-			op.Reason = rawStr(reason, "Text")
+			op.Reason, op.ReasonParameters = stringTemplateFromRaw(reason)
 		}
 		return op
 	case "Microflows$ContinueOperation":

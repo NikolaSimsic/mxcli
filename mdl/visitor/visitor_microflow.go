@@ -121,7 +121,8 @@ func (b *Builder) ExitCreateMicroflowStatement(ctx *parser.CreateMicroflowStatem
 
 	// Parse body
 	if body := ctx.MicroflowBody(); body != nil {
-		stmt.Body = buildMicroflowBody(body)
+		// `$X = call …` onto an existing $X is a re-assignment (ako/mxcli#1257).
+		stmt.Body = ast.LowerCallReassignments(stmt.Parameters, buildMicroflowBody(body))
 	}
 
 	// Check for CREATE OR MODIFY, extract doc comment, and parse @excluded
@@ -182,7 +183,8 @@ func (b *Builder) ExitCreateNanoflowStatement(ctx *parser.CreateNanoflowStatemen
 
 	// Parse body
 	if body := ctx.MicroflowBody(); body != nil {
-		stmt.Body = buildMicroflowBody(body)
+		// `$X = call …` onto an existing $X is a re-assignment (ako/mxcli#1257).
+		stmt.Body = ast.LowerCallReassignments(stmt.Parameters, buildMicroflowBody(body))
 	}
 
 	// Check for CREATE OR MODIFY, extract doc comment, and parse @excluded
@@ -237,6 +239,49 @@ func (b *Builder) ExitCreateRuleStatement(ctx *parser.CreateRuleStatementContext
 		stmt.Body = buildMicroflowBody(body)
 	}
 
+	if createStmt := findParentCreateStatement(ctx); createStmt != nil {
+		if createStmt.OR() != nil && (createStmt.MODIFY() != nil || createStmt.REPLACE() != nil) {
+			stmt.CreateOrModify = true
+		}
+		for _, ann := range createStmt.AllAnnotation() {
+			annCtx := ann.(*parser.AnnotationContext)
+			if strings.EqualFold(annCtx.AnnotationName().GetText(), "excluded") {
+				stmt.Excluded = true
+			}
+		}
+		stmt.ApplyEntityAccess = applyEntityAccessAnnotation(createStmt)
+	}
+	stmt.Documentation, stmt.DocumentationSet = findDocComment(ctx)
+
+	b.statements = append(b.statements, stmt)
+}
+
+// ExitCreateTestflowStatement builds a testflow: a microflow body under a header
+// with no parameters and no return type. `folder` is the one option a testflow
+// stores; an EXPOSED AS or EXPORT LEVEL clause parses (microflowOptions) and is
+// refused here, since a Microflows$Testflow has no toolbox entry and its export
+// level is always Studio Pro's "API".
+func (b *Builder) ExitCreateTestflowStatement(ctx *parser.CreateTestflowStatementContext) {
+	stmt := &ast.CreateTestflowStmt{
+		Name: buildQualifiedName(ctx.QualifiedName()),
+	}
+	if opts := ctx.MicroflowOptions(); opts != nil {
+		optsCtx := opts.(*parser.MicroflowOptionsContext)
+		for _, opt := range optsCtx.AllMicroflowOption() {
+			optCtx := opt.(*parser.MicroflowOptionContext)
+			switch {
+			case optCtx.FOLDER() != nil && optCtx.STRING_LITERAL() != nil:
+				stmt.Folder = unquoteStringLit(optCtx.STRING_LITERAL())
+			case optCtx.FOLDER() != nil:
+			default:
+				b.addError(fmt.Errorf("line %d: create testflow %s: only `folder` may follow the name, not %q",
+					optCtx.GetStart().GetLine(), stmt.Name.String(), optCtx.GetText()))
+			}
+		}
+	}
+	if body := ctx.MicroflowBody(); body != nil {
+		stmt.Body = buildMicroflowBody(body)
+	}
 	if createStmt := findParentCreateStatement(ctx); createStmt != nil {
 		if createStmt.OR() != nil && (createStmt.MODIFY() != nil || createStmt.REPLACE() != nil) {
 			stmt.CreateOrModify = true
@@ -407,6 +452,11 @@ func buildMicroflowParameters(ctx parser.IMicroflowParameterListContext) []ast.M
 		// Get parameter type (use microflow-specific data type builder)
 		if dt := p.DataType(); dt != nil {
 			param.Type = buildMicroflowDataType(dt)
+		}
+
+		param.Optional = p.OPTIONAL() != nil
+		if e := p.Expression(); e != nil {
+			param.DefaultValue = bareArgumentText(e)
 		}
 
 		applyParameterAnnotations(&param, p.AllAnnotation())

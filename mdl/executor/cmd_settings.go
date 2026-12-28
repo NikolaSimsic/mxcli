@@ -4,6 +4,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -290,6 +291,14 @@ func writeProjectSettingsMDL(ctx *ExecContext, ps *model.ProjectSettings, consta
 			fmt.Fprintf(ctx.Output, "alter settings webui (\n  OptimizedClient: %s\n);\n\n", mdlQuoted(ps.WebUI.UseOptimizedClient))
 		}
 	}
+	// Runtime > "Use new string behavior", stored on the Web UI part (Mendix
+	// 11.6+). Printed whenever the project stores it: off is what a converted
+	// project holds and `mx check -d` reports as CW0700 (ako/mxcli#2942).
+	if ps.WebUI != nil {
+		if stored := storedWebUISettings(ps); stored != nil && settingsoverlay.Has(stored, "EnableNewStringBehavior") {
+			fmt.Fprintf(ctx.Output, "alter settings webui (\n  EnableNewStringBehavior: %t\n);\n\n", ps.WebUI.EnableNewStringBehavior)
+		}
+	}
 	// An empty order is Mendix's default and has no statement.
 	if ps.WebUI != nil && len(ps.WebUI.ThemeModuleOrder) > 0 {
 		quoted := make([]string, len(ps.WebUI.ThemeModuleOrder))
@@ -421,7 +430,10 @@ var configurationSettingKeys = []string{
 // webUISettingKeys names every property ALTER SETTINGS WEBUI assigns.
 // OptimizedClient is the spelling `show settings` prints and the skills point to;
 // it is stored as UseOptimizedClient.
-var webUISettingKeys = []string{"OptimizedClient", "ThemeModuleOrder"}
+//
+// EnableNewStringBehavior is Studio Pro's Runtime > "Use new string behavior",
+// stored on the Web UI part (ako/mxcli#2942).
+var webUISettingKeys = []string{"OptimizedClient", "ThemeModuleOrder", "EnableNewStringBehavior"}
 
 // settingsEnumValues maps "<section>/<key>" to the enumeration members accepted for
 // it, for the properties validated as settingsKindEnum.
@@ -754,6 +766,18 @@ func alterSettings(ctx *ExecContext, stmt *ast.AlterSettingsStmt) error {
 					return err
 				}
 				ps.WebUI.ThemeModuleOrder = names
+			case "EnableNewStringBehavior":
+				if storedWebUI == nil || !settingsoverlay.Has(storedWebUI, "EnableNewStringBehavior") {
+					return mdlerrors.NewUnsupported(
+						"this project does not store the Web UI setting EnableNewStringBehavior\n" +
+							"  Mendix added it in 11.6; mxcli will not introduce a property the project's " +
+							"Mendix version does not define.")
+				}
+				v, err := settingsBool(key, valStr)
+				if err != nil {
+					return err
+				}
+				ps.WebUI.EnableNewStringBehavior = v
 			default:
 				return unknownSettingsKey("webui", key)
 			}
@@ -764,6 +788,9 @@ func alterSettings(ctx *ExecContext, stmt *ast.AlterSettingsStmt) error {
 
 	case "constant":
 		return alterSettingsConstant(ctx, ps, stmt)
+
+	case "custom":
+		return alterSettingsCustom(ctx, ps, stmt)
 
 	default:
 		return unknownSettingsSection(section)
@@ -1020,6 +1047,62 @@ func alterSettingsConstant(ctx *ExecContext, ps *model.ProjectSettings, stmt *as
 
 	ctx.reportWrite(fmt.Sprintf("constant '%s' in configuration '%s'", stmt.ConstantId, targetConfig),
 		"Updated constant '%s' = '%s' in configuration '%s'", stmt.ConstantId, value, targetConfig)
+	return nil
+}
+
+// alterSettingsCustom sets or removes one custom runtime setting of a
+// configuration (Settings$CustomSetting), Studio Pro's Configuration ▸ Custom tab:
+// a Name/Value pair the runtime receives verbatim, such as
+// Kafka.BootstrapServers for entity change data capture (ako/mxcli#2947). A
+// setting is identified by its name, exactly as stored — the runtime matches
+// the name case-sensitively, so `kafka.bootstrapservers` is a different setting.
+// Without IN CONFIGURATION the first configuration is the target, as for a
+// constant override.
+func alterSettingsCustom(ctx *ExecContext, ps *model.ProjectSettings, stmt *ast.AlterSettingsStmt) error {
+	if ps.Configuration == nil {
+		return mdlerrors.NewNotFound("settings section", "configuration")
+	}
+	targetConfig := stmt.ConfigName
+	if targetConfig == "" {
+		if len(ps.Configuration.Configurations) == 0 {
+			return mdlerrors.NewValidation("no configurations found")
+		}
+		targetConfig = ps.Configuration.Configurations[0].Name
+	}
+	cfg, _, err := findConfigurationByName(ps, targetConfig)
+	if err != nil {
+		return err
+	}
+
+	idx := slices.IndexFunc(cfg.CustomSettings, func(c *model.CustomSetting) bool { return c.Name == stmt.CustomName })
+	if stmt.DropCustom {
+		if idx < 0 {
+			return mdlerrors.NewNotFoundMsg("custom setting", stmt.CustomName,
+				fmt.Sprintf("custom setting '%s' not found in configuration '%s'", stmt.CustomName, targetConfig))
+		}
+		// Non-nil even when it empties: nil would mean "not modelled" and the
+		// overlay would keep the stored list, undoing the drop.
+		cfg.CustomSettings = append([]*model.CustomSetting{}, slices.Delete(cfg.CustomSettings, idx, idx+1)...)
+		if err := ctx.Backend.UpdateProjectSettings(ps); err != nil {
+			return mdlerrors.NewBackend("update project settings", err)
+		}
+		ctx.reportWrite(fmt.Sprintf("custom setting '%s' in configuration '%s'", stmt.CustomName, targetConfig),
+			"Dropped custom setting '%s' from configuration '%s'", stmt.CustomName, targetConfig)
+		return nil
+	}
+
+	if idx >= 0 {
+		cfg.CustomSettings[idx].Value = stmt.Value
+	} else {
+		cs := &model.CustomSetting{Name: stmt.CustomName, Value: stmt.Value}
+		cs.TypeName = "Settings$CustomSetting"
+		cfg.CustomSettings = append(cfg.CustomSettings, cs)
+	}
+	if err := ctx.Backend.UpdateProjectSettings(ps); err != nil {
+		return mdlerrors.NewBackend("update project settings", err)
+	}
+	ctx.reportWrite(fmt.Sprintf("custom setting '%s' in configuration '%s'", stmt.CustomName, targetConfig),
+		"Updated custom setting '%s' = '%s' in configuration '%s'", stmt.CustomName, stmt.Value, targetConfig)
 	return nil
 }
 
@@ -1280,6 +1363,13 @@ func writeSettingsConfiguration(ctx *ExecContext, cfg *model.ServerConfiguration
 		}
 		fmt.Fprintf(ctx.Output, "alter settings constant %s value %s\n  in configuration %s;\n\n",
 			mdlQuoted(cv.ConstantId), value, mdlQuoted(cfg.Name))
+	}
+
+	// Custom runtime settings (ako/mxcli#2947), in stored order, as the
+	// statement that sets each one, so a described project replays them.
+	for _, c := range cfg.CustomSettings {
+		fmt.Fprintf(ctx.Output, "alter settings custom %s value %s\n  in configuration %s;\n\n",
+			mdlQuoted(c.Name), mdlQuoted(c.Value), mdlQuoted(cfg.Name))
 	}
 }
 

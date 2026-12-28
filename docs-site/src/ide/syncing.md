@@ -16,6 +16,7 @@ It is quiet when everything is already current.
 |-----------|------------------------------|-----------------------|
 | Skills | `.ai-context/skills/` and `.claude/skills/` | skill directories mxcli does not ship |
 | Lint rules | the bundled rules in `.claude/lint-rules/`, while each file is a version mxcli shipped | a bundled rule you edited; any rule file under another name — your own rules |
+| Commands | the bundled slash commands in `.claude/commands/` and `.opencode/commands/` (where that tool folder exists), while each file is a version mxcli shipped; a missing one is written | a bundled command you edited (reported on the first sync by a new mxcli; delete it to take the current version); any command under another name |
 | `CLAUDE.md`, `AGENTS.md` | the part between the `<!-- mxcli:begin … -->` and `<!-- mxcli:end -->` markers | everything outside the markers; a file that does not exist is not created |
 | Version stamp | `.ai-context/mxcli-tooling.json` | — |
 
@@ -95,7 +96,11 @@ guard is the bootstrap script, `.claude/bootstrap-mxcli.sh`, which a newer
 project it compares that binary's version with the stamp, and it does not link
 an older one — it downloads `MXCLI_TAG` instead. `MXCLI_TAG` defaults to the
 release of the mxcli that generated the script (`vX.Y.Z`), or `nightly` when that
-was a nightly or development build. A
+was a nightly or development build. Each nightly is also published under its
+dated tag (`nightly-YYYYMMDD-<sha>`, the version `mxcli --version` prints), and
+the most recent dated nightlies are kept, so `MXCLI_TAG` can pin or roll back
+to one of those; an older one is gone, and `MXCLI_TAG=nightly` fetches the
+current build. A
 `./mxcli` older than the stamp is replaced the same way, through a temporary
 file, so a `./mxcli` that is a symlink to the `PATH` binary never has the
 download written through it. If the download fails, the older `./mxcli` is

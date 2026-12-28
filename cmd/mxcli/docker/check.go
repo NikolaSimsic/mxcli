@@ -50,7 +50,10 @@ type CheckOptions struct {
 
 // The two labels a CE0463 of the stored project gets from the re-check.
 const (
-	staleCE0463Label      = "stale widget definition — `mxcli fix widgets` fixes it"
+	staleCE0463Label = "stale widget definition — `mxcli fix widgets` fixes it"
+	// resetCE0463Label is a CE0463 update-widgets clears by resetting values the
+	// project set: a property the widget hides, not a stale type (#2507).
+	resetCE0463Label      = "a value in a property the widget hides — update-widgets clears it by resetting"
 	persistingCE0463Label = "persists after update-widgets"
 )
 
@@ -190,6 +193,9 @@ func Check(opts CheckOptions) error {
 		}
 	}
 	if checkErr != nil {
+		if hint := nativeDependencyHint(checkOut.String() + "\n" + checkErrOut.String()); hint != "" {
+			return fmt.Errorf("project check failed: %w\n%s", checkErr, hint)
+		}
 		return fmt.Errorf("project check failed: %w", checkErr)
 	}
 
@@ -217,6 +223,12 @@ func recheckCE0463(w io.Writer, out *pathRewriter, mxPath, workMpr, projectPath 
 		len(stored), plural(len(stored), "error", "errors"))
 	fmt.Fprintln(w, "  `mx update-widgets` to tell stale widget definitions from other causes...")
 
+	// The copy's widget values before the resync, so the re-check can say
+	// which ones update-widgets resets (ako/mxcli#2507).
+	valuesBefore := widgetValues{}
+	if units, _, rerr := readAllUnits(workMpr); rerr == nil {
+		valuesBefore = widgetPropertyValues(units)
+	}
 	var uwOut bytes.Buffer
 	if err := updateWidgetsCmd(mxPath, workMpr, &uwOut, &uwOut); err != nil {
 		// Its output says why (mendixlabs/mxcli#1629: another patch version).
@@ -235,6 +247,15 @@ func recheckCE0463(w io.Writer, out *pathRewriter, mxPath, workMpr, projectPath 
 		return
 	}
 
+	var resets []widgetValueChange
+	if units, _, rerr := readAllUnits(workMpr); rerr == nil {
+		resets = widgetValueChanges(valuesBefore, widgetPropertyValues(units))
+	}
+	resetOn := map[string][]string{}
+	for _, c := range resets {
+		resetOn[c.Widget] = append(resetOn[c.Widget], strings.Join(c.Properties, ", "))
+	}
+
 	remaining := map[string]int{}
 	for _, l := range ce0463Lines(after.String()) {
 		remaining[l]++
@@ -247,23 +268,39 @@ func recheckCE0463(w io.Writer, out *pathRewriter, mxPath, workMpr, projectPath 
 		}
 		total[l]++
 	}
-	stale, persisting := 0, 0
+	// reset counts the CE0463s update-widgets cleared by resetting a value the
+	// project set; they are not stale definitions, and `fix widgets` is not
+	// their fix (ako/mxcli#2507).
+	stale, persisting, reset := 0, 0, 0
 	fmt.Fprintln(w, "CE0463 in the stored project:")
 	for _, l := range order {
 		n := total[l]
 		p := min(remaining[l], n)
 		s := n - p
-		stale += s
 		persisting += p
 		at := ce0463Location(l)
 		if s > 0 {
-			fmt.Fprintf(w, "  at %s%s: %s\n", at, countOf(s, n), staleCE0463Label)
+			if props := resetOn[ce0463WidgetName(at)]; len(props) > 0 {
+				reset += s
+				fmt.Fprintf(w, "  at %s%s: %s %s\n", at, countOf(s, n), resetCE0463Label, strings.Join(props, "; "))
+			} else {
+				stale += s
+				fmt.Fprintf(w, "  at %s%s: %s\n", at, countOf(s, n), staleCE0463Label)
+			}
 		}
 		if p > 0 {
 			fmt.Fprintf(w, "  at %s%s: %s\n", at, countOf(p, n), persistingCE0463Label)
 		}
 	}
+	if reset > 0 {
+		fmt.Fprintf(w, "%s not a stale widget definition: update-widgets clears %s by replacing the values\n",
+			plural(reset, "That one is", "Those are"), plural(reset, "it", "them"))
+		fmt.Fprintln(w, "  named above with the widget's defaults — properties its editorConfig hides for the values")
+		fmt.Fprintln(w, "  given. `fix widgets` would drop them from the project, and a script that sets them brings")
+		fmt.Fprintln(w, "  the error back. Leave them out of the script, or change the values that hide them.")
+	}
 	switch {
+	case stale == 0 && persisting == 0:
 	case persisting == 0 && stale == 1:
 		fmt.Fprintln(w, "It is a stale widget definition. This updates it in the project, as Studio Pro's")
 		fmt.Fprintln(w, "  \"Update all widgets\" does:")
@@ -382,11 +419,37 @@ func mxBinaryName() string {
 	return "mx"
 }
 
-func mxBinaryNames() []string {
-	if runtime.GOOS == "windows" {
+func mxBinaryNames() []string { return mxBinaryNamesOn(runtime.GOOS) }
+
+func mxBinaryNamesOn(goos string) []string {
+	if goos == "windows" {
 		return []string{"mx.exe", "mx"}
 	}
 	return []string{"mx"}
+}
+
+// mxBeside returns the mx that ships in the same directory as an mxbuild
+// binary — named mx, or after mxbuild's own suffix (mxbuild11.6.3 -> mx11.6.3)
+// — or "" when there is none.
+func mxBeside(mxbuildPath string) string {
+	if mxbuildPath == "" {
+		return ""
+	}
+	mxDir := filepath.Dir(mxbuildPath)
+	candidate := filepath.Join(mxDir, mxBinaryName())
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	suffix := strings.TrimPrefix(filepath.Base(mxbuildPath), "mxbuild")
+	if runtime.GOOS == "windows" {
+		candidate = filepath.Join(mxDir, "mx"+strings.TrimSuffix(suffix, ".exe")+".exe")
+	} else {
+		candidate = filepath.Join(mxDir, "mx"+suffix)
+	}
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return ""
 }
 
 // ResolveMx finds the mx executable.
@@ -402,27 +465,19 @@ func ResolveMxForVersion(mxbuildPath, preferredVersion string) (string, error) {
 		// Resolve mxbuild first to handle directory paths
 		resolvedMxBuild, err := resolveMxBuild(mxbuildPath, preferredVersion)
 		if err == nil {
-			// Look for mx in the same directory as mxbuild
-			mxDir := filepath.Dir(resolvedMxBuild)
-			candidate := filepath.Join(mxDir, mxBinaryName())
-			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate, nil
-			}
-
-			// Try deriving mx name from mxbuild name (e.g. mxbuild11.6.3 -> mx11.6.3)
-			mxbuildBase := filepath.Base(resolvedMxBuild)
-			suffix := strings.TrimPrefix(mxbuildBase, "mxbuild")
-			if runtime.GOOS == "windows" {
-				suffix = strings.TrimPrefix(mxbuildBase, "mxbuild")
-				suffix = strings.TrimSuffix(suffix, ".exe")
-				candidate = filepath.Join(mxDir, "mx"+suffix+".exe")
-			} else {
-				candidate = filepath.Join(mxDir, "mx"+suffix)
-			}
-			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-				return candidate, nil
+			if mx := mxBeside(resolvedMxBuild); mx != "" {
+				return mx, nil
 			}
 		}
+	}
+
+	// An installed or cached mx of exactly the requested version comes before an
+	// mx on PATH, which carries no version guarantee: PATH used to come first, so
+	// another version's mx there won over the project's own, and every caller
+	// that checks the version afterwards refused although the right mx was
+	// installed (ako/mxcli#2681). Without an exact one, PATH keeps its place.
+	if exact := localMxForVersion(preferredVersion); exact != "" {
+		return exact, nil
 	}
 
 	// Try PATH
@@ -521,18 +576,68 @@ func ResolveMxForNewProject(version string, progressWriter io.Writer) (string, e
 	return ResolveMx(mxbuildPath)
 }
 
-func CachedMxPath(version string) string {
+func CachedMxPath(version string) string { return cachedMxPathOn(runtime.GOOS, version) }
+
+// cachedMxPathOn is CachedMxPath for a host running goos. A binary built for
+// another OS does not count: on Windows the cache can hold a Linux mx (a CDN
+// download, kept for Docker builds or left by an older mxcli), and running it
+// failed with "executable file not found" (ako/mxcli#2800).
+func cachedMxPathOn(goos, version string) string {
 	cacheDir, err := MxBuildCacheDir(version)
 	if err != nil {
 		return ""
 	}
-	return cachedBinaryPath(cacheDir, mxBinaryNames())
+	for _, name := range mxBinaryNamesOn(goos) {
+		bin := filepath.Join(cacheDir, "modeler", name)
+		if info, err := os.Stat(bin); err == nil && !info.IsDir() && runsOn(bin, goos) {
+			return bin
+		}
+	}
+	return ""
 }
 
-func AnyCachedMxPath() string {
-	return anyCachedBinaryPath(mxBinaryNames())
+func AnyCachedMxPath() string { return anyCachedMxPathOn(runtime.GOOS) }
+
+// anyCachedMxPathOn is AnyCachedMxPath for a host running goos: the newest
+// cached mx that runs there, from a folder named as a version. A folder named
+// otherwise is not a cache entry — "11.12.4.linux-cdn" was the reporter's way
+// of setting a download aside, and it was still picked (ako/mxcli#2800).
+func anyCachedMxPathOn(goos string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	var matches []string
+	for _, name := range mxBinaryNamesOn(goos) {
+		found, _ := filepath.Glob(filepath.Join(home, ".mxcli", "mxbuild", "*", "modeler", name))
+		for _, p := range found {
+			if _, ok := parseVersionParts(versionFromPath(p)); ok && runsOn(p, goos) {
+				matches = append(matches, p)
+			}
+		}
+	}
+	return NewestVersionedPath(matches)
+}
+
+// runsOn reports whether the binary at path can run on goos, as far as its
+// format tells: an unrecognised format (a script wrapper) is given the benefit
+// of the doubt, as verifyRunsOn does.
+func runsOn(path, goos string) bool {
+	got := binaryOS(path)
+	return got == "" || got == goos
 }
 
 // LocalMxForVersion is localMxForVersion: an installed or cached mx of exactly
 // version, or "".
 func LocalMxForVersion(version string) string { return localMxForVersion(version) }
+
+// ce0463WidgetName is the widget name in a CE0463 location, the quoted part of
+// "Chess Board 'previewBoard'"; "" when there is none.
+func ce0463WidgetName(at string) string {
+	i := strings.Index(at, "'")
+	j := strings.LastIndex(at, "'")
+	if i < 0 || j <= i {
+		return ""
+	}
+	return at[i+1 : j]
+}

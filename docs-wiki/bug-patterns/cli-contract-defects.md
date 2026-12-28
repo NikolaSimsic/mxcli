@@ -93,6 +93,16 @@ from the command as documented. Reading that as a paraphrase cost an hour.
 prompt. Use the flag library's "was it set" test whenever an empty value must
 mean something other than not given.
 
+**A guard at one entry point is not a guard on the parser.** The parser returns
+zero statements *and* zero errors for input it cannot begin, so every caller
+must refuse non-blank input that built to nothing (#618). That check went into
+`check`, `exec` and `diff` one by one, and `-c` ran the empty program at exit 0
+for months (#3239). The REPL could not have the guard at all: it lived in
+`cmd/mxcli`'s `package main`, out of reach of `mdl/repl` (#3258). It now sits
+beside the parser as `visitor.UnparsableInput`. Fixing a silent no-op means
+grepping for every caller of `visitor.Build` / `BuildSession`, not the commands
+the report names, and putting the guard where all of them can reach it.
+
 **A framework hook is not "before anything".** Diagnostic session logging sat in
 cobra's `PersistentPreRun`, described as running before argument validation. It
 does not: `execute()` parses flags, answers `--help`/`--version`, then validates

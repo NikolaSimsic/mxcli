@@ -1,6 +1,6 @@
 ---
 title: Kafka event integration — consumed business events and change data capture
-status: proposed
+status: partial
 date: 2026-11-17
 related:
   - archive/PROPOSAL_business_events_support.md
@@ -43,8 +43,12 @@ BYOK constants but the model contract is the same):
   `businessevents.<channel>.<EventBrokerSpace>`, else the `ChannelName` constant.
   `<channel>` is the `ChannelName` UUID stored in the publisher's definition.
 - **One Kafka consumer per subscribed event**, group id
-  `<projectId>-<serviceName>-<eventName>` (normalised, lowercased; prefixed variants for
-  a space or a config-map prefix). Every subscription reads the whole channel topic and
+  `<projectId>-<space>-<serviceName>-<eventName>` (normalised, lowercased). **Measured**
+  against a running app (see "Measured against a running app" below), which corrects an
+  earlier reading of this as `<projectId>-<serviceName>-<eventName>` with the space only
+  as a "prefixed variant": the space is a segment of the id, between the project id and
+  the service name. Observed:
+  `7844f052-e1ef-4335-a833-4fe39c4b63a5-local-orderseventservice-orderplaceevent`. Every subscription reads the whole channel topic and
   filters on CloudEvent `type == eventName` (`shouldCallMicroFlow`), logging others as
   skipped. App instances share a group, so an event is handled once per app.
 - `enable.auto.commit=false`; `auto.offset.reset` earliest/latest from "subscribe from
@@ -59,11 +63,29 @@ from the module's constants and the contract's channel id. MDL needs no Kafka se
 for business events. (The constants are already authorable with
 `alter settings constant @BusinessEvents.ServerUrl …`.)
 
-**The module must be started, and nothing in the model says so.** The consumers are
-created by the Java action `BusinessEvents.StartupBusinessEvents`, called from the app's
-after-startup microflow, with `BusinessEvents.BSd_ShutdownSubscribers` as the
-before-shutdown counterpart. Nothing calls `BusinessEvents.ConsumeBusinessEvent`. In the
-fixture:
+**MxBuild starts the module; the app must NOT.** ~~The module must be started, and nothing
+in the model says so.~~ **Corrected 2026-11-25 (B1), measured on Mendix 11.16.1 with module
+3.12.1.** MxBuild writes a microflow `BusinessEvents.ASu_BusinessEvents` into the compiled
+model (`deployment/model/model.mdp`) that exists in neither the project nor the module
+package, and injects a call to it into the app's after-startup microflow. That generated
+microflow calls `ConsumeBusinessEvent` — which is what registers the consumers — and then
+`StartupBusinessEvents`. An OpenTelemetry trace of one boot shows the chain on one thread:
+
+```
+Microflow Fulfilment.ASU_Startup
+  Microflow BusinessEvents.ASu_BusinessEvents
+    Java action BusinessEvents.ConsumeBusinessEvent    (registers the consumers)
+    Java action BusinessEvents.StartupBusinessEvents   <- first start
+  Java action BusinessEvents.StartupBusinessEvents     <- the app's call, second start
+```
+
+So an explicit call is a **second** start. The fixture listing below predates this and shows
+the call; it is kept as the record of what was tried, not as the recipe. Which Mendix
+versions before 11.16.1 wire this in is not measured; on one that does not, the call is
+required.
+
+The before-shutdown counterpart is `BusinessEvents.BSd_ShutdownSubscribers`. In the
+fixture, as it was then:
 
 ```
 AfterStartupMicroflow:   'CdcPublish.ASu_StartBusinessEvents'
@@ -77,9 +99,33 @@ begin
 end;
 ```
 
-Both are authorable in MDL today, and the omission fails **silently**: the app boots, no
-consumer group is joined, no event arrives, and `mx check` is clean. Hence the startup
-check rule in §5.1. (This answers §9.5.)
+Both are authorable in MDL today. The claim that followed — that omitting the call fails
+silently, hence the §5.1 startup rule — **was wrong on 11.16.1**: MxBuild supplies the call,
+and the rule built on it warned on correctly wired apps. §5.1's rule is now the inverse.
+(This answers §9.5.)
+
+**What the startup action actually does, read from the shipped module**
+(`BusinessEvents_3.12.1.mpk`, which is in this repo — no running app needed):
+
+- `StartupBusinessEvents.java` calls `StartupService.INSTANCE.init(...)` and then logs
+  **two** lines: `Business events started successfully`, and the module-running-mode line
+  (`… is using the Space constant with value:"…" to resolve topics.`, from
+  `ConfigurationProvider.getModuleRunningMode`). So **one execution logs the pair**, and
+  the pair appearing twice per boot means the action ran twice — not that the module
+  started itself. It cannot: those strings exist only in the action's user code and that
+  helper, and the jar's `META-INF/services` holds only Kafka's `ConfigProvider` and
+  SLF4J's provider, i.e. no Mendix auto-start hook.
+- `StartupService.init` initialises `EventRateMetricsService`, `LogCollectorService` and
+  `HeartbeatService` — and **not** consumer subscriptions. So "events still flow with the
+  call removed" would NOT show the call is unnecessary: metrics, the summary log and the
+  heartbeat would stop silently while publishing and consuming carried on. Any test of
+  whether the call is needed has to look at those, not at event flow.
+- **Call it once.** `HeartbeatService.init` creates a new `ScheduledExecutorService`,
+  assigns it to the static `pulseThread` and schedules a fixed-rate task, with no
+  shutdown of a pool already there. A second call therefore leaks the first pool and
+  leaves two heartbeat schedules running, of which `ShutdownBusinessEvents` can stop only
+  the last. (DuckGraphLake's own guide notes that a running app's heartbeats land in the
+  Kafka fixture, so a doubled heartbeat is visible there.)
 
 **Topic naming, and a dev-loop shortcut.** With no Event Broker config map the topic is
 `businessevents.<channel id>.<EventBrokerSpace>`, where `<channel id>` is the 32-hex
@@ -87,6 +133,56 @@ check rule in §5.1. (This answers §9.5.)
 constant instead routes *every* message of the app to that one topic — simpler against a
 local broker, at the cost of one table for all messages. Either way mxcli cannot read a
 publisher's channel id today; see §5.4.
+
+## 1a. Measured against a running app
+
+Everything in §3–§5 was read off fixtures. This section is the one part that was
+observed end to end: `ako/TestApp` at `619864b` (the commit the §2 fixtures came from),
+Mendix 11.16.1, booted with `mxcli run --local --db-type hsqldb` against a
+DuckGraphLake broker on 127.0.0.1:9092, with `BusinessEvents.ServerUrl` and
+`BusinessEvents.EventBrokerSpace=local` supplied through `mxcli constant set`. One
+Customer and one Order were created and committed by a microflow, and the rows arrived
+in the lake. Both halves of the module ran: the CDC publisher and the business event
+consumer.
+
+**The topic's second segment is the CDC document's `AppName`, not the module name.**
+The runtime published to `cdc.TestApp.Customer.1.local` and `cdc.TestApp.Order.1.local`
+for entities in module `CdcPublish`. §5.2's template was right and `describe`'s computed
+topic matches the runtime exactly; what this corrects is a *fixture producer* that had
+used the module name and so produced to `cdc.CdcPublish.*`. Only a runtime can settle
+this: a hand-built producer reproduces whatever its author believed.
+
+**The envelope matches the fixture's** in every comparable field — `op`, `connector`
+(`mendix_event_broker_cdc`), `version` (`11.16.1`), `snapshot`, `sequence`, Decimal at
+scale 8, an association as an array of object ids, and no `id` property beyond the object
+id itself (§5.2's claim). `tx_id` is a UUID per transaction, not a synthetic label.
+
+**Object-id type codes are not a tidy sequence.** Observed `Order` id
+`281474976710839` (type code **1**) and `Customer` id `16888498602639508` (type code
+**60**) — adjacent entities in one module, codes 1 and 60. They are distinct per entity,
+which is what a consumer needs to resolve an association's target, but anything that
+assumes small or contiguous codes is wrong. A fixture using plain small integers makes
+every entity share code 0, and DuckGraphLake then resolves an association to the wrong
+entity.
+
+**CDC works on HSQLDB.** The publisher logs
+`SystemPropertyManager.supportsUpdate is false; snapshot overlap protection is degraded`
+and publishes normally; it needs no PostgreSQL for a dev loop. The snapshot decision is
+remembered per revision — `2 entities to snapshot` on a first boot against an empty
+database, `skipping 2 unchanged` on the next — so a snapshot missed because the data was
+created before the app first ran is not re-sent (DuckGraphLake's `help cdc` says the
+same).
+
+**The business event channel id reaches the broker as the topic.** The consumer
+subscribed to `businessevents.f2477dc90f714d69bb12df0df1ee9cce.local`, where the 32-hex
+id is what `list business events` and `export contract` report for the publisher. §1's
+topic rule is therefore measured, not inferred.
+
+**Driving it headlessly:** the app's demo-user picker cannot be clicked by Playwright
+(the container is transformed; the click is refused as off-viewport and a dispatched DOM
+click does not take), so the data was created by authoring a seed microflow and a no-auth
+published REST service **with mxcli**, restarting, and POSTing to it. For a login,
+`create_admin_user` on the m2ee admin port works. Mendix 11.16.1 needs **JDK 25**.
 
 ## 2. Fixtures
 
@@ -347,7 +443,8 @@ $$
 | entity shape | entity is persistent, `extends BusinessEvents.ConsumedBusinessEvent`, and has an attribute of the mapped type for each payload property |
 | handler shape | microflow has exactly one parameter, of the consumed entity |
 | module present | the `BusinessEvents` marketplace module is in the project |
-| module started | `BusinessEvents.StartupBusinessEvents` is reachable from the configured after-startup microflow (§1) — without it the app consumes nothing, silently, and every other check passes |
+| module started | **Inverted 2026-11-25 (B1).** The app must NOT call `BusinessEvents.StartupBusinessEvents`: from Mendix 11.16.1 MxBuild starts the module itself (§1), so an explicit call is a second start that leaks `HeartbeatService`'s thread pool and leaves two heartbeat schedules running. Warns when a call is present, on 11.16.1+ only — below it the call is required and the rule is silent. Nothing is said about a MISSING after-startup microflow: MxBuild injects into whichever one the app configures, and whether it supplies one when there is none is unmeasured |
+| broker configured | `BusinessEvents.ServerUrl` is non-blank, and at least one of `BusinessEvents.ChannelName` / `BusinessEvents.EventBrokerSpace` is set. **Measured**: with either missing the app does not merely consume nothing, it **fails to boot** — `StartupBusinessEvents` throws in the after-startup action and the runtime shuts down (`Resolved value for constant: BusinessEvents.ServerUrl was not found or blank`, then `Constant BusinessEvents.ChannelName or BusinessEvents.EventBrokerSpace should be set`). Both are per-environment values, so the rule is a warning on an empty *default* rather than an error: `mxcli constant set` or `--constant` supplies them for a dev run |
 
 ### 5.2 CDC service (part C)
 
@@ -528,6 +625,13 @@ reproduces the `business events service should have definitions` exception (§6)
 
 ## 6. Measured `mx check` behaviour (mxbuild 11.16.1)
 
+**An absent baseline crashes mxbuild rather than reporting CE1585.** Measured while
+building part C: a document whose `Baseline` is omitted entirely makes `mx check` exit 1
+with `System.AggregateException: ... The given key '<guid>' was not present in the
+dictionary.` CE1585 is what an *inconsistent* baseline reports; a *missing* one is not
+handled. This matters for the control in §8 — the test asserts a non-zero exit and the
+dictionary message, not CE1585.
+
 On a copy of the fixture project; each variant mutates one unit's BSON. Control: the
 unmodified copy → **0 errors**.
 
@@ -557,6 +661,54 @@ entities from `testapp-describe.mdl`), mutate with a few lines of Go over
 |---|---|---|
 | A1 consumer describe/list | `mdl/executor/cmd_businessevents.go` | fix the lossy describe first; it is a data-loss bug on round-trip (ako/mxcli#2381). Also surface the publisher's channel id (§5.4) |
 | A2 CDC read | new `mdl/backend/modelsdk/cdc_read.go`, `mdl/backend/service.go` (interface), mock, `mdl/executor/cmd_cdc.go`, catalog builder + tables, registry | gen types exist; add the 4 missing properties (§4) first so reads see them |
+
+**Done so far:** A1 (consumer describe/list, channel id), B1–B3 and E1 are merged.
+C1–C3 are implemented: `create [or modify] / drop change data capture service`, the live
+side authored and the baseline computed from the domain model's GUIDs, with the version
+policy below. The strongest check available says the writer is right: `create or modify`
+over **Studio Pro's own** `OrdersCDCService` reports **Unchanged**, so mxcli's rebuild is
+byte-identical to Studio Pro's after normalisation — GUIDs, property sets, both list
+markers and the cross-pointers included. An MDL-authored service also passes `mx check`
+with 0 errors, and the control (baseline omitted) fails it.
+
+Two shapes that only a document could have told us: the live and baseline sides use
+**different list markers** (live 3, baseline 2), and the service carries `Excluded` even
+at its default — the shape test caught the second rather than a reviewer.
+A2 is complete. `LIST` / `DESCRIBE` landed first (the gen properties they needed
+in ako/mxcli#2395), and the catalog now carries the rest:
+`change_data_capture_services`, `change_data_capture_sources` and `expose` edges
+from a service to the entity, attributes and associations it publishes, at
+schema 52.
+
+The edges are the part that mattered. A CDC service is an **exit** from the
+model — nothing in the app calls it — so before them an entity tracked only by
+CDC had no inbound edge at all: `refs` said "no references", `impact` agreed,
+and QUAL004 advised removing it. Dropping or renaming that entity ends or moves
+a Kafka topic, and a major bump starts a new one, which downstream is a new
+table with no history.
+
+The sources table carries the **topic** per source, which is also why
+`cdcTopic` moved to `model.ChangeDataCaptureService.Topic`: it is assembled from
+the service's `AppName`, the source's `ExposedName` and the **baseline's** major
+for that source — three properties in two halves of the document — and a second
+copy of that formula in the builder would have been a copy that drifts. The
+per-source major is load-bearing: two sources of one service can be on
+different majors, which a single service-level version would have got wrong.
+
+B4 is implemented: the seven rules of §5.1 as `MDL-BE01`..`MDL-BE07`, errors for the
+five a statement decides and warnings for the two that are per-environment project
+configuration. BE03's attribute half warns because mxbuild does not validate the
+contract-to-entity mapping at all, so a mismatch is a runtime fact; it judges the
+encoding against a SET of acceptable attribute types, since an enumeration travels
+as its key. All of C is implemented (above); D is untouched.
+
+Measured while implementing A2, and worth keeping: the storage layer refuses the
+document outright below 11.10 and names the properties and their versions
+(`Baseline` 11.10.0+, `ServiceName` 11.8.0+, `EntityChangeSource.ExposedName` and
+`.Properties` 11.9.0+), so §5.2's version gate needs no separate check — it is
+already enforced where it matters. And the topic template computed from the model
+reproduces the two values this document records from Studio Pro's editor exactly:
+`cdc.TestApp.Order.1.{space}` and `cdc.TestApp.Customer.1.{space}`.
 | B1 grammar/AST | `MDLParser.g4` (`Contract`/`ContractFile`/`ContractFrom` keys, `DOLLAR_STRING` as a property value, `consume` body item), `ast_businessevents.go`, `visitor_businessevents.go` | |
 | B2 AsyncAPI renderer | new `mdl/businessevents/asyncapi.go` | golden test = `asyncapi-OrdersEventService.yaml`, byte-for-byte |
 | B3 write | `mdl/backend/modelsdk/business_event_write.go` | `Definition` null, `Document`, subscribe ops; identity carry by message name |
@@ -608,7 +760,10 @@ so CDC over `--mcp` is likely feasible as a follow-up — it needs a live Studio
   proves the test detects the defect).
 - **Runtime (optional, Linux):** with a local Kafka-compatible broker (§9), produce an
   event with the module's CloudEvents headers and assert the handler microflow ran — the
-  only test that proves an authored consumer actually consumes.
+  only test that proves an authored consumer actually consumes. **The CDC half of this is
+  done** (§1a): a running app published real change events to the broker, which is what
+  corrected the topic's second segment. The consumer half — injecting an event and
+  asserting the handler ran — is still open.
 
 ## 9. Needs Studio Pro later (not blocking)
 
@@ -623,13 +778,42 @@ Mendix app and no Studio Pro**. That gives §8 a runtime check and retires item 
 It does **not** retire items 1–4: those are about what Studio Pro *writes*, which only a
 Studio Pro export can settle.
 
-1. AsyncAPI rendering of Integer, Decimal, Boolean, String, DateTime and Enumeration
-   payload fields: add one attribute of each to `OrdersEventService`, export, diff
-   against the generator. Until then the renderer refuses those types for
-   `ContractFrom` (`Contract` / `ContractFile` are unaffected).
+1. ~~AsyncAPI rendering of Integer, Decimal, Boolean, String, DateTime and Enumeration
+   payload fields.~~ **Answered for the six types a business event may carry — no Studio
+   Pro export needed.** `Mendix.Modeler.BusinessEvents.dll` IS the generator, and its
+   string heap holds every literal of the export plus exactly four JSON Schema type
+   values and four formats, with nothing else: `boolean`, `number`, `integer`, `string`,
+   `int32`, `int64`, `binary`, `date-time`. So the generator cannot emit anything outside
+   that set. Mendix's published REST JSON-schema reference gives the same four pairings
+   (Long/int64, Integer/int32, Date and time/date-time, Decimal/number) for a different
+   feature, and a contract carrying string, date and decimal fields was measured
+   round-tripping on 11.16.1. Implemented in `asyncAPIType`.
+
+   **The other four are not a gap in mxcli.** Mendix documents AutoNumber, Binary and
+   Hashed string as *unsupported* for a business event attribute ("Attribute Types",
+   Business Events configuration), so there is no encoding to find. Enumeration is
+   supported from Studio Pro 10.0, but "the enumeration items are stored in the exported
+   AsyncAPI document" and a message attribute carries only a name, a type and a length —
+   there is no enumeration for the renderer to take the items from. Rendering it as a
+   bare `string` would drop them silently, which is the one failure refusing was there to
+   prevent, so both cases stay refused with their real reason. Adding Enumeration needs
+   the item encoding **and** a model field naming the enumeration.
+
+   A first attempt mapped all ten by elimination — "eight literals, ten types, nothing
+   left over". That argument was wrong: `binary` is in the heap and unreachable for a
+   business event attribute, which is what checking the weakest step caught.
 2. CDC version policy (§5.2): add, rename and remove a property in Studio Pro, accept,
    and record the versions it picks.
-3. CDC `Type` for Integer/Boolean/DateTime/Enumeration/Binary/AutoNumber/HashString.
+3. ~~CDC `Type` for Integer/Boolean/DateTime/Enumeration/Binary/AutoNumber/HashString.~~
+   **Answered — no Studio Pro export needed.** mxbuild ships Studio Pro's CDC editor as
+   readable JavaScript (`modeler/ide-client/change-data-capture-editor/editor.js`) and it
+   carries the mapping as an explicit switch on the attribute type's `$Type`:
+   Binary/Boolean/DateTime/Decimal to themselves, Enumeration to `Enumeration`, Integer to
+   `Int32`, Long and AutoNumber to `Int64`, String and HashedString to `String`, an
+   association to `ArrayOfInt64`. Those ten cases are every Mendix attribute type, so the
+   editor's `default: throw` is unreachable for a valid model and the mapping is total.
+   mxcli's own `Date` spelling stores as `DateTimeAttributeType` ("Mendix has no date-only
+   type"), so it is a `DateTime` too. Implemented in `cdcTypeForAttribute`.
 4. Whether Studio Pro (not just mxbuild) opens a document with the pointers present but
    pointing at mxcli-minted baseline `$ID`s — expected yes; confirm once.
 5. ~~What registers the subscriptions at startup.~~ **Answered — see §1.**

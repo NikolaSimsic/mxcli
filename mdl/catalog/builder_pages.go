@@ -22,9 +22,9 @@ func (b *Builder) buildPages() error {
 
 	pageStmt, err := b.tx.Prepare(`
 		INSERT INTO pages_data (Id, Name, QualifiedName, ModuleName, Folder, Title, URL, LayoutRef,
-			Description, ParameterCount, WidgetCount, Excluded, Class, Style, DynamicClasses,
+			Description, ParameterCount, WidgetCount, Excluded, MarkAsUsed, Class, Style, DynamicClasses,
 			ProjectId, SnapshotId)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -32,19 +32,27 @@ func (b *Builder) buildPages() error {
 	defer pageStmt.Close()
 
 	// Prepare widget statement only in full mode
-	var widgetStmt *Stmt
+	var widgetStmt, objectStmt, actionStmt *Stmt
 	if b.fullMode {
 		widgetStmt, err = b.tx.Prepare(`
 			INSERT INTO widgets_data (Id, Name, WidgetType, ContainerId, ContainerQualifiedName, ContainerType,
 				ModuleName, Folder, EntityRef, AttributeRef, MicroflowRef, NanoflowRef, PageRef, SnippetRef, Description,
 				ParentWidgetId, Depth, Class, Style, DynamicClasses, ActionType, HasConfirmation, Caption, Tooltip,
-				ProjectId, SnapshotId)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				AlternativeText, ImageSource, Properties, ObjectId, Slot, ProjectId, SnapshotId)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
 		}
 		defer widgetStmt.Close()
+		if objectStmt, err = b.prepareWidgetObjectStmt(); err != nil {
+			return err
+		}
+		defer objectStmt.Close()
+		if actionStmt, err = b.prepareWidgetActionStmt(); err != nil {
+			return err
+		}
+		defer actionStmt.Close()
 	}
 
 	projectID, snapshotID := b.snapshotMeta()
@@ -99,6 +107,7 @@ func (b *Builder) buildPages() error {
 			len(pg.Parameters),
 			widgetCnt,
 			pg.Excluded,
+			pg.MarkAsUsed, // ako/mxcli#2241
 			class, style, dynamicClasses,
 			projectID, snapshotID,
 		)
@@ -129,12 +138,20 @@ func (b *Builder) buildPages() error {
 					w.ParentID, w.Depth, w.Class, w.Style, w.DynamicClasses,
 					w.ActionType, w.HasConfirmation,
 					pickTranslation(w.CaptionTexts, b.defaultLanguage()), pickTranslation(w.TooltipTexts, b.defaultLanguage()),
+					pickTranslation(w.AlternativeTexts, b.defaultLanguage()), w.ImageSource,
+					widgetPropertiesJSON(w.Props, w.PropTexts, b.defaultLanguage()), w.ObjectID, w.Slot,
 					projectID, snapshotID,
 				); err != nil {
 					return fmt.Errorf("insert widget %s for page %s: %w", w.Name, qualifiedName, err)
 				}
 				widgetCount++
 				b.collectWidgetExtraRefs("PAGE", qualifiedName, moduleName, w)
+				if err := b.insertWidgetObjects(objectStmt, w, string(pg.ID), qualifiedName, "PAGE", moduleName, projectID, snapshotID); err != nil {
+					return err
+				}
+				if err := b.insertWidgetActions(actionStmt, w, string(pg.ID), qualifiedName, "PAGE", moduleName, projectID, snapshotID); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -168,19 +185,27 @@ func (b *Builder) buildSnippets() error {
 	// Snippet widgets feed the same widgets_data table as page widgets (full mode
 	// only), with ContainerType=SNIPPET, so the refs projection in buildReferences
 	// emits snippet → entity/microflow/nanoflow edges automatically.
-	var widgetStmt *Stmt
+	var widgetStmt, objectStmt, actionStmt *Stmt
 	if b.fullMode {
 		widgetStmt, err = b.tx.Prepare(`
 			INSERT INTO widgets_data (Id, Name, WidgetType, ContainerId, ContainerQualifiedName, ContainerType,
 				ModuleName, Folder, EntityRef, AttributeRef, MicroflowRef, NanoflowRef, PageRef, SnippetRef, Description,
 				ParentWidgetId, Depth, Class, Style, DynamicClasses, ActionType, HasConfirmation, Caption, Tooltip,
-				ProjectId, SnapshotId)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				AlternativeText, ImageSource, Properties, ObjectId, Slot, ProjectId, SnapshotId)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
 		}
 		defer widgetStmt.Close()
+		if objectStmt, err = b.prepareWidgetObjectStmt(); err != nil {
+			return err
+		}
+		defer objectStmt.Close()
+		if actionStmt, err = b.prepareWidgetActionStmt(); err != nil {
+			return err
+		}
+		defer actionStmt.Close()
 	}
 
 	projectID, snapshotID := b.snapshotMeta()
@@ -230,12 +255,20 @@ func (b *Builder) buildSnippets() error {
 					w.ParentID, w.Depth, w.Class, w.Style, w.DynamicClasses,
 					w.ActionType, w.HasConfirmation,
 					pickTranslation(w.CaptionTexts, b.defaultLanguage()), pickTranslation(w.TooltipTexts, b.defaultLanguage()),
+					pickTranslation(w.AlternativeTexts, b.defaultLanguage()), w.ImageSource,
+					widgetPropertiesJSON(w.Props, w.PropTexts, b.defaultLanguage()), w.ObjectID, w.Slot,
 					projectID, snapshotID,
 				); err != nil {
 					return fmt.Errorf("insert widget %s for snippet %s: %w", w.Name, qualifiedName, err)
 				}
 				widgetCount++
 				b.collectWidgetExtraRefs("SNIPPET", qualifiedName, moduleName, w)
+				if err := b.insertWidgetObjects(objectStmt, w, string(sn.ID), qualifiedName, "SNIPPET", moduleName, projectID, snapshotID); err != nil {
+					return err
+				}
+				if err := b.insertWidgetActions(actionStmt, w, string(sn.ID), qualifiedName, "SNIPPET", moduleName, projectID, snapshotID); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -365,6 +398,29 @@ type rawWidgetInfo struct {
 	// default language, picked at insert time as pages.Title is.
 	CaptionTexts map[string]string
 	TooltipTexts map[string]string
+
+	// AlternativeTexts is an image's alternative text, language code → text,
+	// and ImageSource how it is shown: the Image widget's datasource ("image",
+	// "imageUrl", "icon"), "background" when it is a background image (no
+	// <img> is drawn), "static" or "dynamic" for the older image viewers, ""
+	// for any other widget. A11Y001 reads both.
+	AlternativeTexts map[string]string
+	ImageSource      string
+
+	// Props and PropTexts are a pluggable widget's settings by property key,
+	// and Objects its object-list items (ako/mxcli#2725, #2633); see
+	// builder_widget_properties.go. ObjectID and Slot place a widget that sits
+	// in a pluggable widget's property: the object-list item ("" directly on
+	// the widget) and the property's key.
+	Props     map[string]string
+	PropTexts map[string]map[string]string
+	Objects   []rawWidgetObject
+	ObjectID  string
+	Slot      string
+
+	// Actions is every microflow and nanoflow the widget calls with the event
+	// or property that calls it (ako/mxcli#3280); see builder_widget_actions.go.
+	Actions []rawWidgetAction
 }
 
 // widgetTexts reads a widget's own caption and tooltip. Measured on
@@ -375,41 +431,91 @@ type rawWidgetInfo struct {
 // LabelTemplate and a dynamic text's Content are not its caption; they reach a
 // rule through strings().widget_id.
 func widgetTexts(w map[string]any) (caption, tooltip map[string]string) {
-	text := func(v any) map[string]string {
-		m, ok := v.(map[string]any)
-		if !ok {
-			return nil
-		}
-		if extractString(m["$Type"]) == "Forms$ClientTemplate" {
-			if m, ok = m["Template"].(map[string]any); !ok {
-				return nil
-			}
-		}
-		if extractString(m["$Type"]) != "Texts$Text" {
-			return nil
-		}
-		var out map[string]string
-		for _, it := range getBsonArrayElements(m["Items"]) {
-			tr, ok := it.(map[string]any)
-			if !ok {
-				continue
-			}
-			lang, txt := extractString(tr["LanguageCode"]), extractString(tr["Text"])
-			if lang == "" || txt == "" {
-				continue
-			}
-			if out == nil {
-				out = map[string]string{}
-			}
-			out[lang] = txt
-		}
-		return out
-	}
+	text := textTranslations
 	caption = text(w["CaptionTemplate"])
 	if caption == nil {
 		caption = text(w["Caption"])
 	}
 	return caption, text(w["Tooltip"])
+}
+
+// textTranslations reads a Texts$Text, or a Forms$ClientTemplate around one,
+// as language code → text; nil when it has no non-empty translation.
+func textTranslations(v any) map[string]string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if extractString(m["$Type"]) == "Forms$ClientTemplate" {
+		if m, ok = m["Template"].(map[string]any); !ok {
+			return nil
+		}
+	}
+	if extractString(m["$Type"]) != "Texts$Text" {
+		return nil
+	}
+	var out map[string]string
+	for _, it := range getBsonArrayElements(m["Items"]) {
+		tr, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		lang, txt := extractString(tr["LanguageCode"]), extractString(tr["Text"])
+		if lang == "" || txt == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[lang] = txt
+	}
+	return out
+}
+
+// imageWidgetID is the Image pluggable widget's id.
+const imageWidgetID = "com.mendix.widget.web.image.Image"
+
+// widgetImage reads an image's alternative text and how it is shown. The Image
+// widget keeps both as pluggable properties, found by key through each value's
+// TypePointer to Type.ObjectType.PropertyTypes (measured on PedApp); the older
+// viewers keep AlternativeText as a property of their own.
+func widgetImage(w map[string]any) (alt map[string]string, source string) {
+	switch extractString(w["$Type"]) {
+	case "Forms$StaticImageViewer":
+		return textTranslations(w["AlternativeText"]), "static"
+	case "Forms$DynamicImageViewer":
+		return textTranslations(w["AlternativeText"]), "dynamic"
+	case "CustomWidgets$CustomWidget":
+	default:
+		return nil, ""
+	}
+	typ, _ := w["Type"].(map[string]any)
+	if typ == nil || extractString(typ["WidgetId"]) != imageWidgetID {
+		return nil, ""
+	}
+	keys := map[string]string{} // property type id → key
+	if ot, ok := typ["ObjectType"].(map[string]any); ok {
+		for _, pt := range getBsonArrayElements(ot["PropertyTypes"]) {
+			if m, ok := pt.(map[string]any); ok {
+				keys[extractBsonID(m["$ID"])] = extractString(m["PropertyKey"])
+			}
+		}
+	}
+	values := map[string]map[string]any{}
+	if obj, ok := w["Object"].(map[string]any); ok {
+		for _, p := range getBsonArrayElements(obj["Properties"]) {
+			if m, ok := p.(map[string]any); ok {
+				if v, ok := m["Value"].(map[string]any); ok {
+					values[keys[extractBsonID(m["TypePointer"])]] = v
+				}
+			}
+		}
+	}
+	source = extractString(values["datasource"]["PrimitiveValue"])
+	if extractString(values["isBackgroundImage"]["PrimitiveValue"]) == "true" {
+		source = "background"
+	}
+	return textTranslations(values["alternativeText"]["TextTemplate"]), source
 }
 
 // widgetPrimaryAction returns the $Type of a widget's primary action and whether
@@ -459,6 +565,9 @@ var widgetChildKeys = map[string]bool{
 	// alphabetical accident. Each template is indexed as a container in its own
 	// right instead (see extractWidgetsRecursive). Issue #940.
 	"Templates": true,
+	// A template grid's content (Forms$TemplateGridContents); walked as
+	// children by walkWidget (ako/mxcli#2799).
+	"Contents": true,
 }
 
 // widgetOwnRefs is every entity, microflow, nanoflow and page a widget names in
@@ -685,7 +794,17 @@ func walkWidget(w map[string]any, parentID string, depth int) []rawWidgetInfo {
 	widget.Class, widget.Style, widget.DynamicClasses = widgetAppearance(w)
 	widget.ActionType, widget.HasConfirmation = widgetPrimaryAction(w)
 	widget.CaptionTexts, widget.TooltipTexts = widgetTexts(w)
+	widget.AlternativeTexts, widget.ImageSource = widgetImage(w)
 	widget.ParentID, widget.Depth = parentID, depth
+
+	pluggableObject, isPluggable := w["Object"].(map[string]any)
+	var propTypes map[string]widgetPropType
+	if isPluggable {
+		propTypes = widgetPropTypes(w)
+		widget.Props, widget.PropTexts = readWidgetProperties(pluggableObject, propTypes)
+		widget.Objects = walkWidgetObjects(pluggableObject, propTypes, "")
+	}
+	widget.Actions = scanWidgetActions(w, propTypes)
 
 	// Index user-authored containers, but skip the synthetic
 	// "conditionalVisibilityWidget*" wrapper that mxcli / Studio Pro insert as a
@@ -741,6 +860,20 @@ func walkWidget(w map[string]any, parentID string, depth int) []rawWidgetInfo {
 		}
 	}
 
+	// A legacy grid's control-bar buttons are named widgets `alter page`
+	// addresses; their list is STORED as `NewButtons` (the storage name of
+	// Forms$GridControlBar.Items), so `show widgets` listed none of them
+	// (ako/mxcli#2382).
+	if cb, ok := w["ControlBar"].(map[string]any); ok {
+		for _, key := range []string{"NewButtons", "Items"} {
+			for _, b := range getBsonArrayElements(cb[key]) {
+				if bMap, ok := b.(map[string]any); ok {
+					result = append(result, walkWidget(bMap, childParent, childDepth)...)
+				}
+			}
+		}
+	}
+
 	// Handle DataView/ListView footer widgets
 	footerWidgets := getBsonArrayElements(w["FooterWidgets"])
 	for _, fw := range footerWidgets {
@@ -763,8 +896,8 @@ func walkWidget(w map[string]any, parentID string, depth int) []rawWidgetInfo {
 	}
 
 	// Handle CustomWidget nested widgets in properties — both kinds of container.
-	if obj, ok := w["Object"].(map[string]any); ok {
-		result = append(result, widgetsInPropertyBag(obj, childParent, childDepth)...)
+	if isPluggable {
+		result = append(result, widgetsInPropertyBag(pluggableObject, propTypes, "", childParent, childDepth)...)
 	}
 
 	// Handle NavigationList items
@@ -796,6 +929,12 @@ func walkWidget(w map[string]any, parentID string, depth int) []rawWidgetInfo {
 				parts = append(parts, region)
 			}
 		}
+	}
+	// A template grid keeps its content in a Forms$TemplateGridContents part.
+	// Unwalked, every widget inside was absent from the index, and so were the
+	// page's refs to what those widgets call (ako/mxcli#2799).
+	if contents, ok := w["Contents"].(map[string]any); ok {
+		parts = append(parts, contents)
 	}
 	for _, part := range parts {
 		for _, pw := range partWidgets(part, "Widgets", "Widget") {
@@ -851,7 +990,12 @@ func partWidgets(m map[string]any, listKey, singleKey string) []map[string]any {
 // parentID and depth belong to the pluggable widget's children: a property and
 // an object-list item are not widgets, so a widget in a column is parented to
 // the grid.
-func widgetsInPropertyBag(bag map[string]any, parentID string, depth int) []rawWidgetInfo {
+//
+// A widget placed directly in a property — not one nested deeper inside it —
+// records the object-list item it is in (objectID, "" for the widget's own
+// bag) and the property's key as its slot, so a rule can tell a column's
+// filter from its content (ako/mxcli#2633).
+func widgetsInPropertyBag(bag map[string]any, types map[string]widgetPropType, objectID, parentID string, depth int) []rawWidgetInfo {
 	var result []rawWidgetInfo
 	for _, prop := range getBsonArrayElements(bag["Properties"]) {
 		propMap, ok := prop.(map[string]any)
@@ -862,14 +1006,23 @@ func widgetsInPropertyBag(bag map[string]any, parentID string, depth int) []rawW
 		if !ok {
 			continue
 		}
+		slot := types[extractBsonID(propMap["TypePointer"])].Key
 		for _, pw := range getBsonArrayElements(value["Widgets"]) {
 			if pwMap, ok := pw.(map[string]any); ok {
-				result = append(result, walkWidget(pwMap, parentID, depth)...)
+				rows := walkWidget(pwMap, parentID, depth)
+				for i := range rows {
+					// A wrapper the walk skips is transparent, so its children
+					// are in the slot too; they share the slot's parent.
+					if rows[i].ParentID == parentID {
+						rows[i].ObjectID, rows[i].Slot = objectID, slot
+					}
+				}
+				result = append(result, rows...)
 			}
 		}
 		for _, obj := range getBsonArrayElements(value["Objects"]) {
 			if objMap, ok := obj.(map[string]any); ok {
-				result = append(result, widgetsInPropertyBag(objMap, parentID, depth)...)
+				result = append(result, widgetsInPropertyBag(objMap, types, extractBsonID(objMap["$ID"]), parentID, depth)...)
 			}
 		}
 	}
@@ -1057,19 +1210,27 @@ func (b *Builder) buildLayouts() error {
 	// ContainerType=LAYOUT (full mode only). Without them a "no inline styles"
 	// rule passed the styling that reaches every page on the layout, and a
 	// microflow only a layout's button calls had no caller (ako/mxcli#1302).
-	var widgetStmt *Stmt
+	var widgetStmt, objectStmt, actionStmt *Stmt
 	if b.fullMode {
 		widgetStmt, err = b.tx.Prepare(`
 			INSERT INTO widgets_data (Id, Name, WidgetType, ContainerId, ContainerQualifiedName, ContainerType,
 				ModuleName, Folder, EntityRef, AttributeRef, MicroflowRef, NanoflowRef, PageRef, SnippetRef, Description,
 				ParentWidgetId, Depth, Class, Style, DynamicClasses, ActionType, HasConfirmation, Caption, Tooltip,
-				ProjectId, SnapshotId)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				AlternativeText, ImageSource, Properties, ObjectId, Slot, ProjectId, SnapshotId)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`)
 		if err != nil {
 			return err
 		}
 		defer widgetStmt.Close()
+		if objectStmt, err = b.prepareWidgetObjectStmt(); err != nil {
+			return err
+		}
+		defer objectStmt.Close()
+		if actionStmt, err = b.prepareWidgetActionStmt(); err != nil {
+			return err
+		}
+		defer actionStmt.Close()
 	}
 
 	projectID, snapshotID := b.snapshotMeta()
@@ -1122,12 +1283,20 @@ func (b *Builder) buildLayouts() error {
 				w.ParentID, w.Depth, w.Class, w.Style, w.DynamicClasses,
 				w.ActionType, w.HasConfirmation,
 				pickTranslation(w.CaptionTexts, b.defaultLanguage()), pickTranslation(w.TooltipTexts, b.defaultLanguage()),
+				pickTranslation(w.AlternativeTexts, b.defaultLanguage()), w.ImageSource,
+				widgetPropertiesJSON(w.Props, w.PropTexts, b.defaultLanguage()), w.ObjectID, w.Slot,
 				projectID, snapshotID,
 			); err != nil {
 				return fmt.Errorf("insert widget %s for layout %s: %w", w.Name, qualifiedName, err)
 			}
 			widgetCount++
 			b.collectWidgetExtraRefs("LAYOUT", qualifiedName, moduleName, w)
+			if err := b.insertWidgetObjects(objectStmt, w, string(l.ID), qualifiedName, "LAYOUT", moduleName, projectID, snapshotID); err != nil {
+				return err
+			}
+			if err := b.insertWidgetActions(actionStmt, w, string(l.ID), qualifiedName, "LAYOUT", moduleName, projectID, snapshotID); err != nil {
+				return err
+			}
 		}
 	}
 	b.disown()

@@ -57,6 +57,20 @@ createRuleStatement
     ;
 
 /**
+ * Testflow creation (Mendix 11.18, Microflows$Testflow) — a test the runtime's
+ * test runner executes, its Assert activities reporting pass or fail. It shares
+ * the microflow body. A testflow takes no parameters and returns nothing (the
+ * Studio Pro dialog's return type is "Nothing"), so the header is the name and
+ * an optional empty `()`; `folder` is the one option, and the visitor refuses
+ * the others.
+ */
+createTestflowStatement
+    : TESTFLOW ifNotExists? qualifiedName (LPAREN RPAREN)?
+      microflowOptions?
+      BEGIN microflowBody END SEMICOLON? SLASH?
+    ;
+
+/**
  * Java Action creation with inline Java source code.
  */
 createJavaActionStatement
@@ -166,8 +180,11 @@ microflowParameterList
 // Annotations on a parameter: `@position(x, y)` places the parameter box on the
 // canvas. Parameters are stored nodes with real geometry, so this is the same
 // annotation the statements below it take, attached to the thing it positions.
+// `optional` is MicroflowParameterObject.IsRequired = false (Mendix 10.17+): a
+// caller may leave the argument out, and `default <expression>` is the value
+// the flow then gets (ako/mxcli#3046).
 microflowParameter
-    : annotation* (parameterName | VARIABLE) COLON dataType
+    : annotation* (parameterName | VARIABLE) COLON dataType (OPTIONAL (DEFAULT expression)?)?
     ;
 
 // Allow reserved keywords as parameter names (similar to attributeName)
@@ -311,6 +328,7 @@ microflowStatement
     | annotation* callWebServiceStatement SEMICOLON
     | annotation* executeDatabaseQueryStatement SEMICOLON
     | annotation* callExternalActionStatement SEMICOLON
+    | annotation* callMlModelStatement SEMICOLON
     | annotation* showPageStatement SEMICOLON
     | annotation* closePageStatement SEMICOLON
     | annotation* showHomePageStatement SEMICOLON
@@ -326,14 +344,20 @@ microflowStatement
     | annotation* validationFeedbackStatement SEMICOLON
     | annotation* restCallStatement SEMICOLON
     | annotation* sendEmailStatement SEMICOLON
+    | annotation* incrementCounterStatement SEMICOLON
+    | annotation* assertStatement SEMICOLON
+    | annotation* setGaugeStatement SEMICOLON
     | annotation* sendRestRequestStatement SEMICOLON
     | annotation* importFromMappingStatement SEMICOLON
     | annotation* exportToMappingStatement SEMICOLON
     | annotation* transformJsonStatement SEMICOLON
     | annotation* callWorkflowStatement SEMICOLON
     | annotation* getWorkflowDataStatement SEMICOLON
+    | annotation* getAuthenticationDataStatement SEMICOLON
     | annotation* getWorkflowsStatement SEMICOLON
     | annotation* getWorkflowActivityRecordsStatement SEMICOLON
+    | annotation* generateJumpToOptionsStatement SEMICOLON
+    | annotation* applyJumpToOptionStatement SEMICOLON
     | annotation* workflowOperationStatement SEMICOLON
     | annotation* setTaskOutcomeStatement SEMICOLON
     | annotation* openUserTaskStatement SEMICOLON
@@ -692,6 +716,13 @@ callExternalActionStatement
     : (VARIABLE EQUALS)? CALL EXTERNAL ACTION qualifiedName LPAREN callArgumentList? RPAREN onErrorClause?
     ;
 
+// $Output = CALL ML MODEL Module.MLModelMapping($Input);
+// Studio Pro's "Call ML model" (ako/mxcli#2623): the mapping document's input
+// entity object goes in, an object of its output entity comes out.
+callMlModelStatement
+    : (VARIABLE EQUALS)? CALL ML MODEL qualifiedName LPAREN VARIABLE? RPAREN onErrorClause?
+    ;
+
 // ============================================================================
 // Workflow microflow actions
 // ============================================================================
@@ -711,6 +742,13 @@ getWorkflowDataStatement
     : (VARIABLE EQUALS)? GET WORKFLOW DATA VARIABLE AS qualifiedName onErrorClause?
     ;
 
+// $AuthenticationData = GET AUTHENTICATION DATA Module.Document [ON ERROR ...];
+// Mendix 11.18 (Authentication$GetAuthenticationDataAction). The output
+// variable is required: Studio Pro always stores one.
+getAuthenticationDataStatement
+    : VARIABLE EQUALS GET AUTHENTICATION DATA qualifiedName onErrorClause?
+    ;
+
 // $Wfs = GET WORKFLOWS FOR $ContextObj;
 getWorkflowsStatement
     : (VARIABLE EQUALS)? GET WORKFLOWS FOR VARIABLE onErrorClause?
@@ -721,13 +759,26 @@ getWorkflowActivityRecordsStatement
     : (VARIABLE EQUALS)? GET WORKFLOW ACTIVITY RECORDS VARIABLE onErrorClause?
     ;
 
+// $Details = GENERATE JUMP TO OPTIONS $Workflow;
+// Microflows$GenerateJumpToOptionsAction (ako/mxcli#2703): the output is a
+// System.WorkflowJumpToDetails object.
+generateJumpToOptionsStatement
+    : (VARIABLE EQUALS)? GENERATE JUMP TO OPTIONS VARIABLE onErrorClause?
+    ;
+
+// $Result = APPLY JUMP TO OPTION $Details;
+// Microflows$ApplyJumpToOptionAction (ako/mxcli#2703).
+applyJumpToOptionStatement
+    : (VARIABLE EQUALS)? APPLY JUMP TO OPTION VARIABLE onErrorClause?
+    ;
+
 // WORKFLOW OPERATION ABORT $Wf REASON 'text';
 workflowOperationStatement
     : WORKFLOW OPERATION workflowOperationType onErrorClause?
     ;
 
 workflowOperationType
-    : ABORT VARIABLE (REASON expression)?
+    : ABORT VARIABLE (REASON expression templateParams?)?   // REASON '… {1} …' WITH ({1} = …)
     | CONTINUE VARIABLE
     | PAUSE VARIABLE
     | RESTART VARIABLE
@@ -911,7 +962,8 @@ restCallStatement
     ;
 
 // ( Key: value, … ) — the activity's dialog settings (ADR-0013, R2/R3/R11).
-// The keys are checked by the visitor: Headers, Authentication, Body, Timeout.
+// The keys are checked by the visitor: Headers, Authentication, Body, Timeout,
+// and for `returns mapping` Commit and Parameter.
 restCallSettings
     : LPAREN restCallSetting (COMMA restCallSetting)* COMMA? RPAREN
     ;
@@ -1039,6 +1091,70 @@ sendEmailSettingValue
     ;
 
 /**
+ * Assert activity (Mendix 11.18, Microflows$AssertAction), the check a testflow
+ * reports to the runtime's test runner:
+ *
+ *   assert $Total = 10.5 ( FailureMessage: 'Expected 10.5, got {1}' with ({1} = toString($Total)) );
+ *
+ * The operand is the boolean ActualExpression. ADR-0013: the one dialog setting,
+ * the failure message (FailureMessageTemplate), goes in the ( Key: value ) list;
+ * its value is a log message's — a string literal with optional `with` parameters.
+ * Both measured Studio Pro asserts store ErrorHandlingType "Rollback"; until
+ * another value is measured there is no `on error`.
+ */
+assertStatement
+    : ASSERT expression assertSettings?
+    ;
+
+assertSettings
+    : LPAREN assertSetting (COMMA assertSetting)* COMMA? RPAREN
+    ;
+
+assertSetting
+    : identifierOrKeyword COLON expression templateParams?
+    ;
+
+/**
+ * Metrics activities (Studio Pro toolbox "Metrics Activities"; microflow only,
+ * Microflows$*MeterAction, 9.5+):
+ *
+ *   increment counter 'acme.orders.placed' ( Tags: ( 'region': $Order/Region ) );
+ *   increment counter @Shop.ItemsMetric by $Order/ItemCount;
+ *   set gauge 'acme.queue.depth' to $Depth ( Tags: ( 'queue': 'mail' ) );
+ *
+ * `increment counter` without `by` is Increment Counter (by one,
+ * IncrementCounterMeterAction); with `by` it is Counter (CounterMeterAction).
+ * The metric name, the value and each tag key and value are expressions, as
+ * Studio Pro stores them. ADR-0013: the dialog's remaining setting, Tags, goes
+ * in one ( Key: value, … ) list; the visitor checks the keys.
+ */
+incrementCounterStatement
+    : INCREMENT COUNTER expression (BY expression)? meterSettings? onErrorClause?
+    ;
+
+setGaugeStatement
+    : SET GAUGE expression TO expression meterSettings? onErrorClause?
+    ;
+
+meterSettings
+    : LPAREN meterSetting (COMMA meterSetting)* COMMA? RPAREN
+    ;
+
+meterSetting
+    : identifierOrKeyword COLON meterSettingValue
+    ;
+
+// Tags: ( key: value, … ) — both sides expressions. An empty map is allowed.
+meterSettingValue
+    : LPAREN (meterTag (COMMA meterTag)* COMMA?)? RPAREN
+    | expression
+    ;
+
+meterTag
+    : expression COLON expression
+    ;
+
+/**
  * SEND REST REQUEST — calls a consumed REST service operation defined via CREATE REST CLIENT.
  */
 sendRestRequestStatement
@@ -1107,6 +1223,7 @@ importMappingSetting
 importMappingRange
     : ALL
     | FIRST
+    | SINGLE   // Studio Pro's Force single occurrence: All, bound as ONE object (ako/mxcli#3002)
     | LIMIT limitExpr=expression (OFFSET offsetExpr=expression)?
     ;
 

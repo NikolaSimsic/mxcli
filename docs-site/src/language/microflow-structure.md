@@ -213,6 +213,12 @@ end;
 
 This is how `DESCRIBE` writes a decision whose merge drops onto the next row.
 
+A branch's last flow enters the closing merge too, and that end has no statement
+either: `true: (merge: left)` (or `B: (merge: bottom)` on a `case` outcome) is
+the side it enters by. `DESCRIBE` writes it only when the builder would choose
+another side — a copy made from the description keeps the edge where it was
+drawn (ako/mxcli#2851).
+
 An annotation never reaches the far end of its own outgoing flow: that end is
 the next statement's `to:`. A straight vertical edge from A down to B is
 `@anchor(from: bottom)` on A **and** `@anchor(to: top)` on B.
@@ -246,6 +252,34 @@ first leaves the top corner, the second the right, the third the bottom).
 would not produce it on its own. A flow written without annotations describes
 without them. A statement placed by hand keeps its `@position`, and the
 statements the layout places after it follow from it without one.
+
+A line Studio Pro draws with right angles (an orthogonal line, Mendix 10.16 and
+later) describes as `@curve(orthogonal)`, or `@curve(orthogonal: (525, 281))`
+when segments of it were dragged, and `create` writes it back as an orthogonal
+line. The flows out of the start event and out of a merge have no statement to
+carry the annotation, so they are drawn orthogonally when the flows around them
+are.
+
+`DESCRIBE MICROFLOW … WITH LAYOUT` (and `DESCRIBE NANOFLOW … WITH LAYOUT`)
+states the whole layout instead: `@start`, every `@position`, and an `@anchor`
+with both sides on every connected activity and decision, also where they equal
+what the layout would produce. It is for tools that read the description back
+into a layout model, where "not stated" and "default" must differ. The output
+executes like any description, and `CREATE OR MODIFY` with it leaves the flow
+unchanged.
+
+Sizes are written the same way. A loop whose box is not the one the layout
+would compute prints `@size(w, h)`, as does a `while true` loop-head merge or a
+`merge <label>` that is not 40×40, and a decision's closing merge of another
+size prints it as `@merge(x, y, w, h)`. Studio Pro draws merges at 90×60, so a
+flow from Studio Pro keeps its boxes when it is dropped and created again.
+
+An activity or a decision resized in Studio Pro prints `@size(w, h)` too —
+anything other than 120×60 for an activity or a `split type`, or 90×60 for a
+decision — and the
+same annotation gives a generated one its size. `CREATE OR MODIFY` resizes the
+stored box when the script states another `@size`; a statement without one
+keeps the box it is stored with, as one without `@position` keeps its place.
 
 Whether an annotation is needed is not guessed from the coordinates. `DESCRIBE`
 builds the flow again from its own output, exactly as `CREATE OR MODIFY` would
@@ -295,6 +329,39 @@ COMMIT $Invoice;
 
 The id is scoped to the statement being written and is not stored in the model:
 `DESCRIBE` numbers shared notes afresh every time.
+
+### A Note Attached to Nothing
+
+A note on the canvas that documents the flow rather than one activity is written
+on the first statement with `free: true`; `DESCRIBE` writes every such note that
+way:
+
+```sql
+@annotation(text: 'Purpose: route incoming orders', position: (500, 0), free: true)
+log info node 'Order' 'start';
+```
+
+Without `free:`, a note written before the statement's `@position`, `@caption`,
+`@color` or `@anchor` is free and one written after them (or with none) is
+attached. `free: false` attaches it whatever follows (ako/mxcli#2826).
+
+### Linking a Note to the Start Event or to Another Note
+
+Studio Pro also draws a line from a note to the **start event**, or from one note to
+**another note**. Neither end has a statement to write an `@annotation` on, so the
+note at the line's start says where it goes, with `link:`:
+
+```sql
+@annotation(text: 'Runs nightly', position: (80, 300), link: start)
+@annotation(id: n1, text: 'Validates the order')
+@annotation(text: 'See the note on validation', position: (100, -40), link: n1)
+VALIDATION FEEDBACK $Order/Total MESSAGE 'Required';
+```
+
+`link: start` is the start event; `link: n1` is the note declared `id: n1` anywhere in
+the flow, before or after the line. `link:` is repeatable. `DESCRIBE` prints both, so
+a round trip keeps the lines and their direction. An `ALTER` fragment has no start
+event of its own, so `link: start` is refused there.
 
 ### Attaching a Note Already in the Flow
 

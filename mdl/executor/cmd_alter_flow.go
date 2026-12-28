@@ -87,6 +87,11 @@ func (a *alterFlowContext) apply(ctx *ExecContext, ops []*ast.AlterFlowOperation
 	if err != nil {
 		return nil, mdlerrors.NewBackend("open "+a.stmt.Kind()+" for alter", err)
 	}
+	// A replaced activity keeps its custom caption unless the fragment states
+	// one (ako/mxcli#3052); the create or modify splice does not.
+	if k, ok := mut.(interface{ KeepUnstatedCaptions() }); ok {
+		k.KeepUnstatedCaptions()
+	}
 	if err := a.applyTo(ctx, mut, ops, targets); err != nil {
 		return nil, err
 	}
@@ -101,6 +106,7 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 	// operation replaces or drops is no user, and a fragment of any operation
 	// that reads it is. So each check runs once every operation is applied.
 	var outputChecks []func() error
+	ops, targets = splitReturnReplacements(ops, targets)
 	for i, op := range ops {
 		target := targets[i]
 		fail := func(err error) error {
@@ -131,10 +137,49 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 				return fail(err)
 			}
 		}
+		if len(op.RewordNotes) > 0 {
+			// A shared note reworded keeps its $ID and every line drawn from
+			// it (ako/mxcli#3313).
+			rw, ok := mut.(interface {
+				SetNoteText(model.ID, string, string) error
+			})
+			if !ok {
+				return fail(fmt.Errorf("this backend cannot reword a note in place"))
+			}
+			for _, r := range op.RewordNotes {
+				if err := rw.SetNoteText(target.ID, r.From, r.To); err != nil {
+					return fail(err)
+				}
+			}
+		}
+		if op.Op == ast.AlterFlowDrop && op.UnwrapKeep != "" {
+			// A decision taken out with one of its paths kept
+			// (ako/mxcli#3173): the other path goes with it.
+			unw, ok := mut.(interface {
+				UnwrapDecision(model.ID, string) ([]model.ID, error)
+			})
+			if !ok {
+				return fail(fmt.Errorf("this backend cannot take out a decision and keep one of its paths"))
+			}
+			removed, err := unw.UnwrapDecision(target.ID, op.UnwrapKeep)
+			if err != nil {
+				return fail(err)
+			}
+			for _, c := range append([]mfmutator.Candidate{target}, a.candidatesOf(removed)...) {
+				outputChecks = append(outputChecks, func() error {
+					if err := a.checkOutputUnused(c, nil); err != nil {
+						return fail(err)
+					}
+					return nil
+				})
+				a.noteRemoved(c, nil)
+			}
+			continue
+		}
 		// A decision taken out takes the activities on its paths with it
 		// (ako/mxcli#1694): their outputs are judged like the target's.
 		takenOut := []mfmutator.Candidate{target}
-		if (op.Op == ast.AlterFlowDrop || op.Op == ast.AlterFlowReplace) && !op.SetCondition && !op.SetNotes {
+		if (op.Op == ast.AlterFlowDrop || op.Op == ast.AlterFlowReplace) && !op.SetCondition && !op.SetNotes && !op.SetCaseValues {
 			takenOut = append(takenOut, a.candidatesOf(mut.DecisionNodes(target.ID))...)
 		}
 		if op.Op == ast.AlterFlowDrop {
@@ -177,6 +222,35 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 			a.noteEdited(op)
 			continue
 		}
+		if op.SetCaseValues {
+			// A `case` whose values move between its branches, or gain one, is
+			// the stored decision with its flows re-pointed (ako/mxcli#2618).
+			cs, ok := op.Body[0].(*ast.EnumSplitStmt)
+			if !ok {
+				return fail(fmt.Errorf("a case values edit carries no case"))
+			}
+			branches := make([]backend.CaseBranchEdit, len(cs.Cases))
+			for i := range cs.Cases {
+				branches[i] = backend.CaseBranchEdit{Values: enumSplitCaseValues(cs.Cases[i])}
+				if i < len(op.CaseBranchStored) && op.CaseBranchStored[i] != nil {
+					branches[i].Stored = op.CaseBranchStored[i]
+					continue
+				}
+				// A new branch: its body is built as an insert's fragment.
+				if len(cs.Cases[i].Body) > 0 {
+					frag, _, err := a.buildFragmentVars(ctx, cs.Cases[i].Body)
+					if err != nil {
+						return fail(err)
+					}
+					branches[i].Body = frag
+				}
+			}
+			if err := mut.SetCaseValues(target.ID, branches, op.CaseRemoved); err != nil {
+				return fail(err)
+			}
+			a.noteEdited(op)
+			continue
+		}
 		if ret, ok := returnValueEdit(op, target); ok {
 			// A return replacing an end event is a new value for it, set in
 			// place (ako/mxcli#805): the end event, its flows and its notes stay.
@@ -198,6 +272,12 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 		// Lines from stored notes are drawn once the fragment is in place
 		// (ako/mxcli#1695).
 		noteLines := a.takeStoredNoteLines(frag)
+		if op.Op == ast.AlterFlowReplace && !op.ReplaceNotes {
+			// The stored activity's notes stay on the replacement, so a
+			// fragment note that reads the same is that note, not a second
+			// one: re-running the replace must write nothing (ako/mxcli#2962).
+			a.dropRestatedNotes(target.ID, frag)
+		}
 		if op.Op == ast.AlterFlowReplace {
 			// An activity with a custom error handler, replaced by one that
 			// states the same handler, keeps the stored one (mendixlabs/mxcli#1489).
@@ -229,6 +309,7 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 		}
 		// A stated @position on the fragment is where it goes (ako/mxcli#818).
 		frag.Placed = firstStatementPlaced(op.Body)
+		frag.EntryTo, frag.ExitFrom = fragmentEndAnchors(op.Body)
 		if !frag.Placed && laterStatementPlaced(op.Body) {
 			return fail(fmt.Errorf("a later inserted statement states @position but the first does not; the " +
 				"inserted statements are placed as a whole, so state @position on the first one too, or on none"))
@@ -242,8 +323,16 @@ func (a *alterFlowContext) applyTo(ctx *ExecContext, mut backend.MicroflowMutato
 		// (ako/mxcli#1399). Whether it does is known once every operation
 		// is applied, as for the outputs.
 		declaring := frag
+		// A replacement that declares what the activity it replaces declared
+		// keeps the flow's names as they are: a second stored activity with
+		// that output is a duplicate the flow already had, as Studio Pro gives
+		// each Void call its own `$R` (ako/mxcli#3156).
+		replacedOutput := ""
+		if op.Op == ast.AlterFlowReplace {
+			replacedOutput = target.OutputVariable
+		}
 		outputChecks = append(outputChecks, func() error {
-			if err := a.checkDeclaredUnclashed(declaring); err != nil {
+			if err := a.checkDeclaredUnclashed(declaring, replacedOutput); err != nil {
 				return fail(err)
 			}
 			return nil
@@ -301,6 +390,12 @@ type alterFlowContext struct {
 	cands          []mfmutator.Candidate
 	entityNames    map[model.ID]string
 	microflowNames map[model.ID]string
+
+	// undeclaredRead is set when a fragment or condition reads a variable
+	// not declared on its path: the script's own error, which a whole-flow
+	// rebuild would write as it stands rather than refuse
+	// (rebuildLosesNothingDrawn is not asked).
+	undeclaredRead bool
 
 	// What the statement's earlier operations did to the variables, so a later
 	// one is checked against the flow as it will be written, not as stored:
@@ -751,6 +846,48 @@ func returnValueEdit(op *ast.AlterFlowOperation, target mfmutator.Candidate) (*a
 	return ret, ok
 }
 
+// splitReturnReplacements rewrites each `replace return … with begin
+// <statements>; return …; end` into the two operations that state the same
+// change and that the splice makes: the statements inserted before the end
+// event, then the end event's new value (ako/mxcli#2810). Built as one
+// fragment, its trailing return ends every path, which the splice refuses for
+// a fragment that has to lead on to the rest of the flow (MDL090); but an end
+// event has no rest of the flow, and `insert before` + `replace return` in one
+// block was already accepted for exactly this result. The end event, its
+// flows and its notes stay, as for a plain return-value edit (ako/mxcli#805).
+//
+// Only a top-level trailing return splits: a fragment whose other paths end
+// in returns of their own keeps those as guard clauses of the inserted part.
+func splitReturnReplacements(ops []*ast.AlterFlowOperation, targets []mfmutator.Candidate) ([]*ast.AlterFlowOperation, []mfmutator.Candidate) {
+	var outOps []*ast.AlterFlowOperation
+	var outTargets []mfmutator.Candidate
+	for i, op := range ops {
+		target := targets[i]
+		_, isEnd := target.Object.(*microflows.EndEvent)
+		n := len(op.Body)
+		var ret *ast.ReturnStmt
+		if n > 1 {
+			ret, _ = op.Body[n-1].(*ast.ReturnStmt)
+		}
+		if op.Op != ast.AlterFlowReplace || !isEnd || ret == nil ||
+			op.SetNotes || op.SetCondition || op.SetCaseValues || op.KeepHandler {
+			outOps = append(outOps, op)
+			outTargets = append(outTargets, target)
+			continue
+		}
+		insert := *op
+		insert.Op = ast.AlterFlowInsertBefore
+		insert.Body = op.Body[:n-1]
+		insert.ReplaceNotes = false
+		value := *op
+		value.Body = []ast.MicroflowStatement{ret}
+		value.StatesCurves = false
+		outOps = append(outOps, &insert, &value)
+		outTargets = append(outTargets, target, target)
+	}
+	return outOps, outTargets
+}
+
 // returnValue renders a return's value as the expression the end event
 // stores, the way the builder writes it for `create microflow`.
 func (a *alterFlowContext) returnValue(ctx *ExecContext, ret *ast.ReturnStmt) (string, error) {
@@ -795,6 +932,7 @@ func (a *alterFlowContext) splitCondition(ctx *ExecContext, op *ast.AlterFlowOpe
 		return "", "", fmt.Errorf("the condition has errors:\n  - %s", strings.Join(errs, "\n  - "))
 	}
 	if missing := a.unscopedRefs(expr, target.ID); len(missing) > 0 {
+		a.undeclaredRead = true
 		return "", "", fmt.Errorf("the condition uses %s, which is not declared on the path to the decision", strings.Join(missing, ", "))
 	}
 	// The `if` states the condition as describe prints it, which is the stored
@@ -1160,11 +1298,15 @@ func (a *alterFlowContext) storedVariables(ctx *ExecContext) (varTypes, declared
 			switch {
 			case ja == nil:
 				direct(c.OutputVariable, "", "Unknown")
+			case storedEntityTypeResult(ja, x) != "":
+				// T bound by an `entity <T>` argument: its entity, stored on
+				// the call (ako/mxcli#2701).
+				direct(c.OutputVariable, storedEntityTypeResult(ja, x), "Unknown")
 			case returnsTypeParameterList(ja):
 				declared[c.OutputVariable] = "Unknown"
 				deps.add(c.OutputVariable, storedDependent{how: dependsOnFirstList, from: strings.Join(storedArgVariables(x), ",")})
 			default:
-				direct(c.OutputVariable, javaActionResultType(ja, nil, nil), "Unknown")
+				direct(c.OutputVariable, javaActionResultType(ja, nil), "Unknown")
 			}
 		default:
 			direct(c.OutputVariable, "", "Unknown")
@@ -1269,6 +1411,26 @@ var storedArgVariable = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)$`)
 // storedArgVariables are the variables a stored Java action call passes as
 // arguments as they stand, in the order it stores them: what
 // javaActionArgVariables is to the statement the full build reads.
+// storedEntityTypeResult is the result type of a stored call whose return is
+// typed by a type parameter an `entity <T>` argument binds: that argument's
+// stored entity. "" for any other call.
+func storedEntityTypeResult(ja *javaactions.JavaAction, x *microflows.JavaActionCallAction) string {
+	bound := map[string]string{}
+	for _, m := range x.ParameterMappings {
+		if v, ok := m.Value.(*microflows.EntityTypeCodeActionParameterValue); ok && v.Entity != "" {
+			name := m.Parameter
+			if i := strings.LastIndex(name, "."); i >= 0 {
+				name = name[i+1:]
+			}
+			bound[name] = v.Entity
+		}
+	}
+	if len(bound) == 0 {
+		return ""
+	}
+	return javaActionResultType(ja, bound)
+}
+
 func storedArgVariables(x *microflows.JavaActionCallAction) []string {
 	var vars []string
 	for _, m := range x.ParameterMappings {
@@ -1390,9 +1552,12 @@ func (d storedDependents) typeOf(fb *flowBuilder, dep *storedDependent, varTypes
 
 // systemVariables are in scope everywhere they exist at all; the platform
 // reports a misuse (a $latestError outside an error handler) itself.
+// currentResult is a Reduce expression's running total, as currentObject is
+// its item: never declared on the flow (ako/mxcli#3051).
 var systemVariables = map[string]bool{
 	"currentUser": true, "currentSession": true, "currentObject": true, "currentDeviceType": true,
-	"latestError": true, "latestHttpResponse": true, "latestSoapFault": true,
+	"currentResult": true,
+	"latestError":   true, "latestHttpResponse": true, "latestSoapFault": true,
 }
 
 var variableRef = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
@@ -1491,6 +1656,7 @@ func (a *alterFlowContext) checkFragmentScope(ctx *ExecContext, op *ast.AlterFlo
 		if op.Op == ast.AlterFlowInsertAfter {
 			where = "after " + op.Target
 		}
+		a.undeclaredRead = true
 		return fmt.Errorf("the fragment uses %s, which is not declared on the path %s", strings.Join(missing, ", "), where)
 	}
 	return nil
@@ -1608,7 +1774,7 @@ func (a *alterFlowContext) upstreamOf(id model.ID, including bool) map[model.ID]
 // inserted there and dropped here, and its readers read the inserted one.
 func (a *alterFlowContext) checkOutputUnused(target mfmutator.Candidate, replacement *backend.MicroflowFragment) error {
 	v := target.OutputVariable
-	if v == "" || fragmentDeclares(replacement, v) {
+	if v == "" || fragmentDeclares(replacement, v) || a.isParameter(v) {
 		return nil
 	}
 	var readers []string
@@ -1622,13 +1788,17 @@ func (a *alterFlowContext) checkOutputUnused(target mfmutator.Candidate, replace
 		return fmt.Errorf("$%s is read by what an operation of this alter adds: %s", v, strings.Join(readers, "; "))
 	}
 	ref := regexp.MustCompile(`\$` + regexp.QuoteMeta(v) + `\b`)
+	// An activity that stores its own result in $v writes it, and reads it
+	// only if the rest of its statement does: `$R = call …` is no use of the
+	// $R being taken away (ako/mxcli#3156).
+	assigns := regexp.MustCompile(`^\s*\$` + regexp.QuoteMeta(v) + `\s*=`)
 	var users []string
 	for _, c := range a.cands {
 		if c.ID == target.ID || a.takenAway(c.ID) || a.declaredOnPath(v, c.ID, ast.AlterFlowReplace) {
 			continue
 		}
 		for _, text := range append([]string{c.Statement}, c.Alternates...) {
-			if ref.MatchString(withoutStringLiterals(text)) {
+			if ref.MatchString(assigns.ReplaceAllString(withoutStringLiterals(text), "")) {
 				users = append(users, c.Statement)
 				break
 			}
@@ -1640,19 +1810,34 @@ func (a *alterFlowContext) checkOutputUnused(target mfmutator.Candidate, replace
 	return nil
 }
 
+// isParameter reports whether the flow the statement writes has a parameter
+// named v. A `create or modify` that turns a local variable into a parameter
+// of the same name drops the producer while its readers read the parameter;
+// counting them as left without their variable refused the change
+// (ako/mxcli#2726). a.mf carries the declared parameters once the header
+// changes (planFlowModify).
+func (a *alterFlowContext) isParameter(v string) bool {
+	for _, p := range a.mf.Parameters {
+		if p != nil && p.Name == v {
+			return true
+		}
+	}
+	return false
+}
+
 // checkDeclaredUnclashed refuses a fragment that declares a variable a stored
 // activity also declares, unless the statement takes that activity away. It
 // runs once every operation is applied, like checkOutputUnused: a producer
 // moved upstream is inserted by one operation and dropped by another, in
 // either order (ako/mxcli#1399).
-func (a *alterFlowContext) checkDeclaredUnclashed(frag *backend.MicroflowFragment) error {
+func (a *alterFlowContext) checkDeclaredUnclashed(frag *backend.MicroflowFragment, replacedOutput string) error {
 	for _, obj := range frag.Objects {
 		act, ok := obj.(*microflows.ActionActivity)
 		if !ok {
 			continue
 		}
 		v := mfmutator.OutputVariable(act.Action)
-		if v == "" {
+		if v == "" || v == replacedOutput {
 			continue
 		}
 		for _, c := range a.cands {
@@ -1677,4 +1862,30 @@ func flowVectors(c *ast.FlowCurve) *backend.FlowVectors {
 		return &backend.FlowVectors{Origin: "0;0", Destination: "0;0"}
 	}
 	return &backend.FlowVectors{Origin: end(c.From), Destination: end(c.To)}
+}
+
+// fragmentEndAnchors reads the sides the script states for the connectors at a
+// fragment's ends: its first statement's `@anchor(to: …)` for the flow into
+// it, its last statement's `@anchor(from: …)` for the flow out of it
+// (ako/mxcli#3149). A block statement's own anchor names one of its branches
+// or its body, not the flow after it, so a fragment ending in one states no
+// exit side.
+func fragmentEndAnchors(body []ast.MicroflowStatement) (entryTo, exitFrom *int) {
+	if len(body) == 0 {
+		return nil, nil
+	}
+	if a := stmtOwnAnchor(body[0]); a != nil && a.To != ast.AnchorSideUnset {
+		v := int(a.To)
+		entryTo = &v
+	}
+	last := body[len(body)-1]
+	switch last.(type) {
+	case *ast.IfStmt, *ast.LoopStmt, *ast.WhileStmt, *ast.EnumSplitStmt, *ast.InheritanceSplitStmt:
+		return entryTo, nil
+	}
+	if a := stmtOwnAnchor(last); a != nil && a.From != ast.AnchorSideUnset {
+		v := int(a.From)
+		exitFrom = &v
+	}
+	return entryTo, exitFrom
 }

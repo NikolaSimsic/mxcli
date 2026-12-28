@@ -11,7 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/mendixlabs/mxcli/mdl/backend"
 	"github.com/mendixlabs/mxcli/mdl/catalog"
 	"github.com/mendixlabs/mxcli/mdl/diaglog"
+	"github.com/mendixlabs/mxcli/mdl/dmlayout"
 	mdlerrors "github.com/mendixlabs/mxcli/mdl/errors"
 	"github.com/mendixlabs/mxcli/mdl/langver"
 	"github.com/mendixlabs/mxcli/mdl/types"
@@ -58,6 +61,9 @@ type executorCache struct {
 
 	// Track domain models modified during this session for finalization
 	modifiedDomainModels map[model.ID]string // domain model unit ID -> module name
+	// marketplaceModules are the modified domain models' modules that came from
+	// the Marketplace (trackModifiedDomainModel).
+	marketplaceModules map[model.ID]bool
 
 	// Project default language for describe text selection (issue #702). Loaded
 	// once (pre-warmed before any parallel widget extraction) so the getter is a
@@ -263,13 +269,19 @@ func isModuleDump(stmt ast.Statement) bool {
 // limit — applies to every statement, as MXCLI_EXEC_TIMEOUT does; otherwise a
 // module dump has no limit and everything else the default.
 func effectiveOutputLineLimit(stmt ast.Statement) int {
+	return outputLineLimit(isModuleDump(stmt))
+}
+
+// outputLineLimit is effectiveOutputLineLimit for output that is bounded
+// (a module dump, a diff of a change set) or not.
+func outputLineLimit(bounded bool) int {
 	if raw := os.Getenv("MXCLI_OUTPUT_LINE_LIMIT"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
 			return n
 		}
 		return maxOutputLines
 	}
-	if isModuleDump(stmt) {
+	if bounded {
 		return 0
 	}
 	return maxOutputLines
@@ -368,6 +380,7 @@ func (e *Executor) SetFlowLayoutStyle(preset string) error {
 // default.
 func (e *Executor) FlowLayoutStyle() (style, source string, err error) {
 	ctx := e.newExecContext(context.Background())
+	defer ctx.releaseCatalog()
 	l, err := ctx.ProjectFlowLayout()
 	if err != nil {
 		return "", "", err
@@ -788,6 +801,7 @@ func (e *Executor) finalizeProgramExecution() error {
 		return nil
 	}
 
+	var reminders []string
 	for moduleID, moduleName := range e.cache.modifiedDomainModels {
 		dm, err := e.backend.GetDomainModel(moduleID)
 		if err != nil || dm == nil {
@@ -801,11 +815,69 @@ func (e *Executor) finalizeProgramExecution() error {
 		if count > 0 && !e.quiet {
 			fmt.Fprintf(e.output, "Reconciled %d access rule(s) in module %s\n", count, moduleName)
 		}
+		if r := e.layoutReminder(moduleID, moduleName, dm); r != "" {
+			reminders = append(reminders, r)
+		}
+	}
+	// The map's order is random; the reminders are printed in module order so
+	// two runs of one script print the same thing.
+	sort.Strings(reminders)
+	for _, r := range reminders {
+		fmt.Fprintln(e.output, r)
 	}
 
 	// Clear tracking
 	e.cache.modifiedDomainModels = nil
+	e.cache.marketplaceModules = nil
 	return nil
+}
+
+// layoutReminder is the line telling the author of a script that the module it
+// changed still has linked entities on the auto-placement grid, or "" when it
+// does not. Entities created without @Position land on a grid that knows
+// nothing about their associations; the skills say to run `mxcli layout`
+// afterwards, agents forget, and lint rule MPR020 catches it only when the gate
+// runs. This says it when the script that caused it does.
+//
+// Marketplace modules get no reminder: `mxcli layout` skips them, so the line
+// would name a command that does nothing there.
+func (e *Executor) layoutReminder(moduleID model.ID, moduleName string, dm *domainmodel.DomainModel) string {
+	if e.quiet {
+		return ""
+	}
+	unlaid := dmlayout.NotLaidOut(dm)
+	if len(unlaid) == 0 {
+		return ""
+	}
+	// Judge it against the layout `mxcli layout` would make, cross-module lines
+	// included. Reading every domain model costs something, so only when there
+	// is a finding to confirm.
+	if all, err := e.backend.ListDomainModels(); err == nil {
+		unlaid = dmlayout.NotLaidOutWith(dm, dmlayout.CrossLinesFor(moduleName, dm, all))
+		if len(unlaid) == 0 {
+			return ""
+		}
+	}
+	// The statement that changed the domain model held its module, and noted
+	// whether it is a Marketplace module (trackModifiedDomainModel); reading it
+	// again here was one unit read more per reminder (ako/mxcli#2555).
+	if e.cache.marketplaceModules[moduleID] {
+		return ""
+	}
+	names := make([]string, 0, len(unlaid))
+	for _, ent := range unlaid {
+		names = append(names, ent.Name)
+	}
+	const maxNamed = 6
+	if len(names) > maxNamed {
+		names = append(names[:maxNamed], fmt.Sprintf("and %d more", len(unlaid)-maxNamed))
+	}
+	count := fmt.Sprintf("%d linked entities are", len(unlaid))
+	if len(unlaid) == 1 {
+		count = "1 linked entity is"
+	}
+	return fmt.Sprintf("Domain model %s is not laid out: %s on the default placement grid (%s). Run: mxcli layout --module %s",
+		moduleName, count, strings.Join(names, ", "), moduleName)
 }
 
 // Catalog returns the catalog, or nil if not built.
@@ -853,6 +925,18 @@ func (e *Executor) Close() error {
 	if e.sqlMgr != nil {
 		e.sqlMgr.CloseAll()
 		e.sqlMgr = nil
+	}
+	// The catalog holds .mxcli/catalog.db open; Close left it so, and on
+	// Windows the project folder could not be removed (ako/mxcli#2861). The
+	// generation moves on too, so a background refresh that finishes after
+	// Close closes its result instead of installing it.
+	e.catalogMu.Lock()
+	cat := e.catalog
+	e.catalog = nil
+	e.catalogGen++
+	e.catalogMu.Unlock()
+	if cat != nil {
+		cat.Close()
 	}
 	return closeErr
 }

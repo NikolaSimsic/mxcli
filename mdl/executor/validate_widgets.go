@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/linter"
@@ -42,6 +43,14 @@ var extraUniversalWidgetProperties = map[string]bool{
 // project-installed widgets get validated too; otherwise only built-in
 // definitions are consulted.
 func ValidateWidgetProperties(prog *ast.Program, projectPath string) []linter.Violation {
+	// The registry is loaded only when the script has a document whose
+	// widgets these rules read. With a project a load reads the installed .mpk
+	// files, which a script without a widget document (page, snippet, layout,
+	// building block, page template, alter page) must
+	// not pay for (ako/mxcli#2984's class).
+	if prog == nil || !programHasWidgetDocument(prog) {
+		return nil
+	}
 	registry := LoadWidgetRegistry(projectPath)
 	if registry == nil {
 		return nil
@@ -58,6 +67,7 @@ func ValidateWidgetProperties(prog *ast.Program, projectPath string) []linter.Vi
 // files. Returns nil if registry initialization fails. The LSP uses this to
 // load the registry once per session rather than per validation pass.
 func LoadWidgetRegistry(projectPath string) *WidgetRegistry {
+	widgetRegistryLoads.Add(1)
 	registry, err := NewWidgetRegistry()
 	if err != nil || registry == nil {
 		return nil
@@ -112,8 +122,7 @@ func LoadProjectWidgetDefinitions(registry *WidgetRegistry, projectPath string) 
 
 // ValidateWidgetPropertiesForStatement runs widget property validation on a
 // single statement using a pre-loaded registry. Returns no violations for
-// statements that don't carry pluggable widgets (everything except
-// CreatePageStmtV3, CreateSnippetStmtV3, AlterPageStmt).
+// statements that carry no widgets.
 func ValidateWidgetPropertiesForStatement(stmt ast.Statement, registry *WidgetRegistry) []linter.Violation {
 	if registry == nil {
 		return nil
@@ -132,6 +141,10 @@ func withDocumentLocation(vs []linter.Violation, stmt ast.Statement) []linter.Vi
 		loc = linter.Location{Module: s.Name.Module, DocumentType: "page", DocumentName: s.Name.Name}
 	case *ast.CreateSnippetStmtV3:
 		loc = linter.Location{Module: s.Name.Module, DocumentType: "snippet", DocumentName: s.Name.Name}
+	case *ast.CreateBuildingBlockStmt:
+		loc = linter.Location{Module: s.Name.Module, DocumentType: "building block", DocumentName: s.Name.Name}
+	case *ast.CreatePageTemplateStmt:
+		loc = linter.Location{Module: s.Name.Module, DocumentType: "page template", DocumentName: s.Name.Name}
 	case *ast.AlterPageStmt:
 		kind := "page"
 		if strings.EqualFold(s.ContainerType, "snippet") {
@@ -162,9 +175,16 @@ func validateWidgetPropertiesOf(stmt ast.Statement, registry *WidgetRegistry) []
 				Suggestion: "Put the file manager in a data view whose object extends System.FileDocument.",
 			})
 		}
-		return append(out, validatePageVariableBindings(widgets, documentVariables(stmt), label)...)
+		return append(out, validatePageVariableBindings(widgets, documentVariables(stmt), documentPrimitiveParameters(stmt), label)...)
 	}
 	switch s := stmt.(type) {
+	case *ast.CreateBuildingBlockStmt:
+		// A building block and a page template have no parameters, so a
+		// `$name.Attr` binding can only read a data view that encloses the
+		// widget. Exec refuses any other; check passed it (ako/mxcli#3291).
+		return validateNamedObjectBindings(s.Widgets, nil, "building block "+s.Name.String())
+	case *ast.CreatePageTemplateStmt:
+		return validateNamedObjectBindings(pageTemplateWidgets(s), nil, "page template "+s.Name.String())
 	case *ast.CreateLayoutStmt:
 		// A layout's widgets were checked by no widget rule at all, so a
 		// property its scroll container does not take passed check and was
@@ -175,12 +195,14 @@ func validateWidgetPropertiesOf(stmt ast.Statement, registry *WidgetRegistry) []
 		for _, op := range s.Operations {
 			switch o := op.(type) {
 			case *ast.InsertWidgetOp:
-				out = append(out, validateWidgetSubtree(o.Widgets, registry, "alter "+s.PageName.String())...)
+				out = append(out, validateAlterFragment(o.Widgets, o.Target, registry, "alter "+s.PageName.String())...)
 			case *ast.ReplaceWidgetOp:
-				out = append(out, validateWidgetSubtree(o.NewWidgets, registry, "alter "+s.PageName.String())...)
+				out = append(out, validateAlterFragment(o.NewWidgets, o.Target, registry, "alter "+s.PageName.String())...)
 			case *ast.SetPropertyOp:
 				out = append(out, validateAlterSetLegacyExpressionText(o, "alter "+s.PageName.String())...)
 				out = append(out, validateAlterSetColumnVisibleScope(o, "alter "+s.PageName.String())...)
+				out = append(out, validateAlterSetVisibleInListExpression(o, "alter "+s.PageName.String())...)
+				out = append(out, validateAlterSetTemplateParamKinds(o, "alter "+s.PageName.String())...)
 			}
 		}
 		return out
@@ -220,6 +242,22 @@ func validateDocumentWidgetTree(widgets []*ast.WidgetV3, registry *WidgetRegistr
 // into a page this pass never sees — ALTER PAGE's INSERT and REPLACE. What
 // encloses them is unknown, so rules that depend on the enclosing context stand
 // down rather than guess.
+// validateAlterFragment validates the widgets an INSERT or REPLACE places. A
+// fragment addressed `grid column(…)` is Data grid 2 columns, so its columns
+// are judged by the column schema, as they are inside the grid in CREATE PAGE;
+// judged with no parent, a declared key such as minWidth was reported as
+// dropped (ako/mxcli#2718).
+func validateAlterFragment(widgets []*ast.WidgetV3, target ast.WidgetRef, registry *WidgetRegistry, locationPrefix string) []linter.Violation {
+	if !target.IsColumnAddress() {
+		return validateWidgetSubtree(widgets, registry, locationPrefix)
+	}
+	// With a project the grid has a definition, and its columns are its
+	// object-list items, judged by the item schema (as validateWidgetTreeIn
+	// passes a widget's own children); without one, by the embedded schema.
+	grid := &ast.WidgetV3{Type: "datagrid", Name: target.Widget}
+	return validateWidgetTreeIn(widgets, registry, locationPrefix, objectListMappingSet(lookupWidgetDef(grid, registry)), grid, nil, pageArgContext{})
+}
+
 func validateWidgetSubtree(widgets []*ast.WidgetV3, registry *WidgetRegistry, locationPrefix string) []linter.Violation {
 	return validateWidgetTreeIn(widgets, registry, locationPrefix, nil, nil, nil, pageArgContext{})
 }
@@ -266,6 +304,8 @@ func validateWidgetTreeIn(widgets []*ast.WidgetV3, registry *WidgetRegistry, loc
 		out = append(out, validateLegacyExpressionText(w, locationPrefix)...)
 		// A column's Visible has no row object (MDL-WIDGET43, CE0117).
 		out = append(out, validateColumnVisibleScope(w, locationPrefix)...)
+		// DESCRIBE's attribute condition pasted as expression text (#3011).
+		out = append(out, validateVisibleInListExpression(w, locationPrefix)...)
 		// …and a layout-grid column's Visible has nowhere to be stored (#1461).
 		out = append(out, validateLayoutGridColumnVisible(w, locationPrefix)...)
 		// #1062: an action slot holding something that is not an action, which
@@ -285,6 +325,12 @@ func validateWidgetTreeIn(widgets []*ast.WidgetV3, registry *WidgetRegistry, loc
 			out = append(out, validatePluggableTemplateParams(w, locationPrefix)...)
 		}
 		out = append(out, validateWidgetVisibility(w, registry, locationPrefix)...)
+		// `Attribute:` naming the association the widget binds; the one
+		// spelling is `Association:` (MDL-WIDGET57, ako/mxcli#2709).
+		out = append(out, validateAttributeForAssociation(lookupWidgetDef(w, registry), w, locationPrefix)...)
+		// A required property the package declares, left unset: CE0642 /
+		// CE4899 at build time (MDL-WIDGET56).
+		out = append(out, validateWidgetRequired(w, registry, locationPrefix)...)
 		// #1519: several attributes for a widget with one attribute slot — the
 		// drop-down filter. exec refuses it; so does check.
 		if m, attrs, over := singleAttributeOverflow(lookupWidgetDef(w, registry), w); over {
@@ -309,6 +355,8 @@ func validateWidgetTreeIn(widgets []*ast.WidgetV3, registry *WidgetRegistry, loc
 		// A quoted template parameter that reads like an expression is stored
 		// as its text (ako/mxcli#969).
 		out = append(out, validateQuotedTemplateParams(w, locationPrefix)...)
+		// …and an unquoted one whose expression is not a String: CE0117 (ako/mxcli#3189).
+		out = append(out, validateTemplateParamKinds(w, locationPrefix)...)
 		out = append(out, validateDatasourceXPathAssociationEmpty(w, locationPrefix)...)
 		out = append(out, validateDatasourceXPathVariableTraversal(w, locationPrefix)...)
 		out = append(out, validateComboBoxAssociation(w, locationPrefix)...)
@@ -352,6 +400,8 @@ func validateWidgetTreeIn(widgets []*ast.WidgetV3, registry *WidgetRegistry, loc
 			out = append(out, validateWidgetExpressionValues(w, nil, mapping, true, locationPrefix)...)
 		} else {
 			out = append(out, validateWidgetExpressionValuesIn(w, def, nil, isObjectListItem, embedded, locationPrefix)...)
+			// …and a built-in widget's text written as a bare attribute path (#3107).
+			out = append(out, validateBarePathWidgetText(w, locationPrefix)...)
 			// An Expression property's value of the wrong kind (MDL-WIDGET49).
 			out = append(out, validateWidgetExpressionReturnTypes(w, def, embedded, locationPrefix)...)
 			// A selection that is not one, or two of them (MDL-WIDGET50, #1618).
@@ -429,6 +479,14 @@ func validateDatasourceXPathAssociationEmpty(w *ast.WidgetV3, locationPrefix str
 			Suggestion: h.fix(),
 		})
 	}
+	for _, path := range xpathBareAssociationTerms(ds.Where) {
+		out = append(out, linter.Violation{
+			RuleID:     "MDL047",
+			Severity:   linter.SeverityError,
+			Message:    bareAssociationMessage(fmt.Sprintf("%s: widget `%s` datasource constraint", locationPrefix, w.Name), path),
+			Suggestion: bareAssociationFix(path),
+		})
+	}
 	return out
 }
 
@@ -499,6 +557,63 @@ func validateComboBoxAssociation(w *ast.WidgetV3, locationPrefix string) []linte
 			"%s: combobox `%s` binds an association (`Association:`) but has no `datasource:` — Mendix drops the binding and fails the build with CE0642 (\"Property 'Attribute' is required\")",
 			locationPrefix, w.Name),
 		Suggestion: "Association mode needs the option list and a caption: `combobox " + w.Name + " (Association: Module.Ref, datasource: database Module.TargetEntity, CaptionAttribute: Name)`.",
+	}}
+}
+
+// attributeForAssociationRule refuses `Attribute:` naming the association a
+// widget's mode binds (ako/mxcli#2709).
+const attributeForAssociationRule = "MDL-WIDGET57"
+
+// attributeNamesBoundAssociation reports whether w writes the association its
+// mode binds under `Attribute:`: the mode def selects for w maps a property
+// from `Association:` and none from `Attribute:`, and w sets `Attribute:` but
+// not `Association:`. That spelling was accepted as an alias, and the readers
+// of a script disagreed on it — exec wrote the association, the
+// required-property check saw it unset (MDL-WIDGET56) — so there is one
+// spelling, `Association:`, and this one is refused by check and exec alike.
+func attributeNamesBoundAssociation(def *WidgetDefinition, w *ast.WidgetV3) bool {
+	if def == nil || w == nil || w.GetStringProp("Association") != "" || w.GetAttribute() == "" {
+		return false
+	}
+	mode, err := (&PluggableWidgetEngine{}).selectMode(def, w)
+	if err != nil || mode == nil {
+		return false
+	}
+	takesAssociation := false
+	for _, mappings := range [][]PropertyMapping{def.PropertyMappings, mode.PropertyMappings} {
+		for _, m := range mappings {
+			switch m.Source {
+			case "Association":
+				takesAssociation = true
+			case "Attribute":
+				return false
+			}
+		}
+	}
+	return takesAssociation
+}
+
+// attributeForAssociationMessage is the refusal check and exec give.
+func attributeForAssociationMessage(w *ast.WidgetV3) (message, suggestion string) {
+	attr := w.GetAttribute()
+	message = fmt.Sprintf("%s `%s` binds an association, written `Attribute: %s`: an association is written `Association:`",
+		strings.ToLower(w.Type), w.Name, attr)
+	suggestion = fmt.Sprintf("Write `Association: %s` instead of `Attribute: %s`; `Attribute:` names an attribute. "+
+		"describe prints `Association:` for this binding.", attr, attr)
+	return message, suggestion
+}
+
+// validateAttributeForAssociation is MDL-WIDGET57 (attributeNamesBoundAssociation).
+func validateAttributeForAssociation(def *WidgetDefinition, w *ast.WidgetV3, locationPrefix string) []linter.Violation {
+	if !attributeNamesBoundAssociation(def, w) {
+		return nil
+	}
+	msg, suggestion := attributeForAssociationMessage(w)
+	return []linter.Violation{{
+		RuleID:     attributeForAssociationRule,
+		Severity:   linter.SeverityError,
+		Message:    locationPrefix + ": " + msg,
+		Suggestion: suggestion,
 	}}
 }
 
@@ -690,6 +805,11 @@ func styledDynamicText(w *ast.WidgetV3) bool {
 // its layout is the author's, not Atlas's default inline span. Report pages
 // that lay out label/value pairs with SCSS drew ~35 of these notes, none of
 // them about text that actually fused (ako/mxcli#943).
+// consecutiveDynamicTextRule is MDL-WIDGET15's id, named so a filter that
+// drops it on native pages (withoutWebOnlyNotesOnNativePages) does not raise
+// it a second time.
+const consecutiveDynamicTextRule = "MDL-WIDGET15"
+
 func validateConsecutiveDynamicText(siblings []*ast.WidgetV3, locationPrefix string) []linter.Violation {
 	var run []*ast.WidgetV3
 	for _, w := range siblings {
@@ -702,7 +822,7 @@ func validateConsecutiveDynamicText(siblings []*ast.WidgetV3, locationPrefix str
 		// only warns once.
 		if len(run) == 2 {
 			return []linter.Violation{{
-				RuleID:   "MDL-WIDGET15",
+				RuleID:   consecutiveDynamicTextRule,
 				Severity: linter.SeverityInfo,
 				Message: fmt.Sprintf(
 					"%s: adjacent inline dynamictext widgets — %s and %s — (RenderMode Text or Paragraph, both <span>) render with no separator, so their text concatenates. Merge them into one dynamictext with multiple content params, wrap each in its own container, give them a class or style that lays them out, or use a heading RenderMode (H1–H6, which is block-level). Note: Paragraph does NOT fix this — it also renders inline.",
@@ -728,14 +848,22 @@ func validateWidgetVisibility(w *ast.WidgetV3, registry *WidgetRegistry, locatio
 	if def == nil {
 		return nil
 	}
-	rules := visibilityRulesFor(def, registry)
+	values, explicit := widgetValueMap(w, def)
+	// The configuration exec writes, not only what the statement states
+	// (ako/mxcli#2522): a rule on `source` was never judged.
+	fillTemplateValues(values, def)
+	// Answered by the package's own getProperties where it runs (ako/mxcli#1776).
+	rules := evaluatedVisibilityRules(registryProjectPath(registry), def.WidgetID, visibilityRulesFor(def, registry), values)
 	if len(rules) == 0 {
 		return nil
 	}
-	values, explicit := widgetValueMap(w, def)
 	defaults := widgetPropertyDefaults(registryProjectPath(registry), def.WidgetID)
 
 	var out []linter.Violation
+	reported := map[string]bool{}
+	// A property the package hides can carry both its lifted rule and the
+	// evaluated one; the lifted one names the condition, so it reports first.
+	sortLiftedFirst(rules)
 	for _, rule := range rules {
 		// A nested rule is about a property of an object-list ITEM, not of the
 		// widget — validateWidgetItemVisibility evaluates those, against the item.
@@ -754,6 +882,10 @@ func validateWidgetVisibility(w *ast.WidgetV3, registry *WidgetRegistry, locatio
 		if !determinable || !fires {
 			continue // indeterminable, or the configuration does not hide it
 		}
+		if reported[strings.ToLower(rule.PropertyKey)] {
+			continue
+		}
+		reported[strings.ToLower(rule.PropertyKey)] = true
 		out = append(out, hiddenPropertyViolation(locationPrefix, w.Name, def.MDLName, "", rule,
 			values[strings.ToLower(rule.PropertyKey)],
 			declaredDefault(defaults, def.PropertyMappings, nil, "", rule.PropertyKey),
@@ -919,6 +1051,26 @@ func lookupWidgetProp(w *ast.WidgetV3, name string) (string, bool) {
 	return "", false
 }
 
+// editorIconType is an `Icon:` value as a widget's editorConfig sees it: the
+// `type` Studio Pro passes for an icon property — "glyph", "image", or "icon"
+// for an icon-collection icon. The Image widget hides `iconSize` unless that
+// type is glyph or icon; formatting the AST value instead hid it for every icon
+// image (ako/mxcli#3010).
+func editorIconType(icon *ast.WidgetIcon) string {
+	if icon == nil {
+		return ""
+	}
+	switch icon.Kind {
+	case types.MenuIconGlyph:
+		return "glyph"
+	case types.MenuIconImage:
+		return "image"
+	case types.MenuIconCollection:
+		return "icon"
+	}
+	return ""
+}
+
 // stringifyPropValue renders an MDL property value as a plain string for
 // condition evaluation (strings, bools, ints).
 func stringifyPropValue(v any) string {
@@ -938,6 +1090,8 @@ func stringifyPropValue(v any) string {
 		return fmt.Sprintf("%g", x)
 	case nil:
 		return ""
+	case *ast.WidgetIcon:
+		return editorIconType(x)
 	default:
 		return fmt.Sprintf("%v", x)
 	}
@@ -1223,9 +1377,9 @@ var staticWidgetKnownProps = func() map[string]bool {
 		"DataSource", "Attribute", "Binds", "Action", "OnClick", "OnChange", "Placeholder",
 		"Caption", "Label",
 		"Attr", "Content", "RenderMode", "ContentParams", "CaptionParams", "ButtonStyle",
-		"Class", "Style", "DesktopWidth", "TabletWidth", "PhoneWidth", "Selection",
+		"Class", "Style", "TabIndex", "DesktopWidth", "TabletWidth", "PhoneWidth", "Selection",
 		"Snippet", "Params", "Attributes", "FilterType", "DesignProperties", "Width",
-		"Height", "Visible", "Editable", "Tooltip",
+		"Height", "Visible", "Editable", "Tooltip", "TooltipParams",
 		// keys the builders/visitor consume and the conditional-binding metadata
 		"CaptionAttribute", "Collapsible", "DatabaseHost", "DefaultLanguage", "Footer",
 		"FormOrientation", "HeaderMode", "LabelWidth", "Prefix", "ShowContentAs", "Title",
@@ -1233,13 +1387,17 @@ var staticWidgetKnownProps = func() map[string]bool {
 		// vocabulary describe page emits (native widgets + datagrid columns)
 		"Alignment", "AlternativeText", "ColumnClass", "ColumnWidth", "DesktopColumns",
 		"DisplayAs", "Draggable", "DynamicCellClass", "HeightUnit", "Hidable", "ImageType",
-		"ImageUrl", "LabelPosition", "RenderHorizontal", "PageSize", "Pagination", "PagingPosition",
+		"IconSize", "ImageUrl", "LabelPosition", "RenderHorizontal", "PageSize", "Pagination", "PagingPosition",
 		"PhoneColumns", "ReadOnlyStyle", "Resizable", "Responsive", "ShowPagingButtons",
 		"Size", "Sortable", "TabletColumns", "WidthUnit", "WrapText", "Name",
 		// input-widget properties describe page emits (ako/mxcli#550): a text
 		// box's password flag and its Forms$WidgetValidation. Leaving them out
 		// makes the describe -> create round trip warn about its own output.
 		"Password", "Validation", "ValidationMessage",
+		// A text box's Auto focus (ako/mxcli#2519).
+		"AutoFocus",
+		// An input's Aria required, a text box's autocomplete purpose (ako/mxcli#2710).
+		"AriaRequired", "AutocompletePurpose",
 		// a text area's (ako/mxcli#977)
 		"NumberOfLines", "Autocomplete",
 		// button icon-collection reference (issue #602)
@@ -1269,6 +1427,8 @@ var staticWidgetKnownProps = func() map[string]bool {
 		// a file manager's own four, read by buildFileManagerV3 and emitted by
 		// describe (mendixlabs/mxcli#151).
 		"Type", "MaxFileSize", "AllowedExtensions", "ShowFileInBrowser",
+		// a classic layout table's grid and its cells' spans (ako/mxcli#2622).
+		"ColumnWidths", "RowSpan", "ColSpan", "Header",
 		// fragment / building-block sentinel-internal keys (USE_FRAGMENT /
 		// USE_BUILDING_BLOCK), consumed by the expander, never serialized
 		"Args", "DataSourceOverride", "ActionOverride",
@@ -1539,7 +1699,7 @@ func violation18(locationPrefix string, w *ast.WidgetV3, msg string) linter.Viol
 //
 // The grammar fix removes the known trigger. This rule is the general guard: the
 // next function name promoted to a lexer token fails loudly here instead.
-func validateConsumableConditional(w *ast.WidgetV3, locationPrefix string) []linter.Violation {
+func validateConsumableConditional(w *ast.WidgetV3, def *WidgetDefinition, locationPrefix string) []linter.Violation {
 	var out []linter.Violation
 	for _, p := range []struct{ plain, routed string }{
 		{"Visible", "VisibleIf"},
@@ -1558,7 +1718,14 @@ func validateConsumableConditional(w *ast.WidgetV3, locationPrefix string) []lin
 			// Visible takes any string as its condition; Editable takes an enum
 			// word, a boolean or a condition, and refuses what is none of them
 			// here, because the writer has nowhere to put it.
-			if p.plain == "Editable" {
+			//
+			// Not on a pluggable widget declaring an `editable` key of its own
+			// (the native Slider, Range slider, Rating and Toggle buttons:
+			// `default` | `never`, and no Editability system property). exec
+			// writes the value there, and validatePluggableEnumValues judges
+			// it against the keys the package declares, as for a PDS Button's
+			// own buttonStyle (ako/mxcli#2180).
+			if p.plain == "Editable" && !defDeclaresOwnKey(def, "editable") {
 				if problem := editableValueProblem(w); problem != "" {
 					out = append(out, linter.Violation{
 						RuleID:   "MDL-WIDGET19",
@@ -1635,7 +1802,7 @@ func validateStaticWidgetOf(w *ast.WidgetV3, def *WidgetDefinition, locationPref
 		out = append(out, *v)
 	}
 
-	out = append(out, validateConsumableConditional(w, locationPrefix)...)
+	out = append(out, validateConsumableConditional(w, def, locationPrefix)...)
 
 	// A DataView cannot use a database data source — a data view shows one object,
 	// so Mendix offers only Context / Microflow / Nanoflow / Listen sources.
@@ -2458,6 +2625,38 @@ func validateWidgetExpressionRoles(w *ast.WidgetV3, locationPrefix string) []lin
 			Severity: linter.SeverityError,
 			Message:  rolesInExpressionMessage(locationPrefix, w.Name, key),
 		})
+	}
+	return out
+}
+
+// widgetRegistryLoads counts LoadWidgetRegistry calls, process-wide. With a
+// project, a load reads the installed .mpk files and may rewrite the widget
+// definitions, so a check of a script without a page, snippet or layout must
+// not make one (ako/mxcli#2984's class). Tests assert the count.
+var widgetRegistryLoads atomic.Int64
+
+// programHasWidgetDocument reports whether any statement is one
+// validateWidgetPropertiesOf reads: a page, a snippet, a layout or an alter
+// page. For every other statement it returns nothing.
+func programHasWidgetDocument(prog *ast.Program) bool {
+	for _, stmt := range prog.Statements {
+		switch stmt.(type) {
+		case *ast.CreatePageStmtV3, *ast.CreateSnippetStmtV3, *ast.CreateLayoutStmt, *ast.AlterPageStmt,
+			*ast.CreateBuildingBlockStmt, *ast.CreatePageTemplateStmt:
+			return true
+		}
+	}
+	return false
+}
+
+// pageTemplateWidgets is a page template's widgets, those in its placeholders
+// included.
+func pageTemplateWidgets(s *ast.CreatePageTemplateStmt) []*ast.WidgetV3 {
+	out := append([]*ast.WidgetV3{}, s.Widgets...)
+	for _, ph := range s.Placeholders {
+		if ph != nil {
+			out = append(out, ph.Widgets...)
+		}
 	}
 	return out
 }

@@ -190,7 +190,7 @@ func printImportMappingElement(w io.Writer, elem *model.ImportMappingElement, de
 			if entity == "" {
 				entity = "."
 			}
-			fmt.Fprintf(w, "%s%s %s%s%s {\n", indent, handling, entity, by, backup)
+			fmt.Fprintf(w, "%s%s %s%s%s {\n", indent, handling, entityBeforeBy(entity, by), by, backup)
 		} else {
 			// Nested object element:
 			//   CREATE Assoc/Entity = jsonKey   — normal association path
@@ -217,10 +217,10 @@ func printImportMappingElement(w io.Writer, elem *model.ImportMappingElement, de
 				// bare entity does. The `by` and backup clauses belong here too —
 				// this element is Custom-handled in every real example, and
 				// dropping them rebuilt a plain Create (#260 item 3).
-				fmt.Fprintf(w, "%s%s %s%s%s = %s", indent, handling, entity, by, backup,
+				fmt.Fprintf(w, "%s%s %s%s%s = %s", indent, handling, entityBeforeBy(entity, by), by, backup,
 					quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
 			} else {
-				fmt.Fprintf(w, "%s%s %s/%s%s%s = %s", indent, handling, assoc, entity, by, backup, quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
+				fmt.Fprintf(w, "%s%s %s/%s%s%s = %s", indent, handling, assoc, entityBeforeBy(entity, by), by, backup, quoteMemberPath(mappingMemberName(parentPath, elem.JsonPath, elem.ExposedName)))
 			}
 			if len(printableImportChildren(elem)) > 0 {
 				fmt.Fprintln(w, " {")
@@ -634,10 +634,10 @@ func buildImportMappingElementModel(moduleName string, def *ast.ImportMappingEle
 	if jsElem == nil && !isRoot && idx.resolvable() {
 		known := idx.memberNames(parentPath)
 		if len(known) == 0 {
-			return nil, fmt.Errorf("%q is not a member of the JSON structure at %s, which has no members there",
+			return nil, schemaPathErrorf("%q is not a member of the JSON structure at %s, which has no members there",
 				def.JsonName, parentPath)
 		}
-		return nil, fmt.Errorf("%q is not a member of the JSON structure at %s; available: %s",
+		return nil, schemaPathErrorf("%q is not a member of the JSON structure at %s; available: %s",
 			def.JsonName, parentPath, strings.Join(known, ", "))
 	}
 	if jsElem != nil {
@@ -854,7 +854,7 @@ func buildImportMappingElementModel(moduleName string, def *ast.ImportMappingEle
 		// Value mapping — bind to attribute
 		elem.Kind = "Value"
 		elem.TypeName = "ImportMappings$ValueMappingElement"
-		elem.DataType = resolveAttributeType(parentEntity, def.Attribute, b)
+		elem.DataType = valueElementDataType(jsElem, parentEntity, def.Attribute, def.Converter, b)
 		elem.IsKey = def.IsKey
 		// The value may pass through a microflow on its way to the attribute
 		// (#266). The stored element carries only the microflow — its input is
@@ -1056,6 +1056,75 @@ func (i *jsonSchemaIndex) memberNames(parentPath string) []string {
 	return out
 }
 
+// mappingValueDataType is the type a value mapping element stores. mxbuild
+// compares it twice: with the schema member's type (CE5015 when they do not
+// align) and with the bound attribute's (CE6099 on import, CE0227 on export).
+// The attribute's type was always stored, so every pairing that converts — a
+// JSON integer into a String attribute, a decimal into a String — failed the
+// first comparison (ako/mxcli#2714). Measured on 11.12.6 over every member ×
+// attribute pairing, import and export:
+//
+//   - where the member's type takes the attribute's as it is (an integer into
+//     Integer or Long, a string into String, Enumeration or DateTime, …), the
+//     attribute's type is stored, as before; a String member bound to a
+//     DateTime attribute needs it, the member's type there is CE6099/CE0227;
+//   - otherwise the member's type is stored, and the conversions mxbuild
+//     allows build: anything into a String attribute, and an integer into a
+//     Decimal on import; a String attribute into any member, and an Integer
+//     or Long into a decimal on export (mappingValueAccepted).
+//
+// The attribute's type is also the fallback when the member's type is not
+// known: no structure, or a member whose sample was null.
+func mappingValueDataType(member *types.JsonElement, entityQN, attrName string, b backend.DomainModelBackend) string {
+	attr := resolveAttributeType(entityQN, attrName, b)
+	if member == nil {
+		return attr
+	}
+	switch member.PrimitiveType {
+	case "String", "Integer", "Decimal", "Boolean", "DateTime":
+	default:
+		return attr
+	}
+	if mappingTypesAlign(member.PrimitiveType, attr) {
+		return attr
+	}
+	return member.PrimitiveType
+}
+
+// valueElementDataType is the type a value mapping element stores, given its
+// converter microflow. With a converter the element's value is the
+// converter's input on import and its output on export — the schema member's
+// type, whatever the attribute's. Storing the attribute's where it aligns
+// (mappingValueDataType) made a string converted into a DateTime CE5015,
+// import and export alike (measured 11.12.8, ako/mxcli#3020); Studio Pro
+// stores the member's type (ExcelImporter's converters into enumerations, the
+// blank template's IMM_PostResponse).
+func valueElementDataType(member *types.JsonElement, entityQN, attrName, converter string, b backend.DomainModelBackend) string {
+	if converter != "" && member != nil {
+		switch member.PrimitiveType {
+		case "String", "Integer", "Decimal", "Boolean", "DateTime":
+			return member.PrimitiveType
+		}
+	}
+	return mappingValueDataType(member, entityQN, attrName, b)
+}
+
+// mappingTypesAlign reports whether a value element of the attribute's type
+// aligns with a schema member of type member — the pairings that store the
+// attribute's type.
+func mappingTypesAlign(member, attr string) bool {
+	if member == attr {
+		return true
+	}
+	switch member {
+	case "Integer":
+		return attr == "Long" || attr == "AutoNumber"
+	case "String":
+		return attr == "Enumeration" || attr == "DateTime"
+	}
+	return false
+}
+
 // resolveAttributeType looks up the data type of an entity attribute from the project.
 // Returns "String" as default if the attribute cannot be found.
 func resolveAttributeType(entityQN, attrName string, b backend.DomainModelBackend) string {
@@ -1075,7 +1144,7 @@ func resolveAttributeType(entityQN, attrName string, b backend.DomainModelBacken
 		if t := ResolveMemberType(hb, entityQN, attrName); t != "" {
 			return t
 		}
-		return "String"
+		return systemMemberTypeOr(attrName, "String")
 	}
 
 	dms, err := b.ListDomainModels()
@@ -1093,7 +1162,18 @@ func resolveAttributeType(entityQN, attrName string, b backend.DomainModelBacken
 			}
 		}
 	}
-	return "String"
+	return systemMemberTypeOr(attrName, "String")
+}
+
+// systemMemberTypeOr is the type of a system date member (createdDate,
+// changedDate), which no entity lists among its attributes, or fallback. A
+// mapping value bound to one was typed String against its DateTime schema
+// element: CE0227 + CE5015 (ako/mxcli#2603).
+func systemMemberTypeOr(name, fallback string) string {
+	if strings.EqualFold(name, "createdDate") || strings.EqualFold(name, "changedDate") {
+		return "DateTime"
+	}
+	return fallback
 }
 
 // execDropImportMapping deletes an import mapping.

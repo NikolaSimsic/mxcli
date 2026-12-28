@@ -12,14 +12,14 @@ description: "Call external REST APIs from Mendix — the three approaches (inli
 |---|---|
 | 29-44 | Three Approaches |
 | 45-110 | Approach 0: OpenAPI Import (Fastest) |
-| 111-337 | Approach 1: REST Client (Manual) |
-| 338-383 | Approach 2: REST CALL (Inline HTTP) |
-| 384-416 | Data Transformers (JSLT — Mendix 11.9+) |
-| 417-454 | JSON Structures & Mappings |
-| 455-526 | Complete Pipeline Example |
-| 527-557 | Published REST: Authentication Parameters |
-| 558-567 | Mendix Validation Rules |
-| 568-588 | BSON Types Reference |
+| 111-366 | Approach 1: REST Client (Manual) |
+| 367-412 | Approach 2: REST CALL (Inline HTTP) |
+| 413-445 | Data Transformers (JSLT — Mendix 11.9+) |
+| 446-483 | JSON Structures & Mappings |
+| 484-555 | Complete Pipeline Example |
+| 556-586 | Published REST: Authentication Parameters |
+| 587-596 | Mendix Validation Rules |
+| 597-617 | BSON Types Reference |
 
 <!-- /skill-index -->
 # REST Integration Skill
@@ -51,7 +51,7 @@ https://converter.swagger.io) and import the converted file:
 
 ```sql
 mdl 1;
--- From a local file (relative to the .mpr file)
+-- From a local file (next to the .mdl script, else relative to the .mpr file)
 create or modify consumed rest service CapitalModule.CapitalAPI (
   OpenAPI: 'specs/capital.json'
 );
@@ -292,6 +292,35 @@ begin
   return $Weather;
 end;
 ```
+
+**Base URL per environment.** A client's `BaseUrl` literal is the same everywhere. To
+read it from a constant, make it **dynamic** — Studio Pro's *Dynamic* option in the Base
+URL dialog — and have each call set it:
+
+```sql
+mdl 1;
+create constant Module.OpenMeteoUrl ( Type: String, DefaultValue: 'https://api.open-meteo.com/v1' );
+create or modify consumed rest service Module.OpenMeteoAPI (
+  BaseUrl: dynamic 'https://api.open-meteo.com/v1',   -- design-time value only
+  Authentication: none
+)
+{
+  operation GetForecast (
+    Method: get,
+    Path: '/forecast',
+    Response: json
+  )
+};
+create microflow Module.ACT_GetForecast ()
+begin
+  send rest request Module.OpenMeteoAPI.GetForecast with (baseUrl = @Module.OpenMeteoUrl);
+  return;
+end;
+```
+
+Once a base URL is dynamic **every** `send rest request` of that client has to set
+`baseUrl`, or `mx check` reports CE7054; making it fixed again leaves each call naming a
+parameter that is gone (CE1613). `exec` warns in both cases.
 
 **CRITICAL**: After `send rest request`, the response is in `$latestHttpResponse` (System.HttpResponse):
 - `$latestHttpResponse/content` — response body (String)
@@ -562,7 +591,7 @@ create or modify published rest service Shop.Api (
 | Every operation MUST have an Accept header | CE7062 | Auto-added by serializer if missing |
 | POST/PUT/PATCH MUST have a body | CE7064 | Auto-added by serializer (empty JSON body) |
 | Template placeholders must match parameters | CE7056 | `{name}` requires a parameter named `name` |
-| No custom error handling on SEND REST REQUEST | CE6035 | Always uses abort-on-error semantics |
+| `on error continue` on SEND REST REQUEST | CE6035 | Use a custom handler, `on error [without rollback] begin … end error`, which builds |
 | Data Transformer requires 11.9+ | version check | `checkFeature("integration", "data_transformer", ...)` |
 
 ## BSON Types Reference

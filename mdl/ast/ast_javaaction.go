@@ -48,6 +48,10 @@ type CreateJavaActionStmt struct {
 	// ExposedBitmaps are the ICON/IMAGE clauses. An omitted one is preserved.
 	ExposedBitmaps []ExposeBitmap
 	CreateOrModify bool // true for CREATE OR MODIFY / CREATE OR REPLACE
+	// Excluded is `@excluded` before CREATE (the Java half of ako/mxcli#3160).
+	// Absent on CREATE OR MODIFY preserves the stored exclusion rather than
+	// clearing it (#914).
+	Excluded bool
 }
 
 func (s *CreateJavaActionStmt) isStatement() {}
@@ -91,6 +95,9 @@ type CreateJavaScriptActionStmt struct {
 	ExposedBitmaps []ExposeBitmap
 	Platform       string // PLATFORM Web|Native|Hybrid|All (default Web)
 	CreateOrModify bool   // true for CREATE OR MODIFY / CREATE OR REPLACE
+	// Excluded is `@excluded` before CREATE (ako/mxcli#3160). Absent on CREATE
+	// OR MODIFY preserves the stored exclusion rather than clearing it (#914).
+	Excluded bool
 }
 
 func (s *CreateJavaScriptActionStmt) isStatement() {}

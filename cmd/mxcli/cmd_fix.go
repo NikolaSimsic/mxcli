@@ -36,7 +36,13 @@ as a side effect — measured on 11.12.1, rename-design-properties turned 1,866
 
 These subcommands run the tool, read its result back out, restore the v2
 storage, and write the changed units into it with mxcli's own writer. The fix
-persists; the format survives. An MPR v1 project is passed straight through.`,
+persists; the format survives. An MPR v1 project is passed straight through.
+
+Every subcommand that writes holds the project's write lock (.mxcli/write.lock)
+for its run, as exec does, so two writers never work on one project at once: a
+second one waits, and after a minute is refused with exit 75 ("try again
+later"). 'fix hashes' without --repair and 'fix property-sets --dry-run' only
+read, and take no lock.`,
 }
 
 var fixDesignPropertiesCmd = &cobra.Command{
@@ -112,25 +118,51 @@ func runFixTool(cmd *cobra.Command, subcommand, what string) error {
 	mendixVer, _ := reader.GetMendixVersion()
 	_ = reader.Disconnect()
 
-	var mxPath string
-	if mxOverride != "" || mendixVer == "" {
-		mxPath, err = docker.ResolveMxForVersion(mxOverride, mendixVer)
+	mxPath, err := resolveFixToolMx(mxOverride, mprPath, mendixVer, out)
+	if err != nil {
+		return err
+	}
+
+	// The tool rewrites the project, so it runs under the project's write lock,
+	// as exec does: two `fix widgets` runs at once deleted a third of an app,
+	// and an exec started beside one went ahead unwarned (ako/mxcli#2999).
+	// Taken once mx is found, so a first-time download holds up no one.
+	return withProjectWriteLock(mprPath, "fix "+cmd.Name(), cmd.ErrOrStderr(), func() error {
+		fmt.Fprintf(out, "Updating %s in %s (Mendix %s)...\n", what, mprPath, mendixVer)
+		res, err := runFixToolPreservingFormat(mxPath, mprPath, subcommand, out, cmd.ErrOrStderr())
 		if err != nil {
-			return fmt.Errorf("locate mx for Mendix %s: %w\nhint: run 'mxcli setup mxbuild -p %s'", mendixVer, err, mprPath)
+			return err
+		}
+		reportFix(out, what, res)
+		return nil
+	})
+}
+
+// runFixToolPreservingFormat runs the tool; a variable so a test can stand in
+// for mx.
+var runFixToolPreservingFormat = docker.RunToolPreservingFormat
+
+// resolveFixToolMx finds the mx a fix tool runs; a variable so a test can
+// stand in for it.
+var resolveFixToolMx = func(mxOverride, mprPath, mendixVer string, out io.Writer) (string, error) {
+	var mxPath string
+	var err error
+	if mxOverride != "" {
+		if mxPath, err = fixOverrideMx(mxOverride, mendixVer); err != nil {
+			return "", fmt.Errorf("locate mx for Mendix %s: %w\nhint: run 'mxcli setup mxbuild -p %s'", mendixVer, err, mprPath)
+		}
+	} else if mendixVer == "" {
+		mxPath, err = docker.ResolveMxForVersion("", mendixVer)
+		if err != nil {
+			return "", fmt.Errorf("locate mx for Mendix %s: %w\nhint: run 'mxcli setup mxbuild -p %s'", mendixVer, err, mprPath)
 		}
 	} else if mxPath, err = resolveFixMx("", mendixVer, runtime.GOOS, docker.LocalMxForVersion, func(v string) (string, error) {
 		return docker.ResolveMxForNewProject(v, out)
 	}); err != nil {
-		return err
+		return "", err
 	}
 
-	fmt.Fprintf(out, "Updating %s in %s (Mendix %s)...\n", what, mprPath, mendixVer)
-	res, err := docker.RunToolPreservingFormat(mxPath, mprPath, subcommand, out, cmd.ErrOrStderr())
-	if err != nil {
-		return err
-	}
-	reportFix(out, what, res)
-	return nil
+	return mxPath, nil
 }
 
 func reportFix(out io.Writer, what string, res *docker.HarvestResult) {
@@ -158,6 +190,18 @@ func reportFix(out io.Writer, what string, res *docker.HarvestResult) {
 	}
 	for _, r := range res.Removed {
 		fmt.Fprintf(out, "  Note: the tool removed a unit this did not remove: %s\n", r)
+	}
+	// A value the tool changed is one the project set and no longer has —
+	// update-widgets resets a property the widget's editorConfig hides
+	// (ako/mxcli#2507). Said, so a script that sets it is fixed at the source.
+	if n := len(res.ValueChanges); n > 0 {
+		fmt.Fprintf(out, "  Values reset: %d widget(s) had property values the tool replaced with the widget's defaults:\n", n)
+		for _, c := range res.ValueChanges {
+			fmt.Fprintf(out, "    %s\n", c)
+		}
+		fmt.Fprintln(out, "  These are typically properties the widget hides for the values given (its editorConfig). A")
+		fmt.Fprintln(out, "  script that sets them will set them again: leave them out of it, or change the values")
+		fmt.Fprintln(out, "  that hide them.")
 	}
 	if n := len(res.LeftAsStored); n > 0 {
 		fmt.Fprintf(out, "  Left as stored: %d unit(s) the tool re-saved that hold no widget (re-encoded only):\n", n)

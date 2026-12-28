@@ -154,9 +154,8 @@ func (b *Backend) ListConsumedRestServices() ([]*model.ConsumedRestService, erro
 		}
 		svc.ID = model.ID(g.ID())
 		svc.TypeName = "Rest$ConsumedRestService"
-		if vt, ok := g.BaseUrl().(*genRest.ValueTemplate); ok && vt != nil {
-			svc.BaseUrl = vt.Value()
-		}
+		svc.BaseUrl, svc.BaseUrlConstant = restBaseURL(g.BaseUrl())
+		svc.BaseUrlDynamic = restBaseURLDynamic(g.BaseUrlParameter())
 		if auth, ok := g.AuthenticationScheme().(*genRest.BasicAuthenticationScheme); ok && auth != nil {
 			a := &model.RestAuthentication{Scheme: "Basic"}
 			a.Username = restValueOf(auth.Username())
@@ -355,6 +354,34 @@ func restDataTypeName(dt element.Element) string {
 
 // restValueOf extracts a string from a polymorphic Rest$Value (StringValue or
 // ConstantValue), mirroring the legacy extractRestValue.
+// restBaseURL reads a consumed REST service's base URL: a literal
+// (Rest$ValueTemplate) or the constant it is read from (Rest$ConstantValue).
+// Only the literal was read, so a service configured per environment had no
+// base URL at all (ako/mxcli#2426).
+func restBaseURL(el element.Element) (literal, constant string) {
+	switch v := el.(type) {
+	case *genRest.ValueTemplate:
+		if v != nil {
+			return v.Value(), ""
+		}
+	case *genRest.ConstantValue:
+		if v != nil {
+			return "", v.ValueQualifiedName()
+		}
+	}
+	return "", ""
+}
+
+// restBaseURLDynamic reports a service whose base URL is Dynamic in Studio
+// Pro's Base URL dialog: it then has a BaseUrlParameter, and each Send REST
+// request activity maps that parameter, so BaseUrl holds only the
+// design-time value (ako/mxcli#2971). Studio Pro does not store a constant
+// in BaseUrl itself; Mendix 11.17 rejects a Rest$ConstantValue there.
+func restBaseURLDynamic(el element.Element) bool {
+	p, ok := el.(*genRest.RestParameter)
+	return ok && p != nil
+}
+
 func restValueOf(el element.Element) string {
 	switch v := el.(type) {
 	case *genRest.StringValue:
@@ -421,7 +448,6 @@ func (b *Backend) ListPublishedRestServices() ([]*model.PublishedRestService, er
 		for _, pEl := range g.ParametersItems() {
 			if p, ok := pEl.(*genRest.RestOperationParameter); ok {
 				param := publishedRestParameterFromGen(p)
-				param.ID = model.ID(p.ID())
 				svc.Parameters = append(svc.Parameters, param)
 			}
 		}
@@ -430,7 +456,7 @@ func (b *Backend) ListPublishedRestServices() ([]*model.PublishedRestService, er
 			if !ok {
 				continue
 			}
-			resource := &model.PublishedRestResource{Name: res.Name()}
+			resource := &model.PublishedRestResource{Name: res.Name(), Documentation: res.Documentation()}
 			resource.ID = model.ID(res.ID())
 			resource.TypeName = "Rest$PublishedRestServiceResource"
 			for _, opEl := range res.OperationsItems() {
@@ -555,6 +581,7 @@ func businessEventDefinitionFromGen(def *genBe.BusinessEventDefinition) *model.B
 					Description:   attr.Description(),
 					AttributeType: businessEventAttrType(attr.AttributeType()),
 				}
+				ma.Length, ma.LengthSet = storedStringLength(attr.AttributeType())
 				ma.ID = model.ID(attr.ID())
 				ma.TypeName = "BusinessEvents$MessageAttribute"
 				message.Attributes = append(message.Attributes, ma)
@@ -564,6 +591,24 @@ func businessEventDefinitionFromGen(def *genBe.BusinessEventDefinition) *model.B
 		d.Channels = append(d.Channels, channel)
 	}
 	return d
+}
+
+// storedStringLength is a String attribute type's stored Length and whether it
+// stores one: the generated accessor reads 0 both for unlimited and for a type
+// stored with no length, which the build reads as 200 (ako/mxcli#2490).
+func storedStringLength(el element.Element) (int, bool) {
+	if el == nil || el.TypeName() != "DomainModels$StringAttributeType" {
+		return 0, false
+	}
+	v, err := el.Raw().LookupErr("Length")
+	if err != nil {
+		return 0, false
+	}
+	n, ok := v.AsInt64OK()
+	if !ok {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // businessEventAttrType maps a gen attribute-type element's $Type to the short
@@ -735,9 +780,14 @@ func rawQueryTypeName(q *genDb.DatabaseQuery) string {
 	return v
 }
 
-// publishedRestParameterFromGen reads one Rest$RestOperationParameter.
+// publishedRestParameterFromGen reads one Rest$RestOperationParameter, with
+// its stored $ID. An operation's parameters were read without it, so a
+// rewrite minted fresh ones and the identity carry paired the stored $IDs by
+// position: after `drop operation`, each later operation's parameter took the
+// $ID of the parameter before it (ako/mxcli#3008).
 func publishedRestParameterFromGen(p *genRest.RestOperationParameter) *model.PublishedRestOperationParameter {
 	param := &model.PublishedRestOperationParameter{
+		ID:                 model.ID(p.ID()),
 		Name:               p.Name(),
 		ParameterType:      p.ParameterType(),
 		MicroflowParameter: p.MicroflowParameterQualifiedName(),

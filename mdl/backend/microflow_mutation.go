@@ -7,6 +7,17 @@ import (
 	"github.com/mendixlabs/mxcli/sdk/microflows"
 )
 
+// CaseBranchEdit is one declared branch of a `case` for SetCaseValues.
+type CaseBranchEdit struct {
+	// Values are the branch's declared values.
+	Values []string
+	// Stored are the values of the stored branch it is; nil for a new one.
+	Stored []string
+	// Body is a new branch's body; nil when it has none, or for a stored one
+	// (whose body is spliced by operations of its own).
+	Body *MicroflowFragment
+}
+
 // MicroflowFragment is what an `alter microflow` insert or replace splices in:
 // the objects and flows a fragment of MDL builds to, written exactly as
 // `create microflow` writes the same statements, and the two objects the
@@ -42,6 +53,13 @@ type MicroflowFragment struct {
 	// the script describes and the next run of it finds nothing to change
 	// (ako/mxcli#2311). nil keeps the splice's own vectors (an `alter`).
 	InCurve, OutCurve *FlowVectors
+	// EntryTo and ExitFrom are the sides the script states for the connector
+	// into the fragment's entry (its first statement's `@anchor(to: …)`) and
+	// out of its exit (its last statement's `@anchor(from: …)`), as Mendix
+	// numbers them. nil lets the splice face each end towards its neighbour.
+	// They were dropped: the fragment's own flows took them, the two the splice
+	// draws did not (ako/mxcli#3149).
+	EntryTo, ExitFrom *int
 }
 
 // FlowVectors are a sequence flow's two bezier control vectors as stored,
@@ -117,9 +135,27 @@ type MicroflowMutator interface {
 	// its caption, in place; the decision and its flows stay. A decision that
 	// calls a rule is refused.
 	SetCondition(target model.ID, expression, caption string) error
-	// Move sets where the top-level node target is drawn, and nothing else:
-	// its flows keep their ends, sides and curves (ako/mxcli#818).
+	// SetCaseValues puts the values of the `case` decision target on its
+	// branches, in place: a value that moves has its flow re-pointed, a new
+	// one gets a flow, a value no branch keeps loses its flow; a branch in
+	// removed (by its stored values) takes the activities on its path with
+	// it, and a branch with no stored values gets a path into the case's
+	// merge with its body. Every other node stays (ako/mxcli#2618).
+	SetCaseValues(target model.ID, branches []CaseBranchEdit, removed [][]string) error
+	// Move sets where the node target is drawn, and nothing else: its flows
+	// keep their ends, sides and curves (ako/mxcli#818). A node in a loop body
+	// is placed in the loop box's coordinates (ako/mxcli#2564).
 	Move(target model.ID, to model.Point) error
+	// FitLoop sizes the box of the loop target: to size when it is given (a
+	// stated @size), else to its body the way `create` sizes a loop — the
+	// body's right and bottom edges plus the padding, no smaller than minimum.
+	// The box keeps its centre. Used when the script moves the body's nodes
+	// (ako/mxcli#2564); a box that would be drawn over another node is refused.
+	FitLoop(target model.ID, size *model.Size, minimum model.Size) error
+	// Resize sets the box an activity or a decision target is drawn at, and
+	// nothing else: it keeps its centre, and its flows their ends, sides and
+	// curves (@size, ako/mxcli#2589). A loop is refused — FitLoop sizes it.
+	Resize(target model.ID, size model.Size) error
 	// Pin says the script states that a node is drawn at the point at — a
 	// stored node, or one a fragment places there. An insert or replace that
 	// would move the node drawn there to make room is refused instead, so the

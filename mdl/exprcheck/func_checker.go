@@ -145,7 +145,12 @@ var funcTable = map[string]funcSig{
 	// hallucinated; each was built against mxbuild 11.13.0 at 0 errors before
 	// being added here (the table is the sole allow-list MDL044 consults, and
 	// MDL044 is now enforced on the exec path).
-	"isNew":     {args: []TypeKind{KindAny}, ret: KindBoolean},
+	// isNew takes an object: measured on MxBuild 11.18.0 (check-gap f262),
+	// isNew of a String, an Integer or a list is CE0117; of an object it builds.
+	// Only the primitive cases are refused: the flow scope does not type list
+	// variables, so a list argument stays unjudged. isSynced/isSyncing were not
+	// measured on a non-object and stay open.
+	"isNew":     {args: []TypeKind{KindObject}, ret: KindBoolean},
 	"isSynced":  {args: []TypeKind{KindAny}, ret: KindBoolean},
 	"isSyncing": {args: []TypeKind{KindAny}, ret: KindBoolean},
 
@@ -197,8 +202,10 @@ var funcTable = map[string]funcSig{
 	// The "between dates" duration functions return Decimal in Mendix (e.g.
 	// daysBetween can be 1.5), so assigning one to an Integer/Long variable fails
 	// the build with CE0117 (findings #2). The "calendar" variants return whole
-	// units (Integer); millisecondsBetween returns a whole count (Long).
-	"millisecondsBetween":   {args: []TypeKind{KindDateTime, KindDateTime}, ret: KindLong},
+	// units (Integer). millisecondsBetween is a Decimal as well, not a Long:
+	// measured with mx check on Mendix 11.14.0, it unwrapped into an Integer or a
+	// Long variable or attribute is CE0117, into a Decimal clean (ako/mxcli#3081).
+	"millisecondsBetween":   {args: []TypeKind{KindDateTime, KindDateTime}, ret: KindDecimal},
 	"secondsBetween":        {args: []TypeKind{KindDateTime, KindDateTime}, ret: KindDecimal},
 	"minutesBetween":        {args: []TypeKind{KindDateTime, KindDateTime}, ret: KindDecimal},
 	"hoursBetween":          {args: []TypeKind{KindDateTime, KindDateTime}, ret: KindDecimal},
@@ -279,15 +286,68 @@ var funcTable = map[string]funcSig{
 	"dateTimeToDate": {args: []TypeKind{KindDateTime}, ret: KindDateTime, unverified: true},
 }
 
+// clientFuncTable overrides funcTable in a client expression — a page or a
+// nanoflow — for the built-ins whose client form takes fewer arguments. There
+// formatDecimal takes only the value and formats it by the user's locale, and
+// parseDecimal takes the value and an optional default but no format; the
+// microflow forms are CE0117. Measured with mx check on 11.18.0 in a dynamic
+// text's template parameter and a nanoflow `declare`, a microflow as the
+// control (ako/mxcli#3219, upstream mendixlabs/mxcli#2234). Mendix's
+// documentation of the two functions says the same. Add a row only when
+// measured.
+var clientFuncTable = map[string]funcSig{
+	"formatDecimal": {args: []TypeKind{KindDecimal}, ret: KindString},
+	"parseDecimal":  {args: []TypeKind{KindString, KindDecimal}, minArgs: 1, ret: KindDecimal},
+}
+
+// clientNotes explains each clientFuncTable row in the hint it produces: the
+// arity alone ("expects 1 argument") reads as a contradiction to anyone who
+// knows the microflow form.
+var clientNotes = map[string]string{
+	"formatDecimal": "In a page or nanoflow expression formatDecimal() takes only the value and formats it by the user's locale; " +
+		"a format or language tag is microflow-only. For a fixed pattern, fill a String attribute in a microflow.",
+	"parseDecimal": "In a page or nanoflow expression parseDecimal() takes the value and an optional Decimal default, no format; " +
+		"a format is microflow-only.",
+}
+
+// clientNote is the clientNotes entry for name, with a leading space, when the
+// hint came from a client signature; "" otherwise.
+func clientNote(name string, clientForm bool) string {
+	if !clientForm {
+		return ""
+	}
+	return " " + clientNotes[name]
+}
+
+// HasClientSignature reports whether a built-in takes different arguments in a
+// client expression (a page or a nanoflow) than in a microflow.
+func HasClientSignature(name string) bool {
+	_, ok := clientFuncTable[name]
+	return ok
+}
+
+// lookupFunc returns the signature of a built-in as ctx sees it.
+func lookupFunc(name string, ctx Context) (funcSig, bool) {
+	if ctx.Client {
+		if sig, ok := clientFuncTable[name]; ok {
+			return sig, true
+		}
+	}
+	sig, ok := funcTable[name]
+	return sig, ok
+}
+
 // checkCallExpr returns hints for arity (E006) and argument-kind (E005)
 // mismatches against the built-in function signature table. User-defined
 // microflow calls (CallExpr.Name containing a dot) are not checked here — they
 // require catalog lookup.
 func checkCallExpr(c *CallExpr, ctx Context) []Hint {
-	sig, ok := funcTable[c.Name]
+	sig, ok := lookupFunc(c.Name, ctx)
 	if !ok {
 		return nil
 	}
+	_, clientForm := clientFuncTable[c.Name]
+	clientForm = clientForm && ctx.Client
 	got := len(c.Args)
 	minA, maxA := sig.min(), len(sig.args)
 	if got < minA || (!sig.variadic && got > maxA) {
@@ -312,7 +372,7 @@ func checkCallExpr(c *CallExpr, ctx Context) []Hint {
 				Context:   fmt.Sprintf("call to %s()", c.Name),
 			},
 			YouWrote: fmt.Sprintf("%s(...) with %d argument(s)", c.Name, got),
-			Problem:  fmt.Sprintf("%s() expects %s argument(s), got %d.", c.Name, expectStr, got),
+			Problem:  fmt.Sprintf("%s() expects %s argument(s), got %d.", c.Name, expectStr, got) + clientNote(c.Name, clientForm),
 			Fix:      fixStr,
 			Reference: &hints.Reference{
 				FunctionName:    c.Name,
@@ -328,6 +388,28 @@ func checkCallExpr(c *CallExpr, ctx Context) []Hint {
 	for i, a := range c.Args {
 		k := argKind(a, ctx)
 		want := sig.accepts(i)
+		if c.Name == "toString" && k == KindObject {
+			// toString($Object) is CE0117 (check-gap sweep 11, MxBuild 11.18.0);
+			// its parameter is typed Any, which argAccepted never refuses.
+			out = append(out, Hint{
+				Code: "E005", Slug: "func-arg-type",
+				Severity: hints.SeverityError,
+				Where: hints.Location{
+					File: ctx.File, Line: a.Pos().Line, Column: a.Pos().Column,
+					Microflow: ctx.Microflow,
+					Context:   "argument 1 of toString()",
+				},
+				YouWrote: "toString(...) with an object",
+				Problem:  "toString() converts a value, not an object — the build fails CE0117 \"Error(s) in expression\".",
+				Fix:      "Pass one of the object's attributes, for example toString($Object/Name).",
+			})
+			continue
+		}
+		if k == KindList && c.Name == "length" {
+			// length of a list builds (measured clean on MxBuild 11.18.0,
+			// check-gap sweep 15), though the parameter is typed String.
+			continue
+		}
 		if argAccepted(want, k) {
 			continue
 		}
@@ -340,9 +422,9 @@ func checkCallExpr(c *CallExpr, ctx Context) []Hint {
 				Microflow: ctx.Microflow,
 				Context:   fmt.Sprintf("argument %d of %s()", i+1, c.Name),
 			},
-			YouWrote: fmt.Sprintf("%s(...) with a %s as argument %d", c.Name, typeKindName(k), i+1),
+			YouWrote: fmt.Sprintf("%s(...) with %s as argument %d", c.Name, withArticle(typeKindName(k)), i+1),
 			Problem: fmt.Sprintf("%s() argument %d must be %s, but this expression is %s — "+
-				"the build fails CE0117 \"Error(s) in expression\".", c.Name, i+1, wantStr, withArticle(typeKindName(k))),
+				"the build fails CE0117 \"Error(s) in expression\".", c.Name, i+1, wantStr, withArticle(typeKindName(k))) + clientNote(c.Name, clientForm),
 			Fix: argFix(want, k),
 			Reference: &hints.Reference{
 				FunctionName:    c.Name,
@@ -361,11 +443,39 @@ func checkCallExpr(c *CallExpr, ctx Context) []Hint {
 // DateTimes and [%CurrentUser%] is an object. Rather than change what every
 // other rule sees, the argument check types the date tokens and tolerates the
 // rest.
+//
+// An `if` is typed by its branches through this function, not inferKind:
+// `if … then [%CurrentDateTime%] else $X/Date` was a String to inferKind and
+// refused for a DateTime member, which mxbuild builds (ako/mxcli#2508). A
+// branch that is `empty` or unknown says nothing, so the other decides; two
+// branches that disagree are unknown, never a provable mismatch.
 func argKind(e RobustExpr, ctx Context) TypeKind {
-	if t, ok := unwrapParens(e).(*TokenExpr); ok {
-		name := strings.TrimSuffix(t.Token, "UTC")
+	switch n := unwrapParens(e).(type) {
+	case *TokenExpr:
+		name := strings.TrimSuffix(n.Token, "UTC")
 		if name == "CurrentDateTime" || strings.HasPrefix(name, "BeginOf") || strings.HasPrefix(name, "EndOf") {
 			return KindDateTime
+		}
+		return KindUnknown
+	case *IfThenElseExpr:
+		var then, els TypeKind = KindUnknown, KindUnknown
+		if n.Then != nil {
+			then = argKind(n.Then, ctx)
+		}
+		if n.Else != nil {
+			els = argKind(n.Else, ctx)
+		}
+		silent := func(k TypeKind) bool { return k == KindUnknown || k == KindEmpty }
+		switch {
+		case silent(then) && silent(els):
+			if then == KindEmpty && els == KindEmpty {
+				return KindEmpty
+			}
+			return KindUnknown
+		case silent(then):
+			return els
+		case silent(els), then == els:
+			return then
 		}
 		return KindUnknown
 	}
@@ -382,18 +492,33 @@ func argKind(e RobustExpr, ctx Context) TypeKind {
 // to Decimal, but a Decimal where an Integer or Long is expected is CE0117 —
 // `addDays($dt, 1.5)`, `substring($s, $d)`, `round($d, $d)`.
 func argAccepted(want []TypeKind, got TypeKind) bool {
-	switch got {
-	case KindBoolean, KindString, KindInteger, KindLong, KindDecimal, KindDateTime:
-	default:
+	if len(want) == 0 {
 		return true
 	}
-	if len(want) == 0 {
+	switch got {
+	case KindBoolean, KindString, KindInteger, KindLong, KindDecimal, KindDateTime:
+	case KindObject, KindList:
+		// An object or a list where every accepted kind is a primitive value:
+		// CE0117 for trim, toUpperCase, parseInteger, substring, addDays, round,
+		// contains and length of an object, and the same of a list (check-gap
+		// f265, measured on MxBuild 11.18.0). length of a list builds and is
+		// let through by the caller.
+		for _, w := range want {
+			if !isPrimitiveKind(w) {
+				return true
+			}
+		}
+		return false
+	default:
 		return true
 	}
 	for _, w := range want {
 		switch {
 		case w == KindAny || w == KindUnknown || w == got:
 			return true
+		case w == KindObject:
+			// An object parameter given a primitive value (isNew of a String
+			// or an Integer: CE0117, check-gap f262).
 		case w == KindDecimal && (got == KindInteger || got == KindLong):
 			return true
 		case (w == KindInteger || w == KindLong) && (got == KindInteger || got == KindLong):
@@ -404,6 +529,16 @@ func argAccepted(want []TypeKind, got TypeKind) bool {
 			// Object, …): nothing to compare against.
 			return true
 		}
+	}
+	return false
+}
+
+// isPrimitiveKind is a kind argAccepted compares: a plain value, not an
+// object, a list, an enumeration or a kind left open.
+func isPrimitiveKind(k TypeKind) bool {
+	switch k {
+	case KindBoolean, KindString, KindInteger, KindLong, KindDecimal, KindDateTime:
+		return true
 	}
 	return false
 }

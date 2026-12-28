@@ -130,12 +130,17 @@ func extractCustomWidgetType(ctx *ExecContext, w map[string]any) string {
 		case "com.mendix.widget.web.image.Image":
 			return "image"
 		default:
-			// Extract last part of widget ID and uppercase it
+			// The last part of the widget ID, lowercased. It routes describe,
+			// so it must not name a dedicated branch: those were written for
+			// the web widgets matched above, and another widget ending in the
+			// same segment — the native Gallery and Image — was described as
+			// the web one and rebuilt as it on re-run.
 			parts := strings.Split(widgetID, ".")
-			if len(parts) > 0 {
-				return strings.ToLower(parts[len(parts)-1])
+			seg := strings.ToLower(parts[len(parts)-1])
+			if isKnownCustomWidgetType(seg) {
+				return "customwidget"
 			}
-			return strings.ToLower(widgetID)
+			return seg
 		}
 	}
 	return ""
@@ -434,20 +439,11 @@ func extractDataGrid2Column(ctx *ExecContext, colObj map[string]any, colPropKeyM
 			continue
 		}
 		if propKey == "tooltip" {
-			if textTemplate, ok := value["TextTemplate"].(map[string]any); ok && textTemplate != nil {
-				if template, ok := textTemplate["Template"].(map[string]any); ok && template != nil {
-					items := getBsonArrayElements(template["Items"])
-					for _, item := range items {
-						itemMap, ok := item.(map[string]any)
-						if !ok {
-							continue
-						}
-						if text := extractString(itemMap["Text"]); text != "" {
-							col.Tooltip = text
-							break
-						}
-					}
-				}
+			// Its parameters too: a `{1}` without them is CE0720 on a rewrite
+			// from DESCRIBE (ako/mxcli#3153).
+			if text, tt := extractTextTemplateText(ctx, value); text != "" {
+				col.Tooltip = text
+				col.TooltipParams = extractTextTemplateParameters(ctx, tt)
 			}
 			continue
 		}
@@ -456,7 +452,7 @@ func extractDataGrid2Column(ctx *ExecContext, colObj map[string]any, colPropKeyM
 		// alphabetically, which puts dynamicText before header — the old
 		// "first TextTemplate is the header" heuristic was wrong for that order.
 		if propKey == "header" {
-			if text, tt := extractTextTemplateText(value); text != "" {
+			if text, tt := extractTextTemplateText(ctx, value); text != "" {
 				col.Caption = text
 				col.CaptionParams = extractTextTemplateParameters(ctx, tt)
 				foundHeader = true
@@ -464,7 +460,7 @@ func extractDataGrid2Column(ctx *ExecContext, colObj map[string]any, colPropKeyM
 			continue
 		}
 		if propKey == "dynamicText" {
-			if text, tt := extractTextTemplateText(value); text != "" {
+			if text, tt := extractTextTemplateText(ctx, value); text != "" {
 				col.DynamicText = text
 				col.DynamicTextParams = extractTextTemplateParameters(ctx, tt)
 			}
@@ -510,29 +506,16 @@ func extractDataGrid2Column(ctx *ExecContext, colObj map[string]any, colPropKeyM
 		}
 
 		// Check for TextTemplate (could be header or dynamicText property)
-		if textTemplate, ok := value["TextTemplate"].(map[string]any); ok && textTemplate != nil {
-			template, ok := textTemplate["Template"].(map[string]any)
-			if ok && template != nil {
-				items := getBsonArrayElements(template["Items"])
-				for _, item := range items {
-					itemMap, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					if text := extractString(itemMap["Text"]); text != "" {
-						if !foundHeader {
-							// First TextTemplate with text is the header
-							col.Caption = text
-							col.CaptionParams = extractTextTemplateParameters(ctx, textTemplate)
-							foundHeader = true
-						} else if col.DynamicText == "" {
-							// Second TextTemplate is dynamicText (if showContentAs = dynamicText)
-							col.DynamicText = text
-							col.DynamicTextParams = extractTextTemplateParameters(ctx, textTemplate)
-						}
-						break
-					}
-				}
+		if text, textTemplate := extractTextTemplateText(ctx, value); text != "" {
+			if !foundHeader {
+				// First TextTemplate with text is the header
+				col.Caption = text
+				col.CaptionParams = extractTextTemplateParameters(ctx, textTemplate)
+				foundHeader = true
+			} else if col.DynamicText == "" {
+				// Second TextTemplate is dynamicText (if showContentAs = dynamicText)
+				col.DynamicText = text
+				col.DynamicTextParams = extractTextTemplateParameters(ctx, textTemplate)
 			}
 		}
 	}
@@ -549,7 +532,7 @@ func extractDataGrid2ControlBar(ctx *ExecContext, w map[string]any) []rawWidget 
 // WidgetValue's TextTemplate (Forms$ClientTemplate → Texts$Text → Items[]).
 // Returns the text and the TextTemplate map so callers can also pull
 // Parameters from it. Returns ("", nil) when the value has no template text.
-func extractTextTemplateText(value map[string]any) (string, map[string]any) {
+func extractTextTemplateText(ctx *ExecContext, value map[string]any) (string, map[string]any) {
 	textTemplate, ok := value["TextTemplate"].(map[string]any)
 	if !ok || textTemplate == nil {
 		return "", nil
@@ -558,14 +541,13 @@ func extractTextTemplateText(value map[string]any) (string, map[string]any) {
 	if !ok || template == nil {
 		return "", nil
 	}
-	for _, item := range getBsonArrayElements(template["Items"]) {
-		itemMap, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		if text := extractString(itemMap["Text"]); text != "" {
-			return text, textTemplate
-		}
+	// The project's default language, as for every other text DESCRIBE prints.
+	// The first stored translation showed English on a Dutch-default app while
+	// `set` compared with the Dutch text (ako/mxcli#3165), and a template whose
+	// default-language text was cleared came back as another language's text
+	// (ako/mxcli#3153).
+	if text := selectTranslationText(getBsonArrayElements(template["Items"]), describeDefaultLanguage(ctx)); text != "" {
+		return text, textTemplate
 	}
 	return "", nil
 }
@@ -987,7 +969,7 @@ func extractCustomWidgetPropertyAttributeRef(ctx *ExecContext, w map[string]any,
 		}
 		if attrRef, ok := value["AttributeRef"].(map[string]any); ok && attrRef != nil {
 			if attr, ok := attrRef["Attribute"].(string); ok && attr != "" {
-				return describeAttr(ctx, attr)
+				return filterAttributeMDL(ctx, attrRef, attr)
 			}
 		}
 	}
@@ -1238,6 +1220,19 @@ func extractCustomWidgetPropertySelection(ctx *ExecContext, w map[string]any, pr
 }
 
 // extractCustomWidgetPropertyAttributes extracts attribute references from a CustomWidget property.
+// filterAttributeMDL renders a filter widget's stored attribute: `Assoc/…/Attr`
+// when its AttributeRef carries association hops (ako/mxcli#2234), else the
+// attribute as describeAttr shows it. The final attribute alone would
+// re-execute against the grid's entity — another binding, or a refusal.
+func filterAttributeMDL(ctx *ExecContext, attrRef map[string]any, attr string) string {
+	if attrRef["EntityRef"] != nil {
+		if path := columnAttributeFromRef(ctx, attrRef); strings.Contains(path, "/") {
+			return path
+		}
+	}
+	return describeAttr(ctx, attr)
+}
+
 func extractCustomWidgetPropertyAttributes(ctx *ExecContext, w map[string]any, propertyKey string) []string {
 	obj, ok := w["Object"].(map[string]any)
 	if !ok {
@@ -1288,7 +1283,7 @@ func extractCustomWidgetPropertyAttributes(ctx *ExecContext, w map[string]any, p
 				// Check for AttributeRef
 				if attrRef, ok := objValue["AttributeRef"].(map[string]any); ok && attrRef != nil {
 					if attr, ok := attrRef["Attribute"].(string); ok && attr != "" {
-						result = append(result, describeAttr(ctx, attr))
+						result = append(result, filterAttributeMDL(ctx, attrRef, attr))
 					}
 				}
 			}
@@ -1411,7 +1406,7 @@ func extractExplicitProperties(ctx *ExecContext, w map[string]any, enclosingEnti
 		// A text-template property: its text, plus the `{N}` bindings under the
 		// `<Key>Params` companion. An unset or widget-hidden template stores a
 		// null or an empty ClientTemplate and yields "", so it emits nothing.
-		if text, tt := extractTextTemplateText(value); text != "" {
+		if text, tt := extractTextTemplateText(ctx, value); text != "" {
 			result = append(result, rawExplicitProp{
 				Key:       propKey,
 				Value:     text,
@@ -1432,6 +1427,36 @@ func extractExplicitProperties(ctx *ExecContext, w map[string]any, enclosingEnti
 					Key:       propKey,
 					Value:     expr,
 					ValueType: "Expression",
+				})
+			}
+			continue
+		}
+
+		// An image property: the collection entry in the value's Image. It is
+		// never in PrimitiveValue, where an earlier exec stored the native
+		// Image's `imageObject` — mx reads that as no image, so printing it
+		// described an image the page does not show (ako/mxcli#2921).
+		if valueTypes[typePointerID] == "Image" {
+			if img := extractString(value["Image"]); img != "" {
+				result = append(result, rawExplicitProp{
+					Key:       propKey,
+					Value:     img,
+					ValueType: "Image",
+				})
+			}
+			continue
+		}
+
+		// A file property: it binds only the object in context, stored as an
+		// EntityRef to its entity, and is written `file: $currentObject`
+		// (ako/mxcli#3106).
+		if valueTypes[typePointerID] == "File" {
+			if ref, ok := value["EntityRef"].(map[string]any); ok && extractString(ref["Entity"]) != "" {
+				result = append(result, rawExplicitProp{
+					Key:       propKey,
+					Value:     imageObjectVariable,
+					ValueType: "File",
+					IsRef:     true,
 				})
 			}
 			continue
@@ -1517,6 +1542,11 @@ func extractImageProperties(ctx *ExecContext, w map[string]any, widget *rawWidge
 	widget.Responsive = extractCustomWidgetPropertyString(ctx, w, "responsive")
 	widget.OnClickType = extractCustomWidgetPropertyString(ctx, w, "onClickType")
 	widget.Action = extractCustomWidgetPropertyAction(ctx, w, "onClick")
+	widget.IconSize = extractCustomWidgetPropertyString(ctx, w, "iconSize")
+	// A background image holds widgets in its `content` slot; without these two
+	// a rewrite from DESCRIBE deleted them (ako/mxcli#3143).
+	widget.IsBackgroundImage = extractCustomWidgetPropertyString(ctx, w, "isBackgroundImage")
+	widget.ChildSlots = extractChildSlots(ctx, w, widget.EntityContext)
 }
 
 // extractCustomWidgetPropertyTextTemplate extracts the text of a TextTemplate
@@ -1549,7 +1579,7 @@ func extractCustomWidgetPropertyTextTemplate(ctx *ExecContext, w map[string]any,
 			continue
 		}
 		// Extract text from TextTemplate
-		if text, tt := extractTextTemplateText(value); text != "" {
+		if text, tt := extractTextTemplateText(ctx, value); text != "" {
 			return text, extractTextTemplateParameters(ctx, tt)
 		}
 	}
@@ -1665,29 +1695,12 @@ func extractCustomWidgetPropertyAction(ctx *ExecContext, w map[string]any, prope
 		if !ok || action == nil {
 			continue
 		}
-		actionType := extractString(action["$Type"])
-		switch actionType {
-		case "Forms$MicroflowAction", "Pages$MicroflowClientAction":
-			if settings, ok := action["MicroflowSettings"].(map[string]any); ok {
-				if mf := extractString(settings["Microflow"]); mf != "" {
-					return "call microflow " + mf
-				}
-			}
-		case "Forms$CallNanoflowClientAction", "Pages$CallNanoflowClientAction":
-			if settings, ok := action["NanoflowSettings"].(map[string]any); ok {
-				if nf := extractString(settings["Nanoflow"]); nf != "" {
-					return "call nanoflow " + nf
-				}
-			}
-		case "Forms$FormAction", "Pages$FormAction":
-			if settings, ok := action["PageSettings"].(map[string]any); ok {
-				if page := extractString(settings["Page"]); page != "" {
-					return "show page " + page
-				}
-			}
-		case "Forms$NoAction", "Pages$NoAction":
-			return ""
-		}
+		// The shared client-action renderer reads every stored shape — a page
+		// in FormSettings.Form as well as PageSettings.Page, parameters, the
+		// `with ( … )` settings. A private switch here looked only in
+		// PageSettings, so an Image's show-page click action, stored in
+		// FormSettings, described as nothing (ako/mxcli#3010).
+		return renderClientActionMDL(ctx, action)
 	}
 	return ""
 }

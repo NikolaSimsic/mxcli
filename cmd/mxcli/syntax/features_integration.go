@@ -10,9 +10,9 @@ func init() {
 		Summary: "Unified discovery of all external services and integration assets",
 		Keywords: []string{
 			"integration", "services", "external", "contract",
-			"odata", "rest", "business events", "database",
+			"odata", "rest", "business events", "database", "change data capture",
 		},
-		Syntax:  "LIST CONSUMED ODATA SERVICES [IN Module];\nLIST CONSUMED REST SERVICES [IN Module];\nLIST PUBLISHED REST SERVICES [IN Module];\nLIST BUSINESS EVENT SERVICES [IN Module];\nLIST DATABASE CONNECTIONS [IN Module];\nLIST EXTERNAL ENTITIES [IN Module];\nLIST EXTERNAL ACTIONS [IN Module];",
+		Syntax:  "LIST CONSUMED ODATA SERVICES [IN Module];\nLIST CONSUMED REST SERVICES [IN Module];\nLIST PUBLISHED REST SERVICES [IN Module];\nLIST BUSINESS EVENT SERVICES [IN Module];\nLIST CHANGE DATA CAPTURE SERVICES [IN Module];\nLIST DATABASE CONNECTIONS [IN Module];\nLIST EXTERNAL ENTITIES [IN Module];\nLIST EXTERNAL ACTIONS [IN Module];",
 		Example: "LIST CONSUMED ODATA SERVICES;\nLIST CONSUMED REST SERVICES IN MyModule;\nLIST EXTERNAL ENTITIES;\nSELECT * FROM CATALOG.CONSUMED_REST_SERVICES;",
 		SeeAlso: []string{"odata", "rest", "sql", "business-events"},
 	})
@@ -35,12 +35,14 @@ func init() {
 		Path: "odata.consume",
 		Features: []string{"integration/odata_client", "microflows/call_external_action", "microflows/call_external_action_arguments",
 			"microflows/call_external_action_include_associations"},
-		Summary: "Create consumed OData services and external entities",
+		Summary: "Create consumed OData services and external entities; refresh a changed contract",
 		Keywords: []string{
 			"create consumed odata service", "create odata client", "odata client", "consume odata", "external entity",
 			"metadata url", "odata4", "headers", "proxy",
 			"configurationmicroflow", "headersmicroflow", "service url",
 			"call external action", "include associations", "associations to include",
+			"refresh", "refresh contract", "refresh metadata", "update metadata",
+			"metadata changed", "contract changed", "re-import",
 		},
 		Syntax: "CREATE CONSUMED ODATA SERVICE Module.Name (\n" +
 			"  Version: '1.0',\n" +
@@ -60,11 +62,22 @@ func init() {
 			"[HEADERS ('Key': 'Value')];\n\n" +
 			"ALTER CONSUMED ODATA SERVICE Module.Name SET (Key: value, ...);  -- CREATE's keys\n" +
 			"ALTER PUBLISHED ODATA SERVICE Module.Name SET (Key: value, ...);\n\n" +
+			"-- Refreshing a changed contract: ALTER ... SET (MetadataUrl: ...) only\n" +
+			"-- stores the URL; it does not re-read $metadata. Re-run the client's\n" +
+			"-- CREATE OR MODIFY CONSUMED ODATA SERVICE (DESCRIBE prints it), which\n" +
+			"-- re-reads it (\"Refreshed $metadata: ...\", or \"Unchanged\"), then\n" +
+			"-- CREATE OR MODIFY EXTERNAL ENTITIES FROM Module.Name, which updates the\n" +
+			"-- external entities in place. Do not DROP the client to refresh: that\n" +
+			"-- deletes its external entities.\n\n" +
 			"CREATE EXTERNAL ENTITY Module.Name\n" +
 			"  FROM CONSUMED ODATA SERVICE Module.Client\n" +
 			"  (EntitySet: 'Name', RemoteName: 'Name')\n" +
-			"  (Attr: Type, ...);\n\n" +
-			"CREATE EXTERNAL ENTITIES FROM Module.Client\n" +
+			"  (Attr: Type, ...);\n" +
+			"-- Each Attr is the contract property of that name, mapped as the bulk\n" +
+			"-- import maps it; the key must be listed, and no list takes them all.\n" +
+			"-- A name the contract lacks, a type it does not publish, or a Countable/\n" +
+			"-- Creatable/Deletable it contradicts (CE6630) is refused.\n\n" +
+			"CREATE [OR MODIFY] EXTERNAL ENTITIES FROM Module.Client\n" +
 			"  [INTO Module] [ENTITIES (Name1, Name2)];\n\n" +
 			"ALTER ENTITY Module.Name SET (AllowCreateChangeLocally: true);\n\n" +
 			"DROP EXTERNAL ENTITY [IF EXISTS] Module.Name;  -- refuses a local entity\n\n" +
@@ -255,6 +268,7 @@ func init() {
 			"file document", "filedocument", "download", "httpresponse",
 			"body binary", "binary", "upload", "post binary",
 			"headers", "authentication", "basic auth", "timeout", "request body", "template",
+			"commit", "mapping commit", "mapping parameter",
 		},
 		Syntax: "[$Var =] CALL REST SERVICE GET|POST|PUT|PATCH|DELETE ('<url>' [WITH ({1} = expr, ...)] | <expr>) [(\n" +
 			"  Headers: ('Name': expr, ...),\n" +
@@ -264,7 +278,13 @@ func init() {
 			"      | BINARY <expr>\n" +
 			"      | <expr>,\n" +
 			"  Timeout: <seconds>,\n" +
+			"  Commit: Yes | YesWithoutEvents | No,   -- RETURNS MAPPING only\n" +
+			"  Parameter: $Obj,                       -- RETURNS MAPPING only\n" +
 			")] RETURNS <one of> [ON ERROR ...];\n\n" +
+			"-- Commit and Parameter configure the response's import mapping, as in\n" +
+			"-- `import from mapping … (Parameter: $Obj, Commit: No)`. Commit defaults\n" +
+			"-- to YesWithoutEvents (describe prints any other value); Parameter is the\n" +
+			"-- mapping's input object, required exactly when the mapping declares one.\n\n" +
 			"-- The method, URL, RETURNS and ON ERROR are words; the settings of the\n" +
 			"-- activity's dialog are one property list after the URL (ADR-0013),\n" +
 			"-- keyed as the consumed REST service names them. Every key is optional.\n" +
@@ -374,8 +394,43 @@ func init() {
 	})
 
 	Register(SyntaxFeature{
+		Path:     "authentication",
+		Features: []string{"integration/authentication_document"},
+		Summary:  "CREATE AUTHENTICATION — a Mendix 11.18 document holding one set of outbound credentials",
+		Keywords: []string{
+			"authentication", "authentications", "create authentication", "list authentications",
+			"describe authentication", "drop authentication", "credentials", "oauth", "client credentials",
+			"basic authentication", "token endpoint", "scopes", "authentication document",
+		},
+		Syntax: "[/** documentation */]\n" +
+			"CREATE [OR MODIFY] AUTHENTICATION Module.Name [FOLDER 'path'] BASIC (\n" +
+			"  Username: @Module.Constant,\n  Password: @Module.Constant\n);\n\n" +
+			"CREATE [OR MODIFY] AUTHENTICATION Module.Name [FOLDER 'path'] OAUTH CLIENT CREDENTIALS (\n" +
+			"  ClientId: @Module.Constant,\n  ClientSecret: @Module.Constant,\n" +
+			"  TenantId: @Module.Constant,\n  TokenEndPoint: @Module.Constant,\n" +
+			"  [Scopes: ('scope1', 'scope2'),]\n  [Audience: '…', ProviderName: '…', WellKnownEndPoint: '…']\n);\n\n" +
+			"LIST AUTHENTICATIONS [IN Module];\nDESCRIBE AUTHENTICATION Module.Name;\nDROP AUTHENTICATION Module.Name;\n\n" +
+			"Mendix 11.18+ (beta). Every credential is a String constant: Studio Pro\n" +
+			"stores the constant's name, never a literal, so a value is written\n" +
+			"@Module.Constant and the constant must exist. Basic needs Username and\n" +
+			"Password; client credentials needs ClientId, ClientSecret, TenantId\n" +
+			"and TokenEndPoint (mxbuild: CE0166).\n\n" +
+			"CREATE OR MODIFY keeps the document's identity, its Excluded flag and\n" +
+			"what the statement leaves out of its documentation. The OAuth 2.0\n" +
+			"authorization-code detail type is read but not written: DESCRIBE\n" +
+			"prints a comment for it. The catalog's authentications table lists\n" +
+			"the documents, and refs holds a `read` edge to each constant.",
+		Example: "mdl 1;\n" +
+			"create constant Billing.ApiUser ( Type: String, DefaultValue: 'svc' );\n" +
+			"create constant Billing.ApiPassword ( Type: String, DefaultValue: '' );\n" +
+			"create authentication Billing.InvoiceApi basic (\n" +
+			"  Username: @Billing.ApiUser,\n  Password: @Billing.ApiPassword\n);",
+		SeeAlso: []string{"microflow.get-authentication-data", "rest.consumed", "integration"},
+	})
+
+	Register(SyntaxFeature{
 		Path:     "rest.consumed",
-		Features: []string{"integration/rest_client_basic", "integration/rest_client_authentication", "integration/rest_client_headers", "integration/rest_client_operations", "integration/rest_client_query_params", "integration/rest_client_openapi"},
+		Features: []string{"integration/rest_client_basic", "integration/rest_client_authentication", "integration/rest_client_headers", "integration/rest_client_operations", "integration/rest_client_query_params", "integration/rest_client_openapi", "integration/rest_client_dynamic_base_url"},
 		Summary:  "Create consumed REST clients with operations, mappings, and authentication",
 		Keywords: []string{
 			"create consumed rest service", "create rest client", "rest client", "consume rest", "rest operation",
@@ -384,7 +439,7 @@ func init() {
 			"body", "response", "mapping", "authentication",
 			"json structure", "import mapping", "export mapping",
 		},
-		Syntax:  "CREATE [OR MODIFY] CONSUMED REST SERVICE Module.Name (\n  BaseUrl: 'https://...',\n  Authentication: NONE | BASIC (...)\n)\n{\n  OPERATION Name (\n    Method: GET|POST|PUT|DELETE|PATCH,\n    Path: '/path/{param}',\n    Parameters: ($param: Type),\n    Query: ($param: Type),\n    Headers: ('Key': 'Value'),\n    Timeout: 30,\n    Body: JSON FROM $var | MAPPING Entity { jsonField = Attribute, ... },\n    Response: NONE | JSON [AS $var] | STRING | FILE | STATUS | MAPPING Entity { Attribute = jsonField, ... }\n  )\n};\n\n-- Change an existing service without restating it. An operation no action names\n-- is left exactly as stored (also one made in Studio Pro); MODIFY writes only the\n-- keys it lists. CREATE OR MODIFY instead replaces the whole operation list.\nALTER CONSUMED REST SERVICE Module.Name\n  ADD OPERATION Name ( ... ),\n  MODIFY OPERATION Name ( Timeout: 60 ),\n  DROP OPERATION Name,\n  SET ( BaseUrl: '...', Authentication: NONE | BASIC (...) );\n\n-- The response variable is not stored (the call site binds it), so describe\n-- prints `Response: JSON`; `AS $var` is optional.\n-- An operation is a child of the service, so its properties are in ( ).\n-- `OPERATION Name { ... }` is the deprecated spelling (MDL-DEPR070).\n\n-- MAPPING takes a target ENTITY plus a body listing the JSON fields; Mendix\n-- stores it inline on the operation. An existing import/export mapping\n-- document cannot be referenced here (rejected as MDL-REST01).\n-- There is no FILE request body: Mendix's consumed operation stores one of\n-- Rest$JsonBody, Rest$StringBody or Rest$ImplicitMappingBody, so a file\n-- document has nowhere to go. `Body: FILE FROM $Doc` is rejected as\n-- MDL-REST02 rather than sent as the literal text \"$Doc\" (it used to be,\n-- returning 200 with a 4-byte payload). Binary POST lives on the\n-- microflow activity: `call rest service post '<url>' (Body: binary $Doc/Contents)`.\n-- `Response: FILE AS $Doc` is unaffected — downloads work.",
+		Syntax:  "CREATE [OR MODIFY] CONSUMED REST SERVICE Module.Name (\n  BaseUrl: 'https://...' | DYNAMIC 'https://...',\n  Authentication: NONE | BASIC (...)\n)\n{\n  OPERATION Name (\n    Method: GET|POST|PUT|DELETE|PATCH,\n    Path: '/path/{param}',\n    Parameters: ($param: Type),\n    Query: ($param: Type),\n    Headers: ('Key': 'Value'),\n    Timeout: 30,\n    Body: JSON FROM $var | JSON '{ ... }' | MAPPING Entity { jsonField = Attribute, ... },\n    Response: NONE | JSON [AS $var] | STRING | FILE | STATUS | MAPPING Entity { Attribute = jsonField, ... }\n  )\n};\n\n-- Change an existing service without restating it. An operation no action names\n-- is left exactly as stored (also one made in Studio Pro); MODIFY writes only the\n-- keys it lists. CREATE OR MODIFY instead replaces the whole operation list.\nALTER CONSUMED REST SERVICE Module.Name\n  ADD OPERATION Name ( ... ),\n  MODIFY OPERATION Name ( Timeout: 60 ),\n  DROP OPERATION Name,\n  SET ( BaseUrl: '...', Authentication: NONE | BASIC (...) );\n\n-- Body: JSON '{ … }' is the JSON text an operation sends, as Studio Pro stores\n-- it (quotes doubled); describe prints a Studio Pro-authored body that way.\n-- BaseUrl: DYNAMIC '…' is Studio Pro's Dynamic base URL: each\n-- SEND REST REQUEST sets it — WITH (baseUrl = @Module.ApiBaseUrl, …) — and the\n-- literal is only the design-time value. Every call must then set it (CE7054).\n-- The response variable is not stored (the call site binds it), so describe\n-- prints `Response: JSON`; `AS $var` is optional.\n-- An operation is a child of the service, so its properties are in ( ).\n-- `OPERATION Name { ... }` is the deprecated spelling (MDL-DEPR070).\n\n-- MAPPING takes a target ENTITY plus a body listing the JSON fields; Mendix\n-- stores it inline on the operation. An existing import/export mapping\n-- document cannot be referenced here (rejected as MDL-REST01).\n-- There is no FILE request body: Mendix's consumed operation stores one of\n-- Rest$JsonBody, Rest$StringBody or Rest$ImplicitMappingBody, so a file\n-- document has nowhere to go. `Body: FILE FROM $Doc` is rejected as\n-- MDL-REST02 rather than sent as the literal text \"$Doc\" (it used to be,\n-- returning 200 with a 4-byte payload). Binary POST lives on the\n-- microflow activity: `call rest service post '<url>' (Body: binary $Doc/Contents)`.\n-- `Response: FILE AS $Doc` is unaffected — downloads work.",
 		Example: "CREATE CONSUMED REST SERVICE Module.PetStore (\n  BaseUrl: 'https://petstore.example.com/api',\n  Authentication: NONE\n)\n{\n  OPERATION GetPet (\n    Method: GET,\n    Path: '/pets/{id}',\n    Parameters: ($id: String),\n    Query: ($verbose: String),\n    Response: MAPPING Module.Pet {\n      Name = name,\n      Status = status\n    }\n  )\n};",
 		SeeAlso: []string{"rest", "rest.published"},
 	})
@@ -401,7 +456,7 @@ func init() {
 			"basic authentication", "active session", "authentication microflow",
 			"authentication parameter", "header parameter", "api key", "token",
 		},
-		Syntax: "[/** documentation */]\nCREATE [OR MODIFY] PUBLISHED REST SERVICE Module.Name (\n  Path: 'rest/api/v1',\n  Version: '1.0.0',\n  ServiceName: 'My API',\n  [Authentication: none | ( basic, session, microflow Module.Authenticate [( $Param: query|header ['HttpName'] [description '...'], ... )] )]\n)\n{\n  RESOURCE 'name' {\n    GET '' MICROFLOW Module.GetAll;\n    GET '{id}' MICROFLOW Module.GetById;\n    POST '' MICROFLOW Module.Create\n      [IMPORT MAPPING Module.IMM] [EXPORT MAPPING Module.EMM]\n      [COMMIT Yes | YesWithoutEvents | No];   -- no COMMIT clause: Yes\n  }\n};\n\n" +
+		Syntax: "[/** documentation */]\nCREATE [OR MODIFY] PUBLISHED REST SERVICE Module.Name (\n  Path: 'rest/api/v1',\n  Version: '1.0.0',\n  [ServiceName: 'My API',]   -- left out: CREATE names it after the document,\n                             -- CREATE OR MODIFY keeps the stored one\n  [Authentication: none | ( basic, session, microflow Module.Authenticate [( $Param: query|header ['HttpName'] [description '...'], ... )] )]\n)\n{\n  RESOURCE 'name' {\n    GET '' MICROFLOW Module.GetAll;\n    GET '{id}' MICROFLOW Module.GetById;\n    POST '' MICROFLOW Module.Create\n      [IMPORT MAPPING Module.IMM] [EXPORT MAPPING Module.EMM]\n      [COMMIT Yes | YesWithoutEvents | No];   -- no COMMIT clause: Yes\n  }\n};\n\n" +
 			"-- Operation parameters come from the microflow, as Studio Pro derives them:\n" +
 			"--   a parameter named in the path ('{id}')  -> path parameter\n" +
 			"--   an object or a list                     -> the body\n" +
@@ -430,7 +485,7 @@ func init() {
 			"-- Documentation: the /** ... */ doc comment above CREATE, the service's own\n" +
 			"-- documentation (not the OpenAPI description, which MDL keeps unchanged).\n" +
 			"-- On OR MODIFY no comment keeps the stored text, /** */ clears it.\n\n" +
-			"ALTER PUBLISHED REST SERVICE Module.Name SET ( Version: '2.0.0', Authentication: (session) );\nALTER PUBLISHED REST SERVICE Module.Name SET Version = '2.0.0';\nALTER PUBLISHED REST SERVICE Module.Name ADD RESOURCE 'items' { ... };\nALTER PUBLISHED REST SERVICE Module.Name DROP RESOURCE 'legacy';\nDROP PUBLISHED REST SERVICE Module.Name;",
+			"ALTER PUBLISHED REST SERVICE Module.Name SET ( Version: '2.0.0', Authentication: (session) );\nALTER PUBLISHED REST SERVICE Module.Name SET Version = '2.0.0';\nALTER PUBLISHED REST SERVICE Module.Name ADD RESOURCE 'items' { ... };\nALTER PUBLISHED REST SERVICE Module.Name DROP RESOURCE 'legacy';\nALTER PUBLISHED REST SERVICE Module.Name ADD OPERATION IN RESOURCE 'items' {\n  delete '{id}' microflow Module.PRS_DeleteItem;\n};  -- create's operation line; the resource's other operations are kept as stored\nALTER PUBLISHED REST SERVICE Module.Name DROP OPERATION delete '{id}' IN RESOURCE 'items';\nDROP PUBLISHED REST SERVICE Module.Name;",
 		Example: "mdl 1;\nCREATE PUBLISHED REST SERVICE Module.OrderAPI (\n  Path: 'rest/orders/v1',\n  Version: '1.0.0',\n  ServiceName: 'Order API',\n  Authentication: (basic, session)\n)\n{\n  RESOURCE 'orders' {\n    GET '' MICROFLOW Module.GetAllOrders;\n    GET '{id}' MICROFLOW Module.GetOrderById;\n    POST '' MICROFLOW Module.CreateOrder;\n    DELETE '{id}' MICROFLOW Module.DeleteOrder;\n  }\n};\n\nGRANT ACCESS ON PUBLISHED REST SERVICE Module.OrderAPI\n  TO Module.User, Module.Admin;",
 		SeeAlso: []string{"rest", "rest.consumed"},
 	})
@@ -491,10 +546,20 @@ func init() {
 		Summary: "Auto-generate Database Connector MDL from external database schema",
 		Keywords: []string{
 			"generate connector", "database connector",
-			"constants", "non-persistent entity", "jdbc",
+			"constants", "non-persistent entity", "jdbc", "schema",
 		},
-		Syntax:  "SQL <alias> GENERATE CONNECTOR INTO Module\n  [TABLES (t1, t2)]\n  [VIEWS (v1, v2)]\n  [EXEC];",
-		Example: "SQL source GENERATE CONNECTOR INTO HRModule;\nSQL source GENERATE CONNECTOR INTO HRModule TABLES (employees, departments) EXEC;",
+		Syntax: "SQL <alias> GENERATE CONNECTOR INTO Module\n" +
+			"  [TABLES (t1, schema.t2)]\n" +
+			"  [VIEWS (v1, schema.v2)]\n" +
+			"  [EXEC];\n" +
+			"  -- A name may be schema-qualified, and must be where two\n" +
+			"  -- schemas hold the same one. Each generated QUERY selects\n" +
+			"  -- FROM the schema the object was discovered in, so it runs\n" +
+			"  -- wherever the connection's search path points.\n" +
+			"  -- Either clause scopes the whole command: with neither, every\n" +
+			"  -- table and view is generated; with either, only what it names.\n" +
+			"  -- An object named twice is generated once.",
+		Example: "SQL source GENERATE CONNECTOR INTO HRModule;\nSQL source GENERATE CONNECTOR INTO HRModule TABLES (employees, hr.departments) EXEC;",
 		SeeAlso: []string{"sql", "sql.connect"},
 	})
 
@@ -649,20 +714,87 @@ DESCRIBE DATABASE CONNECTION Ops.Erp;`,
 		Keywords: []string{
 			"create business event", "drop business event",
 			"message", "publish", "subscribe", "entity",
-			"event name prefix",
+			"event name prefix", "channel", "topic",
 			"consume", "contract", "contractfile", "asyncapi", "consumed",
 		},
-		Syntax: "-- PUBLISHED: declares its own messages.\n" +
-			"CREATE [OR MODIFY] BUSINESS EVENT SERVICE Module.Name\n(\n  ServiceName: 'Name',\n  EventNamePrefix: ''\n)\n{\n  MESSAGE EventName (Attr: Type, ...) PUBLISH|SUBSCRIBE\n    ENTITY Module.PBE_Entity [MICROFLOW Module.Handler];\n};\n\n" +
+		Syntax: "-- PUBLISHED: declares its own messages. A message's operations are its\n" +
+			"-- children (R2); a message the service both publishes and consumes has both.\n" +
+			"CREATE [OR MODIFY] BUSINESS EVENT SERVICE Module.Name\n(\n  ServiceName: 'Name',\n  EventNamePrefix: ''\n)\n{\n" +
+			"  MESSAGE EventName ([Channel: '<id>',] Attr: Type, ...) {\n    PUBLISH (Entity: Module.PBE_Entity);\n" +
+			"    SUBSCRIBE (Entity: Module.CBE_Entity, Microflow: Module.Handler);\n  };\n};\n" +
+			"-- Declare each message once: the same name twice fails the deployment.\n" +
+			"-- A String's length must match the entity attribute's: String(n) and\n" +
+			"-- String(unlimited) are stored; a bare String stores none, which the build\n" +
+			"-- reads as 200.\n" +
+			"-- Channel: '<id>' is the channel the Kafka topic is named after\n" +
+			"-- (businessevents.<id>.<space>). DESCRIBE prints it; state it to keep the\n" +
+			"-- topic across a describe -> exec into another project, a drop + create\n" +
+			"-- or a message rename. Omitted: the stored one is kept, else one is minted.\n" +
+			"-- Letters, digits, '.', '_', '-' (MDL-BE09); one message per channel in the\n" +
+			"-- project (MDL-BE10). A CONSUMED service takes no Channel: it is the\n" +
+			"-- contract's.\n\n" +
 			"-- CONSUMED: names the producer's AsyncAPI contract and binds events from it.\n" +
 			"-- Exactly one of Contract / ContractFile; neither may be mixed with\n" +
 			"-- ServiceName, EventNamePrefix or MESSAGE.\n" +
-			"CREATE [OR MODIFY] BUSINESS EVENT SERVICE Module.Name\n(\n  Contract: $$<asyncapi yaml>$$ | ContractFile: 'path/to/contract.yaml'\n)\n{\n  CONSUME EventName\n    ENTITY Module.CBE_Entity\n    MICROFLOW Module.HandleBE_Event;\n};\n\n" +
+			"CREATE [OR MODIFY] BUSINESS EVENT SERVICE Module.Name\n(\n  Contract: $$<asyncapi yaml>$$ | ContractFile: 'path/to/contract.yaml'\n)\n{\n" +
+			"  CONSUME EventName (Entity: Module.CBE_Entity, Microflow: Module.HandleBE_Event);\n};\n\n" +
 			"DROP BUSINESS EVENT SERVICE Module.Name;",
-		Example: "mdl 1;\nCREATE BUSINESS EVENT SERVICE Module.CustomerEventsApi\n(\n  ServiceName: 'CustomerEventsApi',\n  EventNamePrefix: ''\n)\n{\n  MESSAGE CustomerChangedEvent (CustomerId: Long) PUBLISH\n    ENTITY Module.PBE_CustomerChangedEvent;\n};\n\n" +
+		Example: "mdl 1;\nCREATE BUSINESS EVENT SERVICE Module.CustomerEventsApi\n(\n  ServiceName: 'CustomerEventsApi',\n  EventNamePrefix: ''\n)\n{\n" +
+			"  MESSAGE CustomerChangedEvent (Channel: 'f2477dc90f714d69bb12df0df1ee9cce', CustomerId: Long) {\n    PUBLISH (Entity: Module.PBE_CustomerChangedEvent);\n  };\n};\n\n" +
+			"-- A message the app publishes and consumes itself (an in-app bus):\n" +
+			"CREATE BUSINESS EVENT SERVICE Module.AgentBus\n(\n  ServiceName: 'AgentBus',\n  EventNamePrefix: ''\n)\n{\n" +
+			"  MESSAGE AgentMessage (TaskId: String(36), Text: String(unlimited)) {\n" +
+			"    PUBLISH (Entity: Module.PBE_AgentMessage);\n" +
+			"    SUBSCRIBE (Entity: Module.CBE_AgentMessage, Microflow: Module.SUB_OnMessage);\n  };\n};\n\n" +
 			"-- The consuming app, from the contract the producer exported:\n" +
-			"CREATE BUSINESS EVENT SERVICE Module.CustomerEventsClient\n(\n  ContractFile: 'contracts/CustomerEventsApi.yaml'\n)\n{\n  CONSUME CustomerChangedEvent\n    ENTITY Module.CBE_CustomerChangedEvent\n    MICROFLOW Module.HandleBE_CustomerChangedEvent;\n};\n\nDROP BUSINESS EVENT SERVICE Module.CustomerEventsApi;",
+			"CREATE BUSINESS EVENT SERVICE Module.CustomerEventsClient\n(\n  ContractFile: 'contracts/CustomerEventsApi.yaml'\n)\n{\n" +
+			"  CONSUME CustomerChangedEvent (Entity: Module.CBE_CustomerChangedEvent, Microflow: Module.HandleBE_CustomerChangedEvent);\n};\n\n" +
+			"DROP BUSINESS EVENT SERVICE Module.CustomerEventsApi;",
 		SeeAlso: []string{"business-events"},
+	})
+
+	// ── Change data capture ───────────────────────────────────────────
+
+	Register(SyntaxFeature{
+		Path:     "change-data-capture",
+		Features: []string{"integration/change_data_capture"},
+		Summary:  "Entity change data capture services — declare and inspect what a project streams to a lake",
+		Keywords: []string{
+			"change data capture", "cdc", "entity change", "kafka",
+			"debezium", "lake", "topic", "baseline", "revision", "exposed name",
+		},
+		Syntax: "LIST CHANGE DATA CAPTURE SERVICES [IN Module];\n" +
+			"DESCRIBE CHANGE DATA CAPTURE SERVICE Module.Name;\n\n" +
+			"CREATE [OR MODIFY] CHANGE DATA CAPTURE SERVICE Module.Name\n" +
+			"( ServiceName: 'Name' )\n" +
+			"{\n" +
+			"  ENTITY Module.Order (OrderId, Price AS 'Amount', Order_Customer);\n" +
+			"  ENTITY Module.Customer AS 'Client' (CustomerId, Address);\n" +
+			"};\n\n" +
+			"DROP CHANGE DATA CAPTURE SERVICE Module.Name;\n\n" +
+			"-- A member is NAMED, not typed: it resolves to an attribute or an\n" +
+			"-- association of that entity and its type comes from the domain model.\n" +
+			"-- `id` is implicit and must not be listed. AppName is not settable.\n" +
+			"--\n" +
+			"-- Only the live side is authored. The baseline is computed from the\n" +
+			"-- domain model, because it identifies what it tracks by the GUIDs the\n" +
+			"-- runtime keys the database on \u2014 a GUID an author could write is one\n" +
+			"-- they could get wrong, and a wrong one detaches a table from its rows.\n" +
+			"--\n" +
+			"-- The document is two-sided: Sources is the live model and the\n" +
+			"-- baseline is the copy Studio Pro's \"accept changes\" froze, which\n" +
+			"-- names what it tracks by GUID. mxbuild reports CE1585 when they\n" +
+			"-- disagree and CE1577 on an empty AppName.\n" +
+			"--\n" +
+			"-- DESCRIBE prints each source's revision and its Kafka topic,\n" +
+			"-- cdc.<AppName>.<ExposedName>.<Major>.<space>. Every segment but the\n" +
+			"-- last is a model value, so a major bump, an AppName change or a\n" +
+			"-- rename starts a NEW topic — and downstream a new table with no\n" +
+			"-- history.\n" +
+			"--\n" +
+			"-- Needs Mendix 11.10+ (where the baseline was introduced).",
+		Example: "mdl 1;\nCREATE OR MODIFY CHANGE DATA CAPTURE SERVICE CdcPublish.OrdersCDCService\n( ServiceName: 'OrdersCDCService' )\n{\n  ENTITY CdcPublish.Order (OrderId, CustomerName, Price, Order_Customer);\n  ENTITY CdcPublish.Customer (CustomerId, Address);\n};\n\nDESCRIBE CHANGE DATA CAPTURE SERVICE CdcPublish.OrdersCDCService;",
+		SeeAlso: []string{"business-events", "integration"},
 	})
 
 	// ── XPath ─────────────────────────────────────────────────────────
@@ -756,6 +888,9 @@ DESCRIBE DATABASE CONNECTION Ops.Erp;`,
 			"  ADD MEMBER [IF NOT EXISTS] <member> [IN path]\n" +
 			"  | DROP MEMBER [IF EXISTS] Name [IN path]\n" +
 			"  | SET MEMBER Name [IN path] AS 'Exposed';\n\n" +
+			"SET MEMBER changes the name the message uses, not the model. The import\n" +
+			"and export mappings built on the definition follow it -- each is named in\n" +
+			"the output -- so they keep aligning with the schema (no CE5015).\n\n" +
 			"FOLDER goes after the name, before FOR, as in every document statement.\n" +
 			"A mapping names the definition in two parts: WITH MESSAGE DEFINITION\n" +
 			"Module.Name. EXAMPLE sets an element's sample text; a published REST\n" +
@@ -907,7 +1042,7 @@ DESCRIBE DATABASE CONNECTION Ops.Erp;`,
 			"  by calling this microflow. Parameter sources: parent (the enclosing\n" +
 			"  mapped object), parameter (the mapping's own input object),\n" +
 			"  parent(2) (an ancestor N levels up), or a member path (a value from\n" +
-			"  the payload). modelsdk engine only.\n\n" +
+			"  the payload). modelsdk engine only.\n    The handler must name EXACTLY the microflow's parameters, by their own\n    names (case-sensitive): an unknown name is CE1613, and leaving a parameter\n    out is CE0277 (mxcli check: MDL104).\n\n" +
 			"Value transform (Attr = Module.MF(jsonField)):\n" +
 			"  The value passes through a microflow on its way to the attribute.\n" +
 			"  The stored element carries only the microflow — its input IS the\n" +

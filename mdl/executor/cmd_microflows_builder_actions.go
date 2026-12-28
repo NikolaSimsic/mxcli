@@ -96,7 +96,10 @@ func (fb *flowBuilder) addChangeVariableAction(s *ast.MfSetStmt) model.ID {
 	fb.objects = append(fb.objects, activity)
 	fb.posX += fb.spacing
 
-	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, s.Target)
+	// No skip variable: this activity changes a variable that already exists,
+	// so it is still there on the error path and nothing after it needs
+	// skipping — the handler rejoins right after it (ako/mxcli#2421).
+	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, "")
 
 	return activity.ID
 }
@@ -331,6 +334,15 @@ func (fb *flowBuilder) addExternalObjectAction(s *ast.ExternalObjectStmt) model.
 
 // addRollbackAction creates a ROLLBACK statement.
 func (fb *flowBuilder) addRollbackAction(s *ast.RollbackStmt) model.ID {
+	// The Rollback object activity takes one object, where commit and delete
+	// take a list too: a list is CE0856 "Variable 'X' is of type List of …,
+	// but should be of type Object." (ako/mxcli#3058, MxBuild 11.12.8).
+	if fb.isListVariable(s.Variable) {
+		name := strings.TrimPrefix(s.Variable, "$")
+		fb.addError("`rollback $%s`: $%s is a %s, and rollback takes one object — mxbuild rejects this "+
+			"with CE0856. Roll back each object in a loop: loop $Item in $%s begin rollback $Item; end loop;",
+			name, name, fb.varTypes[name], name)
+	}
 	activityX := fb.posX
 	action := &microflows.RollbackObjectAction{
 		BaseElement:      model.BaseElement{ID: model.ID(types.GenerateID())},
@@ -430,7 +442,10 @@ func (fb *flowBuilder) addChangeObjectAction(s *ast.ChangeObjectStmt) model.ID {
 	fb.objects = append(fb.objects, activity)
 	fb.posX += fb.spacing
 
-	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, s.Variable)
+	// No skip variable: this activity changes a variable that already exists,
+	// so it is still there on the error path and nothing after it needs
+	// skipping — the handler rejoins right after it (ako/mxcli#2421).
+	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, "")
 
 	return activity.ID
 }
@@ -546,7 +561,7 @@ func (fb *flowBuilder) addEnumSplit(s *ast.EnumSplitStmt) model.ID {
 
 	branchWidth := 0
 	for _, br := range branches {
-		w := fb.measurer.measureBranch(br.body).Width
+		w := fb.measurer.measureBranch(br.body).Width + caseGroupShift(len(br.values))
 		if w > branchWidth {
 			branchWidth = w
 		}
@@ -579,7 +594,7 @@ func (fb *flowBuilder) addEnumSplit(s *ast.EnumSplitStmt) model.ID {
 				BaseMicroflowObject: microflows.BaseMicroflowObject{
 					BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
 					Position:    model.Point{X: mergeX, Y: mergeY},
-					Size:        model.Size{Width: MergeSize, Height: MergeSize},
+					Size:        mergeSize(s.Annotations),
 				},
 			}
 			fb.objects = append(fb.objects, merge)
@@ -653,6 +668,9 @@ func (fb *flowBuilder) addEnumSplit(s *ast.EnumSplitStmt) model.ID {
 			column = fb.startElseColumn(plan.x[i], top)
 		} else if caseCols {
 			fb.posX += firstShift
+		} else {
+			// The outcome's own merge stands where the body would begin.
+			fb.posX += caseGroupShift(len(br.values))
 		}
 		caseFlowSides := func(from int) {
 			if !caseCols {
@@ -781,6 +799,12 @@ func (fb *flowBuilder) addEnumSplit(s *ast.EnumSplitStmt) model.ID {
 			}
 			if column != nil {
 				tail.OriginConnectionIndex, tail.DestinationConnectionIndex = AnchorRight, AnchorBottom
+			}
+			for _, v := range br.values {
+				if fa := caseAnchorFor(caseAnchors, v); fa != nil && fa.Merge != nil {
+					applyMergeSide(tail, fa)
+					break
+				}
 			}
 			fb.flows = append(fb.flows, tail)
 			fb.settleBranchFlow(lastID, ensureMerge().ID, nil, nil, false)
@@ -1039,7 +1063,7 @@ func (fb *flowBuilder) addStructuredInheritanceSplit(s *ast.InheritanceSplitStmt
 			BaseMicroflowObject: microflows.BaseMicroflowObject{
 				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
 				Position:    model.Point{X: mergeX, Y: mergeY},
-				Size:        model.Size{Width: MergeSize, Height: MergeSize},
+				Size:        mergeSize(s.Annotations),
 			},
 		}
 		fb.objects = append(fb.objects, merge)
@@ -1075,7 +1099,11 @@ func (fb *flowBuilder) addStructuredInheritanceSplit(s *ast.InheritanceSplitStmt
 }
 
 func (fb *flowBuilder) addGroupedEnumSplitFlows(originID, destinationID model.ID, values []string, slot splitCaseSlot, mergeX, mergeY int) {
-	if len(values) <= 1 {
+	// A destination that is itself a merge — the case's own, or a named one
+	// the outcome joins — takes the value flows directly, as Studio Pro stores
+	// them. A merge of the outcome's own in front of it changed the graph a
+	// describe printed, and so its layout (ako/mxcli#3050).
+	if len(values) <= 1 || fb.isMerge(destinationID) {
 		fb.addEnumSplitFlows(originID, destinationID, values, slot)
 		return
 	}
@@ -1089,6 +1117,16 @@ func (fb *flowBuilder) addGroupedEnumSplitFlows(originID, destinationID model.ID
 	fb.objects = append(fb.objects, branchMerge)
 	fb.addEnumSplitFlows(originID, branchMerge.ID, values, slot)
 	fb.flows = append(fb.flows, newHorizontalFlow(branchMerge.ID, destinationID))
+}
+
+// isMerge reports whether id is an ExclusiveMerge this builder has placed.
+func (fb *flowBuilder) isMerge(id model.ID) bool {
+	for _, obj := range fb.objects {
+		if m, ok := obj.(*microflows.ExclusiveMerge); ok && m.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (fb *flowBuilder) addEnumSplitFlows(originID, destinationID model.ID, values []string, slot splitCaseSlot) {
@@ -1611,6 +1649,7 @@ func (fb *flowBuilder) addRetrieveAction(s *ast.RetrieveStmt) model.ID {
 								continue // Skip this sort column but continue processing others
 							}
 						}
+						attrPath = fb.declaringAttributeQN(entityQN, attrPath)
 					}
 				}
 
@@ -2037,6 +2076,8 @@ func (fb *flowBuilder) addListOperationAction(s *ast.ListOperationStmt) model.ID
 					fb.refuseMissingListMember("sort", s.InputVariable, entityType, spec.Attribute)
 					attrQN = entityType + "." + spec.Attribute
 				}
+			} else if entityType != "" {
+				attrQN = fb.declaringAttributeQN(entityType, attrQN)
 			}
 			if fb.qualifiedMembersOnly {
 				fb.refuseUnqualifiedAttribute(attrQN, spec.Attribute, entityType)
@@ -2352,6 +2393,7 @@ func (fb *flowBuilder) addAggregateListAction(s *ast.AggregateListStmt) model.ID
 		if entityType := fb.listElementEntity(s.InputVariable); entityType != "" {
 			if declared, ok := fb.resolveAttributeInEntityHierarchy(entityType, s.Attribute); ok && !strings.Contains(s.Attribute, ".") {
 				action.AttributeQualifiedName = declared
+				fb.refuseNonNumericAggregate(strings.ToLower(s.Operation.String()), s.InputVariable, declared, s.Attribute)
 			} else {
 				fb.refuseMissingListMember(strings.ToLower(s.Operation.String()), s.InputVariable, entityType, s.Attribute)
 				action.AttributeQualifiedName = entityType + "." + s.Attribute
@@ -2492,7 +2534,10 @@ func (fb *flowBuilder) addClearListAction(s *ast.ClearListStmt) model.ID {
 func (fb *flowBuilder) addReplaceListAction(s *ast.MfSetStmt) model.ID {
 	activityX := fb.posX
 	id := fb.addChangeListAction(microflows.ChangeListTypeSet, s.Target, fb.exprToString(s.Value), s.ErrorHandling)
-	fb.finishCustomErrorHandler(id, activityX, s.ErrorHandling, s.Target)
+	// No skip variable: this activity changes a variable that already exists,
+	// so it is still there on the error path and nothing after it needs
+	// skipping — the handler rejoins right after it (ako/mxcli#2421).
+	fb.finishCustomErrorHandler(id, activityX, s.ErrorHandling, "")
 	return id
 }
 
@@ -2537,6 +2582,67 @@ func (fb *flowBuilder) refuseSetOnObject(target string) bool {
 		"Return the new object from a sub-microflow instead (recursion for a chain walk), retrieve it into a new variable, "+
 		"or change the object's members with `change $%s (…)`", name, entity, name, name)
 	return true
+}
+
+// refuseReassignment judges a Change variable lowered from `$X = call …` onto
+// an existing $X (ast.LowerCallReassignments, ako/mxcli#1257) and reports
+// whether it refused it. The call itself is fine; what Mendix cannot do is put
+// its result into $X when $X is an object (Change variable takes only a
+// primitive: CE7247) or of another type than the call returns (CE0117 on the
+// Change variable or Change list, measured on mxbuild 11.17.0). Either is
+// refused here, in terms of the call the author wrote, rather than written.
+func (fb *flowBuilder) refuseReassignment(s *ast.MfSetStmt) bool {
+	target := strings.TrimPrefix(s.Target, "$")
+	if entity, ok := fb.objectVariableType(target); ok {
+		fb.addError("'$%s = %s' cannot re-assign '$%s' (%s): a call always declares a new variable, so mxcli "+
+			"writes a re-assignment as a Change variable, and Mendix has no action that reassigns an object "+
+			"variable (CE7247 \"Variable '%s' does not have a primitive type\"). Give the result its own name, "+
+			"or let the sub-microflow change the object's members instead",
+			target, s.ReassignedBy, target, entity, target)
+		return true
+	}
+	src, ok := s.Value.(*ast.VariableExpr)
+	if !ok {
+		return false
+	}
+	want, have := fb.reassignTypeOf(target), fb.reassignTypeOf(src.Name)
+	if want == "" || have == "" || reassignable(want, have) {
+		return false
+	}
+	fb.addError("'$%s = %s' cannot re-assign '$%s': the variable is %s and the call returns %s, so the Change "+
+		"variable mxcli writes for a re-assignment would not build (CE0117). Give the result its own name",
+		target, s.ReassignedBy, target, want, have)
+	return true
+}
+
+// reassignTypeOf is a variable's type as the builder knows it — an entity, a
+// "List of" one, or a primitive's name — or "" when it is not known.
+func (fb *flowBuilder) reassignTypeOf(name string) string {
+	if t := fb.varTypes[name]; t != "" {
+		return t
+	}
+	if t := fb.declaredVars[name]; t != "" && t != "Unknown" {
+		return t
+	}
+	return ""
+}
+
+// reassignable reports whether a value of type have may be put into a
+// variable of type want by a Change variable: the same type, or a widening
+// Mendix applies itself (Integer and Long to Decimal, Integer to Long and back).
+func reassignable(want, have string) bool {
+	if want == have {
+		return true
+	}
+	switch want {
+	case "Decimal":
+		return have == "Integer" || have == "Long"
+	case "Long":
+		return have == "Integer"
+	case "Integer":
+		return have == "Long"
+	}
+	return false
 }
 
 // addChangeListAction appends a Change list activity of the given operation.
@@ -2844,6 +2950,27 @@ func (fb *flowBuilder) resolveAttributeInEntityHierarchy(entityQN, attrName stri
 	return "", false
 }
 
+// declaringAttributeQN re-qualifies a Module.Entity.Attribute sort reference
+// whose entity is entityQN or one of its generalizations but does not itself
+// declare the attribute: Mendix resolves the reference against the DECLARING
+// entity, so `Mod.Note.Date` for a Date that Note inherits from Mod.Log is
+// CE1613 "The selected attribute … no longer exists" (ako/mxcli#3006). Any other
+// reference, or one the model does not resolve, is returned unchanged.
+func (fb *flowBuilder) declaringAttributeQN(entityQN, attrQN string) string {
+	parts := strings.Split(attrQN, ".")
+	if len(parts) != 3 {
+		return attrQN
+	}
+	qualifier := parts[0] + "." + parts[1]
+	if qualifier != entityQN && !fb.entityIsSubtypeOf(entityQN, qualifier) {
+		return attrQN
+	}
+	if declared, ok := fb.resolveAttributeInEntityHierarchy(qualifier, parts[2]); ok {
+		return declared
+	}
+	return attrQN
+}
+
 // resolveInheritedAssociation finds a bare association name among the
 // associations entityQN inherits from a generalization in ANOTHER module, and
 // returns its qualified name. An association lives in its FROM entity's
@@ -2938,6 +3065,38 @@ func (fb *flowBuilder) entityIsSubtypeOf(candidateQN, ancestorQN string) bool {
 		currentQN = entity.GeneralizationRef
 	}
 	return false
+}
+
+// refuseNonNumericAggregate records the CE0016 refusal for an aggregate by an
+// attribute that is not a number (ako/mxcli#2528), with check's message. A
+// declaring entity or attribute that cannot be read is not judged.
+func (fb *flowBuilder) refuseNonNumericAggregate(verb, list, attrQN, member string) {
+	if fb == nil || fb.backend == nil || !isAggregateVerb(verb) {
+		return
+	}
+	parts := strings.Split(attrQN, ".")
+	if len(parts) != 3 {
+		return
+	}
+	mod, err := fb.backend.GetModuleByName(parts[0])
+	if err != nil || mod == nil {
+		return
+	}
+	dm, err := fb.backend.GetDomainModel(mod.ID)
+	if err != nil || dm == nil {
+		return
+	}
+	entity := dm.FindEntityByName(parts[1])
+	if entity == nil {
+		return
+	}
+	attr := entity.FindAttributeByName(parts[2])
+	if attr == nil {
+		return
+	}
+	if msg := aggregateTypeRefusal(listMemberWhere(verb, list, member), attrQN, getAttributeTypeName(attr.Type)); msg != "" {
+		fb.addError("%s", msg)
+	}
 }
 
 // refuseMissingListMember records the refusal for a list operation's or an
@@ -3188,8 +3347,7 @@ func (fb *flowBuilder) qualifyIteratorAttributes(cond ast.Expression, listVariab
 			segment, ok := fb.iteratorMemberPath(entityQN, n.Name)
 			if !ok {
 				if !isMendixExpressionKeyword(n.Name) {
-					fb.addError("%s($%s, …): %q is not an attribute or association of %s — a %s predicate is evaluated once per item, so a bare name must be a member of the list's entity (mxbuild reports CE0117 otherwise)",
-						opLabel, listVariable, n.Name, entityQN, opLabel)
+					fb.addError("%s", iteratorBareMemberRefusal(opLabel, listVariable, n.Name, entityQN))
 				}
 				return n
 			}

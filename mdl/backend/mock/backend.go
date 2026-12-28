@@ -108,6 +108,11 @@ type MockBackend struct {
 	UpdateRuleFunc            func(rule *microflows.Rule) error
 	DeleteRuleFunc            func(id model.ID) error
 	MoveRuleFunc              func(rule *microflows.Rule) error
+	ListTestflowsFunc         func() ([]*microflows.Testflow, error)
+	GetTestflowFunc           func(id model.ID) (*microflows.Testflow, error)
+	CreateTestflowFunc        func(tf *microflows.Testflow) error
+	UpdateTestflowFunc        func(tf *microflows.Testflow) error
+	DeleteTestflowFunc        func(id model.ID) error
 	ListNanoflowsFunc         func() ([]*microflows.Nanoflow, error)
 	GetNanoflowFunc           func(id model.ID) (*microflows.Nanoflow, error)
 	CreateNanoflowFunc        func(nf *microflows.Nanoflow) error
@@ -118,26 +123,32 @@ type MockBackend struct {
 	IsRuleFunc                func(qualifiedName string) (bool, error)
 
 	// PageBackend
-	ListPagesFunc          func() ([]*pages.Page, error)
-	GetPageFunc            func(id model.ID) (*pages.Page, error)
-	CreatePageFunc         func(page *pages.Page) error
-	UpdatePageFunc         func(page *pages.Page) error
-	DeletePageFunc         func(id model.ID) error
-	MovePageFunc           func(page *pages.Page) error
-	ListLayoutsFunc        func() ([]*pages.Layout, error)
-	LayoutPlaceholdersFunc func(id model.ID) ([]string, error)
-	PageLayoutNameFunc     func(id model.ID) (string, error)
-	GetLayoutFunc          func(id model.ID) (*pages.Layout, error)
-	CreateLayoutFunc       func(layout *pages.Layout) error
-	UpdateLayoutFunc       func(layout *pages.Layout) error
-	DeleteLayoutFunc       func(id model.ID) error
-	ListSnippetsFunc       func() ([]*pages.Snippet, error)
-	CreateSnippetFunc      func(snippet *pages.Snippet) error
-	UpdateSnippetFunc      func(snippet *pages.Snippet) error
-	DeleteSnippetFunc      func(id model.ID) error
-	MoveSnippetFunc        func(snippet *pages.Snippet) error
-	ListBuildingBlocksFunc func() ([]*pages.BuildingBlock, error)
-	ListPageTemplatesFunc  func() ([]*pages.PageTemplate, error)
+	ListPagesFunc           func() ([]*pages.Page, error)
+	GetPageFunc             func(id model.ID) (*pages.Page, error)
+	CreatePageFunc          func(page *pages.Page) error
+	UpdatePageFunc          func(page *pages.Page) error
+	DeletePageFunc          func(id model.ID) error
+	MovePageFunc            func(page *pages.Page) error
+	ListLayoutsFunc         func() ([]*pages.Layout, error)
+	LayoutPlaceholdersFunc  func(id model.ID) ([]string, error)
+	PageLayoutNameFunc      func(id model.ID) (string, error)
+	GetLayoutFunc           func(id model.ID) (*pages.Layout, error)
+	CreateLayoutFunc        func(layout *pages.Layout) error
+	UpdateLayoutFunc        func(layout *pages.Layout) error
+	DeleteLayoutFunc        func(id model.ID) error
+	ListSnippetsFunc        func() ([]*pages.Snippet, error)
+	CreateSnippetFunc       func(snippet *pages.Snippet) error
+	UpdateSnippetFunc       func(snippet *pages.Snippet) error
+	DeleteSnippetFunc       func(id model.ID) error
+	MoveSnippetFunc         func(snippet *pages.Snippet) error
+	ListBuildingBlocksFunc  func() ([]*pages.BuildingBlock, error)
+	CreateBuildingBlockFunc func(bb *pages.BuildingBlock) error
+	UpdateBuildingBlockFunc func(bb *pages.BuildingBlock) error
+	DeleteBuildingBlockFunc func(id model.ID) error
+	ListPageTemplatesFunc   func() ([]*pages.PageTemplate, error)
+	CreatePageTemplateFunc  func(pt *pages.PageTemplate) error
+	UpdatePageTemplateFunc  func(pt *pages.PageTemplate) error
+	DeletePageTemplateFunc  func(id model.ID) error
 
 	// EnumerationBackend
 	ListEnumerationsFunc  func() ([]*model.Enumeration, error)
@@ -179,7 +190,7 @@ type MockBackend struct {
 	UpdatePublishedRestServiceRolesFunc  func(unitID model.ID, roles []string) error
 	RemoveFromAllowedRolesFunc           func(unitID model.ID, roleName string) (bool, error)
 	AddEntityAccessRuleFunc              func(params backend.EntityAccessRuleParams) error
-	RemoveEntityAccessRuleFunc           func(unitID model.ID, entityName string, roleNames []string) (int, error)
+	RemoveEntityAccessRuleFunc           func(unitID model.ID, entityName string, roleNames []string, where *string) (int, error)
 	RevokeEntityMemberAccessFunc         func(unitID model.ID, entityName string, roleNames []string, revocation types.EntityAccessRevocation) (int, error)
 	RemoveRoleFromAllEntitiesFunc        func(unitID model.ID, roleName string) (int, error)
 	ReconcileMemberAccessesFunc          func(unitID model.ID, moduleName string) (int, error)
@@ -195,38 +206,42 @@ type MockBackend struct {
 	OpenMenuDocumentForMutationFunc      func(id model.ID) (backend.MenuMutator, error)
 
 	// ServiceBackend
-	ListConsumedODataServicesFunc   func() ([]*model.ConsumedODataService, error)
-	ListPublishedODataServicesFunc  func() ([]*model.PublishedODataService, error)
-	CreateConsumedODataServiceFunc  func(svc *model.ConsumedODataService) error
-	UpdateConsumedODataServiceFunc  func(svc *model.ConsumedODataService) error
-	DeleteConsumedODataServiceFunc  func(id model.ID) error
-	CreatePublishedODataServiceFunc func(svc *model.PublishedODataService) error
-	UpdatePublishedODataServiceFunc func(svc *model.PublishedODataService) error
-	DeletePublishedODataServiceFunc func(id model.ID) error
-	ListConsumedRestServicesFunc    func() ([]*model.ConsumedRestService, error)
-	ListPublishedRestServicesFunc   func() ([]*model.PublishedRestService, error)
-	CreateConsumedRestServiceFunc   func(svc *model.ConsumedRestService) error
-	UpdateConsumedRestServiceFunc   func(svc *model.ConsumedRestService) error
-	EditConsumedRestServiceFunc     func(id model.ID, edit *backend.ConsumedRestServiceEdit) error
-	DeleteConsumedRestServiceFunc   func(id model.ID) error
-	CreatePublishedRestServiceFunc  func(svc *model.PublishedRestService) error
-	UpdatePublishedRestServiceFunc  func(svc *model.PublishedRestService) error
-	DeletePublishedRestServiceFunc  func(id model.ID) error
-	ListBusinessEventServicesFunc   func() ([]*model.BusinessEventService, error)
-	CreateBusinessEventServiceFunc  func(svc *model.BusinessEventService) error
-	UpdateBusinessEventServiceFunc  func(svc *model.BusinessEventService) error
-	DeleteBusinessEventServiceFunc  func(id model.ID) error
-	ListDatabaseConnectionsFunc     func() ([]*model.DatabaseConnection, error)
-	CreateDatabaseConnectionFunc    func(conn *model.DatabaseConnection) error
-	UpdateDatabaseConnectionFunc    func(conn *model.DatabaseConnection) error
-	MoveDatabaseConnectionFunc      func(conn *model.DatabaseConnection) error
-	MoveJavaActionFunc              func(ja *javaactions.JavaAction) error
-	MovePublishedODataServiceFunc   func(svc *model.PublishedODataService) error
-	DeleteDatabaseConnectionFunc    func(id model.ID) error
-	ListDataTransformersFunc        func() ([]*model.DataTransformer, error)
-	CreateDataTransformerFunc       func(dt *model.DataTransformer) error
-	UpdateDataTransformerFunc       func(dt *model.DataTransformer) error
-	DeleteDataTransformerFunc       func(id model.ID) error
+	ListConsumedODataServicesFunc      func() ([]*model.ConsumedODataService, error)
+	ListPublishedODataServicesFunc     func() ([]*model.PublishedODataService, error)
+	CreateConsumedODataServiceFunc     func(svc *model.ConsumedODataService) error
+	UpdateConsumedODataServiceFunc     func(svc *model.ConsumedODataService) error
+	DeleteConsumedODataServiceFunc     func(id model.ID) error
+	CreatePublishedODataServiceFunc    func(svc *model.PublishedODataService) error
+	UpdatePublishedODataServiceFunc    func(svc *model.PublishedODataService) error
+	DeletePublishedODataServiceFunc    func(id model.ID) error
+	ListConsumedRestServicesFunc       func() ([]*model.ConsumedRestService, error)
+	ListPublishedRestServicesFunc      func() ([]*model.PublishedRestService, error)
+	CreateConsumedRestServiceFunc      func(svc *model.ConsumedRestService) error
+	UpdateConsumedRestServiceFunc      func(svc *model.ConsumedRestService) error
+	EditConsumedRestServiceFunc        func(id model.ID, edit *backend.ConsumedRestServiceEdit) error
+	DeleteConsumedRestServiceFunc      func(id model.ID) error
+	CreatePublishedRestServiceFunc     func(svc *model.PublishedRestService) error
+	UpdatePublishedRestServiceFunc     func(svc *model.PublishedRestService) error
+	DeletePublishedRestServiceFunc     func(id model.ID) error
+	ListBusinessEventServicesFunc      func() ([]*model.BusinessEventService, error)
+	CreateBusinessEventServiceFunc     func(svc *model.BusinessEventService) error
+	UpdateBusinessEventServiceFunc     func(svc *model.BusinessEventService) error
+	DeleteBusinessEventServiceFunc     func(id model.ID) error
+	ListChangeDataCaptureServicesFunc  func() ([]*model.ChangeDataCaptureService, error)
+	CreateChangeDataCaptureServiceFunc func(svc *model.ChangeDataCaptureService) error
+	UpdateChangeDataCaptureServiceFunc func(svc *model.ChangeDataCaptureService) error
+	DeleteChangeDataCaptureServiceFunc func(id model.ID) error
+	ListDatabaseConnectionsFunc        func() ([]*model.DatabaseConnection, error)
+	CreateDatabaseConnectionFunc       func(conn *model.DatabaseConnection) error
+	UpdateDatabaseConnectionFunc       func(conn *model.DatabaseConnection) error
+	MoveDatabaseConnectionFunc         func(conn *model.DatabaseConnection) error
+	MoveJavaActionFunc                 func(ja *javaactions.JavaAction) error
+	MovePublishedODataServiceFunc      func(svc *model.PublishedODataService) error
+	DeleteDatabaseConnectionFunc       func(id model.ID) error
+	ListDataTransformersFunc           func() ([]*model.DataTransformer, error)
+	CreateDataTransformerFunc          func(dt *model.DataTransformer) error
+	UpdateDataTransformerFunc          func(dt *model.DataTransformer) error
+	DeleteDataTransformerFunc          func(id model.ID) error
 
 	// MappingBackend
 	ListImportMappingsFunc                func() ([]*model.ImportMapping, error)
@@ -323,6 +338,12 @@ type MockBackend struct {
 	UpdateRegularExpressionFunc func(re *model.RegularExpression) error
 	DeleteRegularExpressionFunc func(id string) error
 
+	// AuthenticationBackend
+	ListAuthenticationsFunc  func() ([]*model.Authentication, error)
+	CreateAuthenticationFunc func(a *model.Authentication) error
+	UpdateAuthenticationFunc func(a *model.Authentication) error
+	DeleteAuthenticationFunc func(id string) error
+
 	// RenameBackend
 	UpdateQualifiedNameInAllUnitsFunc func(oldName, newName string) (int, error)
 	RenameReferencesFunc              func(oldName, newName string, dryRun bool) ([]types.RenameHit, error)
@@ -341,6 +362,9 @@ type MockBackend struct {
 	// authoritative about a unit's translations. Falls back to UpdateRawUnitFunc
 	// when unset, because most tests do not care about the distinction.
 	UpdateRawUnitOwningTranslationsFunc func(unitID string, contents []byte) error
+	// UpdateRawUnitPatchFunc stubs the write of a unit patched in place.
+	// Falls back to UpdateRawUnitFunc when unset.
+	UpdateRawUnitPatchFunc func(unitID string, contents []byte) error
 
 	// UpdateRawUnitOwningStorageGUIDsFunc stubs the write path that deliberately
 	// transplants storage GUIDs (the marketplace module update). Separate from

@@ -95,6 +95,8 @@ func buildMicroflowStatement(ctx parser.IMicroflowStatementContext) ast.Microflo
 		stmt = buildExecuteDatabaseQueryStatement(call)
 	} else if call := mfCtx.CallExternalActionStatement(); call != nil {
 		stmt = buildCallExternalActionStatement(call)
+	} else if call := mfCtx.CallMlModelStatement(); call != nil {
+		stmt = buildCallMLModelStatement(call)
 	} else if mfCtx.BreakStatement() != nil {
 		stmt = &ast.BreakStmt{}
 	} else if mfCtx.ContinueStatement() != nil {
@@ -154,6 +156,12 @@ func buildMicroflowStatement(ctx parser.IMicroflowStatementContext) ast.Microflo
 		stmt = buildRestCallStatement(restCall)
 	} else if sendEmail := mfCtx.SendEmailStatement(); sendEmail != nil {
 		stmt = buildSendEmailStatement(sendEmail)
+	} else if assertCtx := mfCtx.AssertStatement(); assertCtx != nil {
+		stmt = buildAssertStatement(assertCtx)
+	} else if incCounter := mfCtx.IncrementCounterStatement(); incCounter != nil {
+		stmt = buildIncrementCounterStatement(incCounter)
+	} else if setGauge := mfCtx.SetGaugeStatement(); setGauge != nil {
+		stmt = buildSetGaugeStatement(setGauge)
 	} else if sendRest := mfCtx.SendRestRequestStatement(); sendRest != nil {
 		stmt = buildSendRestRequestStatement(sendRest)
 	} else if importMapping := mfCtx.ImportFromMappingStatement(); importMapping != nil {
@@ -166,10 +174,16 @@ func buildMicroflowStatement(ctx parser.IMicroflowStatementContext) ast.Microflo
 		stmt = buildCallWorkflowStatement(callWf)
 	} else if getWfData := mfCtx.GetWorkflowDataStatement(); getWfData != nil {
 		stmt = buildGetWorkflowDataStatement(getWfData)
+	} else if getAuth := mfCtx.GetAuthenticationDataStatement(); getAuth != nil {
+		stmt = buildGetAuthenticationDataStatement(getAuth)
 	} else if getWfs := mfCtx.GetWorkflowsStatement(); getWfs != nil {
 		stmt = buildGetWorkflowsStatement(getWfs)
 	} else if getWfRecords := mfCtx.GetWorkflowActivityRecordsStatement(); getWfRecords != nil {
 		stmt = buildGetWorkflowActivityRecordsStatement(getWfRecords)
+	} else if genJump := mfCtx.GenerateJumpToOptionsStatement(); genJump != nil {
+		stmt = buildGenerateJumpToOptionsStatement(genJump)
+	} else if applyJump := mfCtx.ApplyJumpToOptionStatement(); applyJump != nil {
+		stmt = buildApplyJumpToOptionStatement(applyJump)
 	} else if wfOp := mfCtx.WorkflowOperationStatement(); wfOp != nil {
 		stmt = buildWorkflowOperationStatement(wfOp)
 	} else if setOutcome := mfCtx.SetTaskOutcomeStatement(); setOutcome != nil {
@@ -204,7 +218,10 @@ func buildCaseStatement(ctx parser.ICaseStatementContext) *ast.EnumSplitStmt {
 	if source := caseCtx.EnumSplitSource(); source != nil {
 		sourceCtx := source.(*parser.EnumSplitSourceContext)
 		if attr := sourceCtx.AttributePath(); attr != nil {
-			stmt.Variable = strings.TrimPrefix(attr.GetText(), "$")
+			// From the structured segments, quotes stripped, as SET does: the
+			// raw text kept `$Item/"Color"` verbatim as the split expression,
+			// which mxbuild fails CE0117 (ako/mxcli#2605).
+			stmt.Variable = strings.TrimPrefix(attributePathTargetText(attr), "$")
 		} else if variable := sourceCtx.VARIABLE(); variable != nil {
 			stmt.Variable = strings.TrimPrefix(variable.GetText(), "$")
 		} else if call := sourceCtx.FunctionCall(); call != nil {
@@ -303,6 +320,16 @@ func extractMicroflowAnnotations(annotations []parser.IAnnotationContext) *ast.A
 			}
 			seenActivityMetadata = true
 
+		case "documentation":
+			// @documentation 'text' — the activity's documentation (ako/mxcli#2328).
+			if valCtx := ann.AnnotationValue(); valCtx != nil {
+				if text, ok := annotationValueString(valCtx); ok {
+					result.Documentation = &text
+					hasAny = true
+				}
+			}
+			seenActivityMetadata = true
+
 		case "color":
 			// @color Green — bare annotationValue (identifier)
 			if valCtx := ann.AnnotationValue(); valCtx != nil {
@@ -334,7 +361,26 @@ func extractMicroflowAnnotations(annotations []parser.IAnnotationContext) *ast.A
 				// named by `existing:` is on the canvas already, so the only
 				// thing the mention can mean is "attach it to this statement"
 				// (ako/mxcli#1695).
-				if note.Existing == "" && !seenActivityMetadata && hasLaterActivityAnnotation(annotations, i+1) {
+				//
+				// `free:` states it outright, whatever follows (ako/mxcli#2826).
+				//
+				// @caption, @color and @excluded make it free only for a note
+				// that spells its own position: that is the form describe
+				// printed free notes in, and over a derived layout there was
+				// no @position after it. A bare `@annotation 'text'` before a
+				// decision's @caption is the decision's own note
+				// (ako/mxcli#3094).
+				before := ""
+				if note.Existing == "" && !seenActivityMetadata {
+					before = laterLayoutAnnotation(annotations, i+1, note.Position != nil)
+				}
+				free := before != ""
+				if note.Free != nil {
+					free = *note.Free
+				} else if free {
+					note.FreeBefore = before
+				}
+				if free {
 					result.FreeNotes = append(result.FreeNotes, note)
 				} else {
 					result.Notes = append(result.Notes, note)
@@ -371,6 +417,27 @@ func extractMicroflowAnnotations(annotations []parser.IAnnotationContext) *ast.A
 					result.Merge = &ast.Position{
 						X: parseAnnotationParamInt(allParams[0]),
 						Y: parseAnnotationParamInt(allParams[1]),
+					}
+					// @merge(x, y, w, h): the merge's own box (ako/mxcli#2369).
+					if len(allParams) >= 4 {
+						result.MergeSize = &ast.BoxSize{
+							Width:  parseAnnotationParamInt(allParams[2]),
+							Height: parseAnnotationParamInt(allParams[3]),
+						}
+					}
+					hasAny = true
+				}
+			}
+			seenActivityMetadata = true
+
+		case "size":
+			// @size(w, h) — a loop's box (ako/mxcli#2369).
+			if params := ann.AnnotationParams(); params != nil {
+				allParams := params.(*parser.AnnotationParamsContext).AllAnnotationParam()
+				if len(allParams) >= 2 {
+					result.Size = &ast.BoxSize{
+						Width:  parseAnnotationParamInt(allParams[0]),
+						Height: parseAnnotationParamInt(allParams[1]),
 					}
 					hasAny = true
 				}
@@ -476,6 +543,32 @@ func parseNoteAnnotation(ann *parser.AnnotationContext, result *ast.ActivityAnno
 			if note.Existing == "" {
 				result.InvalidNotes = append(result.InvalidNotes, strings.TrimSpace(pCtx.GetText()))
 			}
+		case "link":
+			// `link: start` or `link: n1` — a line from this note to the start
+			// event or to another note (ako/mxcli#2670). Repeatable.
+			var target string
+			if v := pCtx.AnnotationValue(); v != nil {
+				target = extractAnnotationValueIdentifier(v)
+			}
+			if target == "" {
+				result.InvalidNotes = append(result.InvalidNotes, strings.TrimSpace(pCtx.GetText()))
+				continue
+			}
+			note.Links = append(note.Links, target)
+		case "free":
+			// `free: true` — a note on the canvas, attached to nothing;
+			// `free: false` — attached to this statement (ako/mxcli#2826).
+			var v string
+			if val := pCtx.AnnotationValue(); val != nil {
+				v = strings.ToLower(extractAnnotationValueIdentifier(val))
+			}
+			switch v {
+			case "true", "false":
+				b := v == "true"
+				note.Free = &b
+			default:
+				result.InvalidNotes = append(result.InvalidNotes, strings.TrimSpace(pCtx.GetText()))
+			}
 		case "position":
 			pt, ok := annotationPointValue(pCtx)
 			if !ok {
@@ -501,18 +594,32 @@ func parseNoteAnnotation(ann *parser.AnnotationContext, result *ast.ActivityAnno
 		result.InvalidNotes = append(result.InvalidNotes, strings.TrimSpace(ann.GetText()))
 		return note, false
 	}
+	// A stored note named by `existing:` can only be attached here; it is on
+	// the canvas already, so `free: true` beside it means nothing.
+	if note.Existing != "" && note.Free != nil && *note.Free {
+		result.InvalidNotes = append(result.InvalidNotes, strings.TrimSpace(ann.GetText()))
+		return note, false
+	}
 	return note, true
 }
 
-func hasLaterActivityAnnotation(annotations []parser.IAnnotationContext, start int) bool {
+// laterLayoutAnnotation returns the first layout annotation after start that
+// makes a note written before it a free one ("@position", …), or "".
+// @position and @anchor always do; @caption, @color and @excluded only for a
+// note with its own position (positioned), describe's free-note form.
+func laterLayoutAnnotation(annotations []parser.IAnnotationContext, start int, positioned bool) string {
 	for _, annCtx := range annotations[start:] {
 		ann := annCtx.(*parser.AnnotationContext)
-		switch strings.ToLower(ann.AnnotationName().GetText()) {
-		case "position", "caption", "color", "excluded", "anchor":
-			return true
+		switch name := strings.ToLower(ann.AnnotationName().GetText()); name {
+		case "position", "anchor":
+			return "@" + name
+		case "caption", "color", "excluded":
+			if positioned {
+				return "@" + name
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 // parseAnchorAnnotation populates Anchor / TrueBranchAnchor / FalseBranchAnchor /
@@ -555,7 +662,9 @@ func parseAnchorAnnotation(params *parser.AnnotationParamsContext, result *ast.A
 				invalid(pCtx)
 				continue
 			}
-			fa, ok := parseNestedFlowAnchors(nested.(*parser.AnnotationParenValueContext))
+			// Only a split's branch reaches a closing merge; a loop's
+			// iterator and tail do not (ako/mxcli#2851).
+			fa, ok := parseNestedFlowAnchors(nested.(*parser.AnnotationParenValueContext), key == "true" || key == "false")
 			if !ok {
 				invalid(pCtx)
 				continue
@@ -579,7 +688,7 @@ func parseAnchorAnnotation(params *parser.AnnotationParamsContext, result *ast.A
 				invalid(pCtx)
 				continue
 			}
-			fa, ok := parseNestedFlowAnchors(nested.(*parser.AnnotationParenValueContext))
+			fa, ok := parseNestedFlowAnchors(nested.(*parser.AnnotationParenValueContext), true)
 			if !ok {
 				invalid(pCtx)
 				continue
@@ -600,7 +709,11 @@ func parseAnchorAnnotation(params *parser.AnnotationParamsContext, result *ast.A
 // parseNestedFlowAnchors parses a `(from: X, to: Y)` sub-expression into
 // FlowAnchors. Either side may be omitted; ok is false when the pair holds
 // anything else, or nothing.
-func parseNestedFlowAnchors(p *parser.AnnotationParenValueContext) (*ast.FlowAnchors, bool) {
+//
+// allowMerge admits `merge: X`, the side the branch's last flow enters the
+// closing merge by (ako/mxcli#2851); elsewhere it is refused like any other
+// unknown key.
+func parseNestedFlowAnchors(p *parser.AnnotationParenValueContext, allowMerge bool) (*ast.FlowAnchors, bool) {
 	inner := p.AnnotationParams()
 	if inner == nil {
 		return nil, false
@@ -622,6 +735,12 @@ func parseNestedFlowAnchors(p *parser.AnnotationParenValueContext) (*ast.FlowAnc
 			fa.From = side
 		case "to":
 			fa.To = side
+		case "merge":
+			if !allowMerge {
+				return nil, false
+			}
+			m := side
+			fa.Merge = &m
 		default:
 			return nil, false
 		}
@@ -1992,34 +2111,131 @@ func buildReturnStatement(ctx parser.IReturnStatementContext) *ast.ReturnStmt {
 	return stmt
 }
 
-// parseCurveAnnotation populates result.Curve from @curve(from: (x, y), to: (x, y)).
-// Either end may be omitted, which leaves that end straight.
+// parseCurveAnnotation populates result.Curve from @curve(from: (x, y), to: (x, y)),
+// or an IF's per-outcome curves from @curve(true: (from: …, to: …), false: (…))
+// (ako/mxcli#2592). Either end may be omitted, which leaves that end straight.
+//
+// @curve(orthogonal) is a line drawn with right angles instead, and
+// @curve(orthogonal: (525, 281)) one with its stored segment offsets
+// (ako/mxcli#3310); an outcome takes the same, `true: (orthogonal)`.
 func parseCurveAnnotation(params *parser.AnnotationParamsContext, result *ast.ActivityAnnotations) {
 	curve := &ast.FlowCurve{}
 	for _, p := range params.AllAnnotationParam() {
 		pCtx := p.(*parser.AnnotationParamContext)
-		nameCtx := pCtx.AnnotationParamName()
-		if nameCtx == nil {
-			result.InvalidCurves = append(result.InvalidCurves, strings.TrimSpace(pCtx.GetText()))
-			continue
+		if nameCtx := pCtx.AnnotationParamName(); nameCtx != nil {
+			if name := strings.ToLower(nameCtx.GetText()); name == "true" || name == "false" {
+				branch, ok := nestedCurve(pCtx)
+				if !ok {
+					result.InvalidCurves = append(result.InvalidCurves, strings.TrimSpace(pCtx.GetText()))
+					continue
+				}
+				if name == "true" {
+					result.TrueCurve = branch
+				} else {
+					result.FalseCurve = branch
+				}
+				continue
+			}
 		}
-		pt, ok := annotationPointValue(pCtx)
-		if !ok {
-			result.InvalidCurves = append(result.InvalidCurves, strings.TrimSpace(pCtx.GetText()))
-			continue
-		}
-		switch strings.ToLower(nameCtx.GetText()) {
-		case "from":
-			curve.From = pt
-		case "to":
-			curve.To = pt
-		default:
+		if !curveParam(pCtx, curve) {
 			result.InvalidCurves = append(result.InvalidCurves, strings.TrimSpace(pCtx.GetText()))
 		}
 	}
-	if curve.From != nil || curve.To != nil {
+	if curve.Orthogonal && (curve.From != nil || curve.To != nil) {
+		// A line is orthogonal or a bezier curve, never both.
+		result.InvalidCurves = append(result.InvalidCurves, strings.TrimSpace(params.GetText()))
+		return
+	}
+	if curve.From != nil || curve.To != nil || curve.Orthogonal {
 		result.Curve = curve
 	}
+}
+
+// curveParam applies one @curve parameter — `from: (x, y)`, `to: (x, y)`,
+// `orthogonal` or `orthogonal: (n, …)` — to c. ok is false for any other shape.
+func curveParam(pCtx *parser.AnnotationParamContext, c *ast.FlowCurve) bool {
+	nameCtx := pCtx.AnnotationParamName()
+	if nameCtx == nil {
+		if strings.EqualFold(strings.TrimSpace(pCtx.GetText()), "orthogonal") {
+			c.Orthogonal = true
+			return true
+		}
+		return false
+	}
+	switch strings.ToLower(nameCtx.GetText()) {
+	case "from", "to":
+		pt, ok := annotationPointValue(pCtx)
+		if !ok {
+			return false
+		}
+		if strings.EqualFold(nameCtx.GetText(), "from") {
+			c.From = pt
+		} else {
+			c.To = pt
+		}
+		return true
+	case "orthogonal":
+		segments, ok := annotationIntList(pCtx)
+		if !ok {
+			return false
+		}
+		c.Orthogonal, c.Segments = true, segments
+		return true
+	}
+	return false
+}
+
+// nestedCurve reads an outcome's `(from: (x, y), to: (x, y))` or
+// `(orthogonal…)`. ok is false for any other shape, for one that names
+// nothing, or for one that is both orthogonal and curved.
+func nestedCurve(pCtx *parser.AnnotationParamContext) (*ast.FlowCurve, bool) {
+	paren := pCtx.AnnotationParenValue()
+	if paren == nil {
+		return nil, false
+	}
+	inner := paren.(*parser.AnnotationParenValueContext).AnnotationParams()
+	if inner == nil {
+		return nil, false
+	}
+	c := &ast.FlowCurve{}
+	for _, p := range inner.(*parser.AnnotationParamsContext).AllAnnotationParam() {
+		if !curveParam(p.(*parser.AnnotationParamContext), c) {
+			return nil, false
+		}
+	}
+	if c.Orthogonal && (c.From != nil || c.To != nil) {
+		return nil, false
+	}
+	if c.From == nil && c.To == nil && !c.Orthogonal {
+		return nil, false
+	}
+	return c, true
+}
+
+// annotationIntList reads a `(n, …)` parenthesised list of whole numbers.
+// Reports false for any other shape.
+func annotationIntList(paramCtx *parser.AnnotationParamContext) ([]int, bool) {
+	paren := paramCtx.AnnotationParenValue()
+	if paren == nil {
+		return nil, false
+	}
+	inner := paren.(*parser.AnnotationParenValueContext).AnnotationParams()
+	if inner == nil {
+		return nil, false
+	}
+	var vals []int
+	for _, c := range inner.(*parser.AnnotationParamsContext).AllAnnotationParam() {
+		cCtx := c.(*parser.AnnotationParamContext)
+		if cCtx.AnnotationParamName() != nil {
+			return nil, false
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(cCtx.GetText()))
+		if err != nil {
+			return nil, false
+		}
+		vals = append(vals, v)
+	}
+	return vals, true
 }
 
 // annotationPointValue reads a `(x, y)` parenthesised annotation value into a

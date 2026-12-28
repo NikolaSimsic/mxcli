@@ -36,9 +36,15 @@ func init() {
 			"create", "delete", "xpath", "row-level security",
 		},
 		Syntax: "GRANT <rights> ON ENTITY <module>.<entity> TO <module>.<role> [, ...] [WHERE [<xpath>]];\n" +
-			"REVOKE ALL ON ENTITY <module>.<entity> FROM <module>.<role> [, ...];       -- removes the rule\n" +
-			"REVOKE <rights> ON ENTITY <module>.<entity> FROM <module>.<role> [, ...];  -- takes rights away\n\n" +
-			"Rights: CREATE, DELETE, READ *, READ (<attr>,...), WRITE *, WRITE (<attr>,...)\n\n" +
+			"REVOKE ALL ON ENTITY <module>.<entity> FROM <module>.<role> [, ...] [WHERE [<xpath>]];       -- removes the rule\n" +
+			"REVOKE <rights> ON ENTITY <module>.<entity> FROM <module>.<role> [, ...] [WHERE [<xpath>]];  -- takes rights away\n\n" +
+			"Rights: CREATE, DELETE, READ *, READ (<member>,...), WRITE *, WRITE (<member>,...)\n\n" +
+			"Members:\n" +
+			"  An attribute is named bare (Email). An association is named bare\n" +
+			"  (Order_Customer) or qualified (Shop.Order_Customer), as everywhere else\n" +
+			"  in MDL; the module must be the one holding the association (the FROM\n" +
+			"  entity's), or the statement is refused rather than stripped. A path\n" +
+			"  such as Shop.Order.Email is not a member name (MDL-SEC02).\n\n" +
 			"The XPath is written in [ ], as everywhere else, so quotes inside it are\n" +
 			"not doubled; sibling groups ([a][b]) are one constraint. The old order,\n" +
 			"GRANT <role> ON <entity> (<rights>) WHERE '<xpath>', still parses and\n" +
@@ -54,6 +60,14 @@ func init() {
 			"  warn MDL-GRANT03. To narrow, revoke first, then grant:\n" +
 			"    REVOKE ALL ON ENTITY Shop.Customer FROM Shop.Clerk;\n" +
 			"    GRANT READ * ON ENTITY Shop.Customer TO Shop.Clerk WHERE [Name != ''];\n\n" +
+			"One rule of several:\n" +
+			"  A revoke without WHERE applies to every rule of the roles. With\n" +
+			"  WHERE [<xpath>] it applies only to the rule with that constraint\n" +
+			"  (compared as GRANT compares it), so a rule's XPath is changed by\n" +
+			"  revoking that rule and granting the new one:\n" +
+			"    REVOKE ALL ON ENTITY Shop.Order FROM Shop.Agent WHERE [Total > 0];\n" +
+			"    GRANT READ * ON ENTITY Shop.Order TO Shop.Agent WHERE [Total > 0 or Region = 'A'];\n" +
+			"  Re-run, the revoke finds no such rule and reports nothing to revoke.\n\n" +
 			"Members added later:\n" +
 			"  A rule also carries a default for members added AFTER it was written,\n" +
 			"  derived from the grant: WRITE * gives ReadWrite, READ * gives ReadOnly,\n" +
@@ -79,6 +93,8 @@ func init() {
 			"GRANT READ (DocName, ContractNumber) ON ENTITY Docs.Contract TO Docs.Viewer;\n\n" +
 			"-- Attachment extends System.FileDocument: Name and Size are inherited\n" +
 			"GRANT READ (Category, \"Name\", Size) ON ENTITY Docs.Attachment TO Docs.Viewer;\n\n" +
+			"-- An association may be qualified, as everywhere else in MDL\n" +
+			"GRANT READ (Number, Shop.Order_Customer) ON ENTITY Shop.Order TO Shop.User;\n\n" +
 			"REVOKE WRITE (Email) ON ENTITY Shop.Customer FROM Shop.User;\n" +
 			"REVOKE ALL ON ENTITY Shop.Order FROM Shop.User;",
 		SeeAlso: []string{"security.module-role", "security.microflow-access"},

@@ -28,7 +28,26 @@ import (
 // accessors; the raw-built actions (list-ops, REST, …) will read their explicit
 // keys in a later batch.
 func actionFromGen(el element.Element) microflows.MicroflowAction {
+	if el != nil && el.TypeName() == getAuthenticationDataType {
+		return getAuthenticationDataFromRaw(el)
+	}
 	switch a := el.(type) {
+	case *genMf.AssertAction:
+		out := &microflows.AssertAction{
+			ErrorHandlingType: microflows.ErrorHandlingType(a.ErrorHandlingType()),
+			Expression:        a.ActualExpression(),
+		}
+		out.ID = model.ID(a.ID())
+		if st, ok := a.FailureMessageTemplate().(*genMf.StringTemplate); ok && st != nil {
+			out.FailureMessage.Text = st.Text()
+			for _, argEl := range st.ArgumentsItems() {
+				if arg, ok := argEl.(*genMf.TemplateArgument); ok {
+					out.FailureMessage.Parameters = append(out.FailureMessage.Parameters, arg.Expression())
+				}
+			}
+		}
+		return out
+
 	case *genMf.LogMessageAction:
 		out := &microflows.LogMessageAction{
 			ErrorHandlingType:     microflows.ErrorHandlingType(a.ErrorHandlingType()),
@@ -529,6 +548,48 @@ func actionFromGen(el element.Element) microflows.MicroflowAction {
 		out.ID = model.ID(a.ID())
 		return out
 
+	case *genMf.MLModelCallAction:
+		out := &microflows.MLModelCallAction{
+			ErrorHandlingType: meterErrorHandling(a.ErrorHandlingType()),
+			MappingDocument:   a.MlMappingDocumentQualifiedName(),
+			InputVariable:     a.InputVariableName(),
+			OutputVariable:    a.OutputVariableName(),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
+	case *genMf.CounterMeterAction:
+		out := &microflows.CounterMeterAction{
+			ErrorHandlingType: meterErrorHandling(a.ErrorHandlingType()),
+			Name:              a.Name(),
+			Description:       a.Description(),
+			Value:             a.Value(),
+			Tags:              meterTagsFromGen(a.TagsItems()),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
+	case *genMf.IncrementCounterMeterAction:
+		out := &microflows.IncrementCounterMeterAction{
+			ErrorHandlingType: meterErrorHandling(a.ErrorHandlingType()),
+			Name:              a.Name(),
+			Description:       a.Description(),
+			Tags:              meterTagsFromGen(a.TagsItems()),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
+	case *genMf.GaugeMeterAction:
+		out := &microflows.GaugeMeterAction{
+			ErrorHandlingType: meterErrorHandling(a.ErrorHandlingType()),
+			Name:              a.Name(),
+			Description:       a.Description(),
+			Value:             a.Value(),
+			Tags:              meterTagsFromGen(a.TagsItems()),
+		}
+		out.ID = model.ID(a.ID())
+		return out
+
 	case *genMf.DownloadFileAction:
 		// DOWNLOAD FILE. Without this case it renders "-- Empty action". Mirror
 		// legacy parseDownloadFileAction, including the Rollback default for an
@@ -674,6 +735,12 @@ func actionFromGen(el element.Element) microflows.MicroflowAction {
 		if bv, ok := raw.Lookup("BodyVariable").DocumentOK(); ok {
 			out.BodyVariable = &microflows.RestBodyVar{VariableName: rawStr(bv, "VariableName")}
 		}
+		if bm, ok := raw.Lookup("BaseUrlParameterMapping").DocumentOK(); ok {
+			out.BaseUrlParameterMapping = &microflows.RestParameterMapping{
+				Parameter: rawStr(bm, "Parameter"),
+				Value:     rawStr(bm, "Value"),
+			}
+		}
 		for _, md := range rawDocElements(raw, "ParameterMappings") {
 			out.ParameterMappings = append(out.ParameterMappings, &microflows.RestParameterMapping{
 				Parameter: rawStr(md, "Parameter"),
@@ -694,6 +761,8 @@ func actionFromGen(el element.Element) microflows.MicroflowAction {
 		*genMf.GetWorkflowDataAction,
 		*genMf.GetWorkflowsAction,
 		*genMf.GetWorkflowActivityRecordsAction,
+		*genMf.GenerateJumpToOptionsAction,
+		*genMf.ApplyJumpToOptionAction,
 		*genMf.WorkflowOperationAction,
 		*genMf.OpenWorkflowAction,
 		*genMf.LockWorkflowAction,
@@ -818,6 +887,10 @@ func codeActionParameterValueFromRaw(doc bson.Raw) microflows.CodeActionParamete
 		return v
 	case "Microflows$MicroflowParameterValue":
 		v := &microflows.MicroflowParameterValue{Microflow: rawStr(doc, "Microflow")}
+		v.ID = id
+		return v
+	case "Nanoflows$NanoflowParameterValue":
+		v := &microflows.NanoflowParameterValue{Nanoflow: rawStr(doc, "Nanoflow")}
 		v.ID = id
 		return v
 	case "Microflows$EntityTypeCodeActionParameterValue":
@@ -1676,4 +1749,55 @@ func closePageCount(a *genMf.CloseFormAction) int {
 		return n
 	}
 	return 1
+}
+
+func meterErrorHandling(v string) microflows.ErrorHandlingType {
+	if v == "" {
+		return microflows.ErrorHandlingTypeRollback
+	}
+	return microflows.ErrorHandlingType(v)
+}
+
+// meterTagsFromGen reads a metrics activity's Microflows$MeterTagMapping
+// children. A child of another type is skipped.
+func meterTagsFromGen(items []element.Element) []*microflows.MeterTag {
+	var out []*microflows.MeterTag
+	for _, it := range items {
+		m, ok := it.(*genMf.MeterTagMapping)
+		if !ok {
+			continue
+		}
+		t := &microflows.MeterTag{Key: m.Key(), Value: m.Value()}
+		t.ID = model.ID(m.ID())
+		out = append(out, t)
+	}
+	return out
+}
+
+// getAuthenticationDataType is the storage name of the Get Authentication Data
+// activity (Mendix 11.18). It is in the Authentication domain, not
+// Microflows$, and in no generated type.
+const getAuthenticationDataType = "Authentication$GetAuthenticationDataAction"
+
+// getAuthenticationDataFromRaw reads Get Authentication Data from its stored
+// keys: with no generated type, the decoder keeps it as raw bytes.
+func getAuthenticationDataFromRaw(el element.Element) microflows.MicroflowAction {
+	out := &microflows.GetAuthenticationDataAction{}
+	out.ID = model.ID(el.ID())
+	raw := el.Raw()
+	str := func(key string) string {
+		if raw == nil {
+			return ""
+		}
+		v, err := raw.LookupErr(key)
+		if err != nil {
+			return ""
+		}
+		s, _ := v.StringValueOK()
+		return s
+	}
+	out.Authentication = str("Authentication")
+	out.OutputVariable = str("OutputVariableName")
+	out.ErrorHandlingType = microflows.ErrorHandlingType(str("ErrorHandlingType"))
+	return out
 }

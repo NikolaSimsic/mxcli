@@ -38,9 +38,13 @@ func (pb *pageBuilder) buildPageV3(s *ast.CreatePageStmtV3) (*pages.Page, error)
 		containerID = folderID
 	}
 
+	pageID := pb.selfPageID
+	if pageID == "" {
+		pageID = model.ID(types.GenerateID())
+	}
 	page := &pages.Page{
 		BaseElement: model.BaseElement{
-			ID:       model.ID(types.GenerateID()),
+			ID:       pageID,
 			TypeName: "Forms$Page",
 		},
 		ContainerID:   containerID,
@@ -139,7 +143,11 @@ func (pb *pageBuilder) buildPageV3(s *ast.CreatePageStmtV3) (*pages.Page, error)
 		// Check if this is a primitive type or entity type
 		if bsonType := pageParamBSONType(param.Type); bsonType != "" {
 			// Primitive type parameter
+			if err := pb.checkParamEnumeration(param); err != nil {
+				return nil, err
+			}
 			pageParam.TypeName = bsonType
+			pageParam.EnumerationName = paramEnumerationName(param.Type)
 			if pb.primitiveParams == nil {
 				pb.primitiveParams = map[string]bool{}
 			}
@@ -302,24 +310,29 @@ func (pb *pageBuilder) buildSnippetV3(s *ast.CreateSnippetStmtV3) (*pages.Snippe
 			Name:        param.Name,
 		}
 
-		// A snippet parameter must name an entity. A primitive one is refused
-		// rather than resolved as an entity name — the reported symptom was
-		// "entity not found: string", for a type nobody spelled — and rather
-		// than written, which storage would allow and mxbuild would not
-		// (CE0046). Same rule check applies, so a script cannot pass one and
-		// fail the other (mendixlabs/mxcli#1028).
 		if param.Optional {
 			return nil, mdlerrors.NewValidation(optionalSnippetParameterMessage(s.Name, param.Name))
 		}
-		if caption := types.SnippetParameterTypeRule(pageParamBSONType(param.Type)); caption != "" {
-			return nil, mdlerrors.NewValidationf(
-				"snippet '%s' declares parameter $%s with the primitive type %s — a snippet "+
-					"parameter must be an entity, and mxbuild rejects a primitive one with "+
-					"CE0046 (\"Invalid data type '%s'.\"). Pass the value on an object, or "+
-					"keep the primitive on the calling page's parameters.",
-				s.Name.String(), param.Name, paramTypeSourceName(param.Type), caption)
-		}
-		if param.EntityType.Name != "" {
+		// A primitive snippet parameter is 11.17+; below it mxbuild rejects it
+		// with CE0046 (types.SnippetParameterTypeRule). It is typed here, not
+		// resolved as an entity name — the #1028 symptom was "entity not found:
+		// string", for a type nobody spelled — and not left untyped: a
+		// parameter with no Type is written as an ObjectType naming no entity,
+		// which mx cannot load at all.
+		if bsonType := pageParamBSONType(param.Type); bsonType != "" {
+			if err := pb.checkGate(snippetPrimitiveParameterGate(param)); err != nil {
+				return nil, err
+			}
+			if err := pb.checkParamEnumeration(param); err != nil {
+				return nil, err
+			}
+			snippetParam.Type = bsonType
+			snippetParam.EnumerationName = paramEnumerationName(param.Type)
+			if pb.primitiveParams == nil {
+				pb.primitiveParams = map[string]bool{}
+			}
+			pb.primitiveParams[param.Name] = true
+		} else if param.EntityType.Name != "" {
 			entityID, err := pb.resolveEntity(param.EntityType)
 			if err != nil {
 				return nil, mdlerrors.NewBackend("resolve entity "+param.EntityType.String(), err)
@@ -439,6 +452,11 @@ func (pb *pageBuilder) buildWidgetV3(w *ast.WidgetV3) (pages.Widget, error) {
 		widget, err = pb.buildListViewV3(w)
 	case "layoutgrid":
 		widget, err = pb.buildLayoutGridV3(w)
+	case "table":
+		widget, err = pb.buildTableV3(w)
+	case "cell":
+		// Cells are built by their table, which places them in its grid.
+		return nil, mdlerrors.NewValidation("cell must be a direct child of a table row")
 	case "row":
 		// ROW creates a container with LayoutGrid that contains one row
 		widget, err = pb.buildContainerWithRowV3(w)
@@ -584,7 +602,7 @@ func (pb *pageBuilder) buildWidgetV3(w *ast.WidgetV3) (pages.Widget, error) {
 	if err := pb.applyEditableWhen(widget, w); err != nil {
 		return nil, err
 	}
-	if err := applyVisibleRoles(widget, w); err != nil {
+	if err := applyVisibleRoles(widget, w, pb.moduleName); err != nil {
 		return nil, err
 	}
 
@@ -606,11 +624,12 @@ func (pb *pageBuilder) buildPluggable(def *WidgetDefinition, w *ast.WidgetV3) (p
 	if err != nil {
 		return nil, err
 	}
-	if !pb.storedPluggables.passStoredThrough(def, w, widget) {
+	hidden := pb.hiddenTemplates(def, widget)
+	if !pb.storedPluggables.passStoredThrough(def, w, widget, hidden) {
 		if err := pb.storedPluggables.refuseLostHiddenContent(def, w); err != nil {
 			return nil, err
 		}
-		pb.patchStoredPluggable(def, w, widget)
+		pb.patchStoredPluggable(def, w, widget, hidden)
 		pb.storedPluggables.carryNoActionExecution(def, w, widget)
 	}
 	if err := applyWidgetAppearance(widget, w, pb.themeRegistry); err != nil {
@@ -625,7 +644,7 @@ func (pb *pageBuilder) buildPluggable(def *WidgetDefinition, w *ast.WidgetV3) (p
 	if err := pb.applyEditableWhen(widget, w); err != nil {
 		return nil, err
 	}
-	if err := applyVisibleRoles(widget, w); err != nil {
+	if err := applyVisibleRoles(widget, w, pb.moduleName); err != nil {
 		return nil, err
 	}
 	return widget, nil
@@ -713,6 +732,19 @@ func applyWidgetAppearance(widget pages.Widget, w *ast.WidgetV3, theme *ThemeReg
 		if setter, ok := widget.(appearanceSetter); ok {
 			setter.SetAppearance(class, style)
 		}
+	}
+
+	// The tab index every Forms$ widget stores (ako/mxcli#3168). Read only
+	// when written: GetIntProp reads 0 for an absent key, which is also the
+	// stored default, but a builder may have set it already.
+	for key := range w.Properties {
+		if !strings.EqualFold(key, "TabIndex") {
+			continue
+		}
+		if bw, ok := widget.(interface{ GetBaseWidget() *pages.BaseWidget }); ok {
+			bw.GetBaseWidget().TabIndex = w.GetIntProp("TabIndex")
+		}
+		break
 	}
 
 	// Apply the DynamicClasses expression (a runtime-computed class list on the
@@ -812,6 +844,14 @@ func astDesignPropToValueChecked(p ast.DesignPropertyEntryV3, themeProps []Theme
 				"A single value is stored as an Option and mxbuild refuses it with CE6084.",
 			p.Key, p.Key, p.Value))
 	}
+	if len(p.Nested) == 0 && p.Value != "" {
+		for i := range themeProps {
+			if strings.EqualFold(themeProps[i].Name, p.Key) && isSpacingProperty(&themeProps[i]) {
+				return pages.DesignPropertyValue{}, false, mdlerrors.NewValidation(
+					spacingFlatValueMessage(&themeProps[i], p.Value) + ".")
+			}
+		}
+	}
 	dp, ok := astDesignPropToValueInner(p, themeProps)
 	return dp, ok, nil
 }
@@ -870,6 +910,13 @@ func astDesignPropToValueInner(p ast.DesignPropertyEntryV3, themeProps []ThemePr
 // "option" (an invalid value is reported separately by MDL-WIDGET12). Falls back
 // to "option" when no theme metadata is available (backward compatible).
 func resolveDesignPropertyValueType(key, value string, themeProps []ThemeProperty) string {
+	// An option of ANY same-named property is an option: an app theme may add a
+	// second `Text color` whose options the first lacks (ako/mxcli#3174).
+	for _, tp := range themeProps {
+		if tp.Name == key && themeOptionAllowed(tp.Options, value) {
+			return "option"
+		}
+	}
 	for _, tp := range themeProps {
 		if tp.Name != key {
 			continue
@@ -1471,6 +1518,25 @@ func (pb *pageBuilder) generalizationOf(entityQN string) string {
 	return gen
 }
 
+// entitiesRelated reports whether a and b are one entity or one generalizes the
+// other, through any number of levels of the loaded domain models.
+func (pb *pageBuilder) entitiesRelated(a, b string) bool {
+	if a == b {
+		return true
+	}
+	descends := func(from, to string) bool {
+		seen := map[string]bool{}
+		for e := pb.generalizationOf(from); e != "" && !seen[e]; e = pb.generalizationOf(e) {
+			if e == to {
+				return true
+			}
+			seen[e] = true
+		}
+		return false
+	}
+	return descends(a, b) || descends(b, a)
+}
+
 // entityGeneralization returns an entity's EXTENDS target, and whether the
 // entity is in the loaded domain models at all — which generalizationOf's ""
 // cannot tell apart from "extends nothing". The System module is not loaded.
@@ -1686,6 +1752,19 @@ func (pb *pageBuilder) getMicroflowReturnEntityName(qualifiedName string) string
 	moduleName := parts[0]
 	mfName := strings.Join(parts[1:], ".")
 
+	if hd, found, decided, err := pb.microflowHeaderNamed(moduleName, mfName); err != nil {
+		return ""
+	} else if decided {
+		if !found {
+			return ""
+		}
+		mf, err := pb.backend.GetMicroflow(hd.ID)
+		if err != nil || mf == nil {
+			return ""
+		}
+		return extractEntityFromReturnType(mf.ReturnType)
+	}
+
 	// Get microflows from backend
 	mfs, err := pb.getMicroflows()
 	if err != nil {
@@ -1805,13 +1884,17 @@ func (pb *pageBuilder) buildClientActionV3Base(action *ast.ActionV3) (pages.Clie
 			},
 		}, nil
 
+	// Save and cancel close the page unless `with (ClosePage: false)` says
+	// otherwise: Studio Pro's default, and what a pop-up's Cancel is for. The
+	// bare form stored false, so a pop-up's Cancel left it open
+	// (ako/mxcli#2536). `close page` still spells true explicitly.
 	case "save":
 		return &pages.SaveChangesClientAction{
 			BaseElement: model.BaseElement{
 				ID:       model.ID(types.GenerateID()),
 				TypeName: "Forms$SaveChangesClientAction",
 			},
-			ClosePage: action.ClosePage,
+			ClosePage: true,
 		}, nil
 
 	case "cancel":
@@ -1820,7 +1903,7 @@ func (pb *pageBuilder) buildClientActionV3Base(action *ast.ActionV3) (pages.Clie
 				ID:       model.ID(types.GenerateID()),
 				TypeName: "Forms$CancelChangesClientAction",
 			},
-			ClosePage: action.ClosePage,
+			ClosePage: true,
 		}, nil
 
 	case "close":
@@ -1908,8 +1991,14 @@ func (pb *pageBuilder) buildClientActionV3Base(action *ast.ActionV3) (pages.Clie
 			// parameter of the document being built: Studio Pro binds it by name,
 			// as an explicit mapping whose Variable is a Forms$PageVariable — which
 			// is what DESCRIBE prints back as `Param = $Param` (mendixlabs/mxcli#1403).
+			//
+			// ALTER builds against a stored document it never walks, so its
+			// context is unknown and binds() accepts everything — but a document
+			// parameter is bound by name whatever encloses the widget, so it is
+			// asked for there too; otherwise `alter snippet … show page P(S = $S)`
+			// stored an empty mapping, CE1571 (ako/mxcli#2621).
 			explicitVar, explicitKind := "", ""
-			if strVal, ok := arg.Value.(string); ok && !pb.argCtx.binds(strVal) {
+			if strVal, ok := arg.Value.(string); ok && (!pb.argCtx.known || !pb.argCtx.binds(strVal)) {
 				explicitVar, explicitKind = pb.namedParameterArgument(strVal)
 			}
 			if strVal, ok := arg.Value.(string); ok && explicitKind == "" && !pb.argCtx.binds(strVal) {
@@ -1974,7 +2063,11 @@ func (pb *pageBuilder) buildClientActionV3Base(action *ast.ActionV3) (pages.Clie
 			// Expression. See classifyFlowArgValue — writing a $-reference
 			// as an Expression leaves the parameter unbound (CE1571, #1140).
 			if strVal, ok := arg.Value.(string); ok {
-				if v, kind := pb.classifyFlowArgValue(strVal); kind != "" {
+				if w, key, isVar, err := pb.actionVariableArg(strVal); err != nil {
+					return nil, err
+				} else if isVar {
+					mapping.Variable, mapping.VariableKind, mapping.ActionVariable = w, "widget", key
+				} else if v, kind := pb.classifyFlowArgValue(strVal); kind != "" {
 					mapping.Variable, mapping.VariableKind = v, kind
 					mapping.WidgetParameter, mapping.WidgetParameterKind = pb.flowArgWidgetParameter(v, kind)
 				} else if strings.HasPrefix(strVal, "$") {
@@ -2019,7 +2112,11 @@ func (pb *pageBuilder) buildClientActionV3Base(action *ast.ActionV3) (pages.Clie
 			// Expression. See classifyFlowArgValue — writing a $-reference
 			// as an Expression leaves the parameter unbound (CE1571, #1140).
 			if strVal, ok := arg.Value.(string); ok {
-				if v, kind := pb.classifyFlowArgValue(strVal); kind != "" {
+				if w, key, isVar, err := pb.actionVariableArg(strVal); err != nil {
+					return nil, err
+				} else if isVar {
+					mapping.Variable, mapping.VariableKind, mapping.ActionVariable = w, "widget", key
+				} else if v, kind := pb.classifyFlowArgValue(strVal); kind != "" {
 					mapping.Variable, mapping.VariableKind = v, kind
 					mapping.WidgetParameter, mapping.WidgetParameterKind = pb.flowArgWidgetParameter(v, kind)
 				} else if strings.HasPrefix(strVal, "$") {
@@ -2213,9 +2310,40 @@ func pageParamBSONType(dt ast.DataType) string {
 		return "DataTypes$BooleanType"
 	case ast.TypeDateTime:
 		return "DataTypes$DateTimeType"
+	case ast.TypeEnumeration:
+		// Only the explicit `Enumeration(Module.Name)` / `enum Module.Name`
+		// spelling: a bare `Module.Name` is an entity parameter, and the parser
+		// cannot tell the two apart (ast.DataType.ExplicitEnum).
+		if paramEnumerationName(dt) != "" {
+			return "DataTypes$EnumerationType"
+		}
+		return ""
 	default:
 		return ""
 	}
+}
+
+// paramEnumerationName is the enumeration an explicitly enumeration-typed
+// parameter names (`$Status: Enumeration(Module.Status)`), or "".
+func paramEnumerationName(dt ast.DataType) string {
+	if dt.Kind != ast.TypeEnumeration || !dt.ExplicitEnum || dt.EnumRef == nil || dt.EnumRef.Name == "" {
+		return ""
+	}
+	return dt.EnumRef.String()
+}
+
+// checkParamEnumeration refuses an enumeration parameter whose enumeration the
+// project does not have: Mendix reads the dangling by-name reference as null
+// and the parameter as untyped. No project (a unit test) is not a refusal.
+func (pb *pageBuilder) checkParamEnumeration(param ast.PageParameter) error {
+	name := paramEnumerationName(param.Type)
+	if name == "" || pb.ctx == nil || !pb.ctx.Connected() {
+		return nil
+	}
+	if !enumerationExists(pb.ctx, name) {
+		return mdlerrors.NewValidationf("parameter $%s: enumeration %s not found", param.Name, name)
+	}
+	return nil
 }
 
 // resolveNanoflowByName resolves a nanoflow qualified name to its ID.
@@ -2379,15 +2507,15 @@ func (pb *pageBuilder) resolveTemplateAttributePath(attrRef string) string {
 			// Look up the widget's entity context from paramEntityNames
 			// The widget name should match a parameter or widget scope entry
 			if entityName, ok := pb.paramEntityNames[widgetName]; ok {
-				return entityName + "." + attrName
+				return pb.qualifyMemberOf(entityName, attrName)
 			}
 			// Try with $ prefix (for snippet parameters)
 			if entityName, ok := pb.paramEntityNames["$"+widgetName]; ok {
-				return entityName + "." + attrName
+				return pb.qualifyMemberOf(entityName, attrName)
 			}
 			// Use current entity context as fallback
 			if pb.entityContext != "" {
-				return pb.entityContext + "." + attrName
+				return pb.qualifyMemberOf(pb.entityContext, attrName)
 			}
 			// Return as-is if we can't resolve
 			return attrRef
@@ -2423,13 +2551,15 @@ func (pb *pageBuilder) resolveTemplateAttributePathFull(attrRef string, param *p
 			param.SourceVariableKind = "local"
 			return
 		}
-		// A primitive page parameter binds the same way, in the PageParameter
-		// slot. It used to fall through to the attribute path "$IpAddress",
-		// which binds nothing: mxbuild CE0402 "No value specified."
-		// (ako/mxcli#2132).
+		// A primitive parameter binds the same way: a page's in the
+		// PageParameter slot, a snippet's in SnippetParameter. It used to fall
+		// through to the attribute path "$IpAddress", which binds nothing:
+		// mxbuild CE0402 "No value specified." (ako/mxcli#2132). A snippet's
+		// in the PageParameter slot names a page parameter the snippet does
+		// not have: CE0402 + CE7005 on mx 11.17.
 		if pb.primitiveParams[after] {
 			param.SourceVariable = after
-			param.SourceVariableKind = ""
+			param.SourceVariableKind = pb.primitiveParameterSlot()
 			return
 		}
 	}
@@ -2460,7 +2590,7 @@ func (pb *pageBuilder) resolveTemplateAttributePathFull(attrRef string, param *p
 				param.SourceWidget = wv.Widget
 				param.SourceVariable = wv.Variable
 				param.SourceVariableKind = wv.Kind
-				param.AttributeRef = pb.paramEntityNames[paramName] + "." + attrName
+				param.AttributeRef = pb.qualifyMemberOf(pb.paramEntityNames[paramName], attrName)
 				return
 			}
 			for _, key := range []string{paramName, "$" + paramName} {
@@ -2470,8 +2600,15 @@ func (pb *pageBuilder) resolveTemplateAttributePathFull(attrRef string, param *p
 				}
 				param.SourceVariable = paramName
 				param.SourceVariableKind = pb.parameterSlotKind(paramName)
-				param.AttributeRef = entityName + "." + attrName
+				param.AttributeRef = pb.qualifyMemberOf(entityName, attrName)
 				return
+			}
+			// In an ALTER, a `$name` that is no parameter and no data container
+			// around the widget is refused: the fallback below binds the
+			// attribute on the nearest entity without the variable
+			// (ako/mxcli#3060).
+			if pb.enclosingVariable != nil && !strings.EqualFold(paramName, "currentObject") {
+				pb.unresolvedSources = append(pb.unresolvedSources, paramName)
 			}
 		}
 	}
@@ -2652,6 +2789,25 @@ func (pb *pageBuilder) resolveAssociationPathFrom(path, start string) (finalQN s
 		steps = append(steps, pages.AttributeRefStep{Association: assocQN, DestinationEntity: dest})
 		current = dest
 		afterAssociation = true
+	}
+
+	// A final attribute written qualified (`Assoc/Mod.Entity.Attr`, or
+	// `Assoc/Entity.Attr` in the destination's module) names the entity the
+	// path arrived at or one it inherits from. Qualified again below, it was
+	// stored as `Mod.Entity.Mod.Entity.Attr` and mxbuild crashed loading the
+	// project (ako/mxcli#2671). An entity the path does not reach is not one
+	// the runtime can read the attribute on: unresolved.
+	if i := strings.LastIndex(attrName, "."); i >= 0 {
+		qual := attrName[:i]
+		if !strings.Contains(qual, ".") {
+			if dot := strings.Index(current, "."); dot > 0 {
+				qual = current[:dot] + "." + qual
+			}
+		}
+		if !pb.entityIsOrDescendsFrom(current, qual) {
+			return "", nil, false
+		}
+		attrName = attrName[i+1:]
 	}
 
 	// The final attribute is qualified with the entity that DECLARES it, which
@@ -2986,6 +3142,19 @@ func (pb *pageBuilder) widgetVariableFor(name string) (pages.WidgetVariable, boo
 	}
 	if _, ok := pb.paramEntityNames[name]; ok {
 		return pages.WidgetVariable{Widget: name}, true
+	}
+	// An ALTER builds inside a stored document: a data container around the
+	// widget is found there (ako/mxcli#3060).
+	if pb.enclosingVariable != nil {
+		if wv, entity, ok := pb.enclosingVariable(name); ok {
+			names := make(map[string]string, len(pb.paramEntityNames)+1)
+			for k, v := range pb.paramEntityNames {
+				names[k] = v
+			}
+			names[name] = entity
+			pb.paramEntityNames = names
+			return wv, true
+		}
 	}
 	return pages.WidgetVariable{}, false
 }

@@ -38,6 +38,10 @@ type MicroflowParam struct {
 	Name     string    // Parameter name (without $ prefix)
 	Type     DataType  // Parameter type
 	Position *Position // @position(x, y) on the parameter; nil to let the layout place it
+	// Optional is `optional`: a caller may leave the argument out (IsRequired
+	// false); DefaultValue is the `default` expression then used (ako/mxcli#3046).
+	Optional     bool
+	DefaultValue string
 	// UnknownAnnotations holds annotation names written on the parameter that
 	// mxcli does not implement there. Collected rather than dropped so MDL059
 	// can refuse them: an annotation that parses and does nothing loses whatever
@@ -218,6 +222,32 @@ type CreateRuleStmt struct {
 
 func (s *CreateRuleStmt) isStatement() {}
 
+// CreateTestflowStmt represents: CREATE TESTFLOW Module.Name BEGIN body END
+// (Mendix 11.18, Microflows$Testflow). A testflow shares a microflow's body but
+// takes no parameters and returns nothing, and stores no security, concurrency
+// or URL settings, so the fields are CreateRuleStmt's minus those.
+type CreateTestflowStmt struct {
+	CreateGuard
+	Name              QualifiedName
+	Body              []MicroflowStatement
+	Documentation     string
+	DocumentationSet  bool   // see mendixlabs/mxcli#1018: absent preserves, empty clears
+	Folder            string // Folder path within module
+	CreateOrModify    bool
+	Excluded          bool  // @excluded — document excluded from project
+	ApplyEntityAccess *bool // @applyentityaccess; nil preserves what is stored
+}
+
+func (s *CreateTestflowStmt) isStatement() {}
+
+// DropTestflowStmt represents: DROP TESTFLOW Module.Name
+type DropTestflowStmt struct {
+	DropGuard
+	Name QualifiedName
+}
+
+func (s *DropTestflowStmt) isStatement() {}
+
 // DropRuleStmt represents: DROP RULE Module.Name
 type DropRuleStmt struct {
 	DropGuard
@@ -279,8 +309,9 @@ type InheritanceSplitCase struct {
 //
 // ElseBody is Mendix's `(empty)` outgoing flow — the branch taken when the
 // object is NULL. It is NOT a default for unmatched types: mxbuild demands a
-// flow for every subtype and for the base entity regardless (CE0090), and
-// omitting this one is CE0089. It is spelled `when (empty) then`; `else` is
+// flow for the subject's own entity regardless (CE0090; on 11.13.0 for every
+// subtype as well, on 11.16.1 only for the base), and omitting this one is
+// CE0089 — which is why the builder always emits it. It is spelled `when (empty) then`; `else` is
 // the legacy spelling that reads as a default and is not one (mxcli #913).
 type InheritanceSplitStmt struct {
 	Variable    string // Variable name without $ prefix
@@ -315,6 +346,11 @@ type MfSetStmt struct {
 	Value         Expression           // Value to assign
 	Annotations   *ActivityAnnotations // Optional @position, @caption, @color, @annotation
 	ErrorHandling *ErrorHandlingClause // Optional ON ERROR clause
+	// ReassignedBy is set when the statement was not written as `set` but
+	// lowered from `$X = call microflow …` onto an existing $X
+	// (LowerCallReassignments): it names that call, so a refusal can say what
+	// the author wrote. Empty for a `set` the script spells.
+	ReassignedBy string
 }
 
 func (s *MfSetStmt) isMicroflowStatement() {}
@@ -358,6 +394,12 @@ const (
 type FlowAnchors struct {
 	From AnchorSide // OriginConnectionIndex on the outgoing SequenceFlow
 	To   AnchorSide // DestinationConnectionIndex on the INCOMING SequenceFlow
+
+	// Merge is the side the branch's LAST flow enters the closing merge by —
+	// a different edge from the one From/To name (ako/mxcli#2851). Only an
+	// IF's true/false entry and a CASE outcome's entry take it; nil is not
+	// stated, so the builder's default side (or the stored one) applies.
+	Merge *AnchorSide
 }
 
 // CaseAnchor is one outcome's entry in a CASE's @anchor: the WHEN value, as
@@ -386,12 +428,22 @@ type ActivityAnnotations struct {
 	// Notes are the @annotation lines attached to this statement, in source
 	// order. A SLICE, not one string: see MicroflowAnnotation.
 	Notes []MicroflowAnnotation
+	// NotesAfter is how many notes the activity keeps from the stored flow
+	// ahead of Notes: an unplaced note of Notes is stacked after them rather
+	// than on top of the first. Never parsed; set by `create or modify` when
+	// it keeps a stored shared note and adds one beside it (ako/mxcli#3313).
+	NotesAfter int
 
 	// FreeNotes are @annotation lines that stand on their own — a note on the
 	// canvas wired to nothing.
 	FreeNotes []MicroflowAnnotation
 	Excluded  bool         // @excluded
 	Anchor    *FlowAnchors // @anchor(from: X, to: Y) — From for the flow leaving, To for the flow arriving
+
+	// Documentation is the activity's documentation, `@documentation 'text'`
+	// (ako/mxcli#2328). nil is not stated: `create or modify` keeps what is
+	// stored, as for a node's geometry; an empty string clears it.
+	Documentation *string
 
 	// Split-specific anchors for IF statements. When the statement is not an
 	// IF these remain nil. The grammar accepts them on IfStmt only:
@@ -423,6 +475,12 @@ type ActivityAnnotations struct {
 	// they defaulted to "0;0" and any rewrite flattened a curve drawn in Studio
 	// Pro. (upstream #884)
 	Curve *FlowCurve
+	// TrueCurve and FalseCurve are an IF's per-outcome curves,
+	// @curve(true: (from: …, to: …), false: (…)): a decision has two outgoing
+	// flows, and one curve stamped on both bent a vertical false edge sideways
+	// (ako/mxcli#2592). An outcome left out is straight; the flat form above
+	// still curves every outgoing flow alike.
+	TrueCurve, FalseCurve *FlowCurve
 
 	// Merge positions the implicit merge node that closes a split — the end-if
 	// join, or an enum/inheritance split's rejoin: @merge(x, y).
@@ -431,6 +489,15 @@ type ActivityAnnotations struct {
 	// own annotation. Before #884 it was placed by the layout pass alone and was
 	// unaddressable, and it routinely landed on top of a neighbouring activity.
 	Merge *Position
+	// MergeSize is that merge's box, the optional third and fourth values of
+	// @merge(x, y, w, h). Studio Pro draws merges 90x60 (and other sizes);
+	// mxcli's are 40x40, and a re-created merge lost its own (ako/mxcli#2369).
+	MergeSize *BoxSize
+
+	// Size is a loop's box, @size(w, h). The builder fits the box to its body,
+	// which differs from what Studio Pro stored, so a re-created loop grew into
+	// its neighbours (MPR008) (ako/mxcli#2369).
+	Size *BoxSize
 
 	// Start positions the StartEvent — the implicit node every flow begins at:
 	// @start(x, y), written on the FIRST statement, the one the start flows into.
@@ -515,6 +582,27 @@ type MicroflowAnnotation struct {
 	// that can be re-derived.
 	Position *Position
 	Size     *BoxSize
+
+	// Links are the `link:` targets in `@annotation(text: '…', link: start)` or
+	// `link: n1`: a line from THIS note to the start event, or to the note
+	// declared `id: n1` anywhere in the flow. Studio Pro draws both, and MDL
+	// had no way to say either, so a describe → exec round trip dropped them
+	// (ako/mxcli#2670). The note the line is written on is the line's origin,
+	// as stored, so its direction survives the round trip too.
+	Links []string
+
+	// Free is the `free:` in `@annotation(text: '…', free: true)`: whether
+	// the note stands on the canvas attached to nothing (true) or is wired to
+	// the statement it is written on (false). Nil is not stated, and the
+	// note's place decides: free when a layout line follows it on the
+	// statement, attached otherwise — an implicit rule a generated script
+	// broke without seeing it (ako/mxcli#2826).
+	Free *bool
+
+	// FreeBefore is the layout annotation ("@position", "@caption", …) whose
+	// place after the note made it free, when no `free:` said so — for the
+	// refusal that names the order (ako/mxcli#3094). Not stored.
+	FreeBefore string
 }
 
 // BoxSize is a width/height pair in canvas pixels.
@@ -528,6 +616,13 @@ type BoxSize struct {
 type FlowCurve struct {
 	From *Position // control vector at the origin end
 	To   *Position // control vector at the destination end
+	// Orthogonal is a line drawn with right angles, @curve(orthogonal): a
+	// Microflows$OrthogonalPath instead of a bezier curve, so From and To do
+	// not apply. Segments are its stored segment offsets,
+	// @curve(orthogonal: (525, 281)); none is an auto-routed line
+	// (ako/mxcli#3310).
+	Orthogonal bool
+	Segments   []int
 }
 
 // ChangeItem represents a single assignment in CREATE/CHANGE: Attr = expr,
@@ -899,6 +994,18 @@ type CallExternalActionStmt struct {
 }
 
 func (s *CallExternalActionStmt) isMicroflowStatement() {}
+
+// CallMLModelStmt represents: [$Out =] CALL ML MODEL Module.Mapping($In) [ON ERROR ...]
+// — Studio Pro's "Call ML model" (ako/mxcli#2623).
+type CallMLModelStmt struct {
+	OutputVariable string               // the output object, of the mapping's output entity
+	Mapping        QualifiedName        // the MLMappings$MLMappingDocument
+	InputVariable  string               // the input object, of the mapping's input entity
+	ErrorHandling  *ErrorHandlingClause // Optional ON ERROR clause
+	Annotations    *ActivityAnnotations // Optional @position, @caption, @color, @annotation
+}
+
+func (s *CallMLModelStmt) isMicroflowStatement() {}
 
 // BreakStmt represents: BREAK
 type BreakStmt struct {
@@ -1344,6 +1451,13 @@ type RestResult struct {
 	// import mapping is list-typed: the same mapping can yield either a
 	// single object or a list depending on this flag.
 	IsList bool
+	// Commit and Parameter are the mapping call's settings
+	// (Microflows$ImportMappingCall.Commit / ParameterVariableName), written in
+	// the REST call's settings list as `import from mapping … (…)` writes them
+	// (ako/mxcli#3019). Commit is "" for the default, YesWithoutEvents;
+	// Parameter is the variable name without `$`.
+	Commit    string
+	Parameter string
 }
 
 // RestCallStmt represents: $Var = REST CALL METHOD url [HEADER ...] [AUTH ...] [BODY ...] [TIMEOUT ...] RETURNS ...
@@ -1382,6 +1496,10 @@ type SendEmailStmt struct {
 	// the clause is absent. The executor validates it.
 	Security            string
 	CheckServerIdentity bool
+	// CheckServerIdentitySet is true when the statement states
+	// CheckServerIdentity; unstated, the project version's default applies
+	// (on from 11.18 for tls and ssl, ako/mxcli#3223).
+	CheckServerIdentitySet bool
 	// Timeout is the connection timeout in milliseconds; 0 when absent.
 	Timeout       int
 	Auth          *RestAuth // optional `auth basic … password …`
@@ -1420,6 +1538,98 @@ func (s *SendEmailStmt) Expressions() []Expression {
 	add(s.Host, s.Port)
 	if s.Auth != nil {
 		add(s.Auth.Username, s.Auth.Password)
+	}
+	return out
+}
+
+// IncrementCounterStmt is a metrics counter activity, microflow only:
+// `increment counter <name> [by <value>] [( Tags: ( k: v, … ) )] [on error …]`.
+// Without By it is Studio Pro's Increment Counter (IncrementCounterMeterAction,
+// by one); with By it is Counter (CounterMeterAction). Name and By are
+// expressions, as stored.
+type IncrementCounterStmt struct {
+	Name          Expression
+	By            Expression // nil: increment by one
+	Tags          []MeterTag
+	ErrorHandling *ErrorHandlingClause
+	Annotations   *ActivityAnnotations
+}
+
+func (s *IncrementCounterStmt) isMicroflowStatement() {}
+
+// Expressions returns the statement's expressions, for variable-reference walks.
+func (s *IncrementCounterStmt) Expressions() []Expression {
+	return meterExpressions(s.Tags, s.Name, s.By)
+}
+
+// SetGaugeStmt is the Gauge metrics activity (GaugeMeterAction), microflow only:
+// `set gauge <name> to <value> [( Tags: ( k: v, … ) )] [on error …]`.
+type SetGaugeStmt struct {
+	Name          Expression
+	Value         Expression
+	Tags          []MeterTag
+	ErrorHandling *ErrorHandlingClause
+	Annotations   *ActivityAnnotations
+}
+
+func (s *SetGaugeStmt) isMicroflowStatement() {}
+
+// Expressions returns the statement's expressions, for variable-reference walks.
+func (s *SetGaugeStmt) Expressions() []Expression {
+	return meterExpressions(s.Tags, s.Name, s.Value)
+}
+
+// AssertStmt is the Mendix 11.18 Assert activity (Microflows$AssertAction):
+// `assert <boolean expression> [( FailureMessage: '…' [with ({1} = …)] )]`.
+// Expression is stored as ActualExpression; FailureMessage becomes the
+// FailureMessageTemplate, a string template like a log message's.
+type AssertStmt struct {
+	Expression     Expression
+	FailureMessage *EmailTemplateClause // nil: an empty template
+	Annotations    *ActivityAnnotations
+}
+
+func (s *AssertStmt) isMicroflowStatement() {}
+
+// Expressions returns the statement's expressions, for variable-reference walks.
+func (s *AssertStmt) Expressions() []Expression {
+	var out []Expression
+	if s.Expression != nil {
+		out = append(out, s.Expression)
+	}
+	if s.FailureMessage != nil {
+		if s.FailureMessage.Text != nil {
+			out = append(out, s.FailureMessage.Text)
+		}
+		for _, p := range s.FailureMessage.Params {
+			if p.Value != nil {
+				out = append(out, p.Value)
+			}
+		}
+	}
+	return out
+}
+
+// MeterTag is one metric tag (Microflows$MeterTagMapping); key and value are
+// both expressions.
+type MeterTag struct {
+	Key   Expression
+	Value Expression
+}
+
+func meterExpressions(tags []MeterTag, es ...Expression) []Expression {
+	var out []Expression
+	for _, e := range es {
+		if e != nil {
+			out = append(out, e)
+		}
+	}
+	for _, t := range tags {
+		for _, e := range []Expression{t.Key, t.Value} {
+			if e != nil {
+				out = append(out, e)
+			}
+		}
 	}
 	return out
 }
@@ -1475,8 +1685,13 @@ type ImportFromMappingStmt struct {
 	// inferring cardinality from the mapping's own root shape, as it always has.
 	// DESCRIBE always emits one of All/First/Limit so a round trip cannot fall
 	// back on that inference and change the activity's meaning.
-	All        bool       // ALL   — bind the whole list, explicitly
-	First      bool       // FIRST — bind ONE object rather than a list
+	All   bool // ALL   — bind the whole list, explicitly
+	First bool // FIRST — bind ONE object rather than a list
+	// SINGLE — Studio Pro's "Force single occurrence": the range stays All,
+	// ForceSingleOccurrence is set and the variable is ONE object. A
+	// list-rooted mapping saved that way in Studio Pro described as a bare
+	// import, which writes a list (ako/mxcli#3002).
+	Single     bool
 	LimitExpr  Expression // LIMIT <expr>  — Custom range
 	OffsetExpr Expression // OFFSET <expr> — Custom range
 

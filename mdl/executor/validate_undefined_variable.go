@@ -24,13 +24,30 @@ const undefinedVariableRule = "MDL098"
 // loop, and $currentObject inside a filter predicate. $latestJavaException and a
 // made-up $IteratorItem are undefined like any other name.
 //
-// The rule treats $currentIndex and $currentObject as defined everywhere. MxBuild
-// is stricter (CE0109 outside the loop or predicate), but a missed report costs
+// $currentResult is a reduce expression's running total (ako/mxcli#3080), the
+// same kind of name as $currentObject; the reduce expression became an
+// expression site then, and the name is Mendix's own.
+//
+// The rule treats $currentIndex and $currentResult as defined everywhere. MxBuild
+// is stricter (CE0109 outside the loop or reduce), but a missed report costs
 // less than a false one: exec refuses what check reports.
+//
+// $currentObject is judged by position (check-gap sweep 12 f238-f240, MxBuild
+// 11.18.0): clean in a find/filter predicate, a sum-by-expression and an
+// any-where, also inside a loop and in a nanoflow; CE0109 in a plain microflow,
+// nanoflow or rule expression, in a loop body and in a range bound. Its entry
+// here stands only for the iterator positions (iteratorExpr).
 var implicitVariables = map[string]bool{
 	"currentuser": true, "currentsession": true,
 	"latesterror": true, "latesthttpresponse": true, "latestsoapfault": true,
-	"currentindex": true, "currentobject": true,
+	"currentindex": true, "currentobject": true, "currentresult": true,
+}
+
+// microflowOnlyVariables are implicit in a microflow and undefined in a nanoflow.
+// $currentDeviceType: mx check on 11.12.8 accepts it in a microflow and reports
+// CE0109 in a nanoflow (mendixlabs/mxcli#2104).
+var microflowOnlyVariables = map[string]bool{
+	"currentdevicetype": true,
 }
 
 // initDefinedVariables records every name the flow defines: the parameters and
@@ -64,7 +81,20 @@ func (v *microflowValidator) checkUndefinedVariables(label, src string) {
 	}
 	for _, r := range exprcheck.VariableReferences(src) {
 		key := strings.ToLower(r.Name)
-		if v.definedVars[key] || implicitVariables[key] || v.undefinedReported[key] {
+		if key == "currentobject" && !v.iteratorExpr && !v.definedVars[key] {
+			if v.undefinedReported[key] {
+				continue
+			}
+			v.undefinedReported[key] = true
+			v.addViolation(undefinedVariableRule, linter.SeverityError,
+				fmt.Sprintf("%s reads $%s, which a %s defines only inside a find/filter predicate or an "+
+					"aggregate's expression — the build fails CE0109 \"Undefined variable '%s'\"",
+					label, r.Name, v.docType, r.Name),
+				"Name the object: pass it as a parameter, or use the loop variable (`loop $Item in $List`) inside a loop.")
+			continue
+		}
+		if v.definedVars[key] || implicitVariables[key] || v.undefinedReported[key] ||
+			(microflowOnlyVariables[key] && v.docType == "microflow") {
 			continue
 		}
 		v.undefinedReported[key] = true

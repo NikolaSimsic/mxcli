@@ -121,39 +121,51 @@ func findMessageCollection(ctx *ExecContext, moduleName, name string) *model.Mes
 	return nil
 }
 
+// messageAssociation is what a message definition reads off an association:
+// its FROM and TO entities, its type and its owner. A same-module and a
+// cross-module association store these differently.
+type messageAssociation struct {
+	fromQN, toQN string
+	typ          domainmodel.AssociationType
+	owner        domainmodel.AssociationOwner
+}
+
 // lookupAssociation finds an association by qualified name, in the module the
 // name gives — scanning every domain model would pick up a same-named
 // association from elsewhere.
-func lookupAssociation(ctx *ExecContext, assocQN string) (*domainmodel.Association, bool) {
+func lookupAssociation(ctx *ExecContext, assocQN string) (messageAssociation, bool) {
 	parts := strings.SplitN(assocQN, ".", 2)
 	if len(parts) != 2 {
-		return nil, false
+		return messageAssociation{}, false
 	}
 	b, ok := ctx.Backend.(entityLookupBackend)
 	if !ok {
-		return nil, false
+		return messageAssociation{}, false
 	}
 	mod, err := b.GetModuleByName(parts[0])
 	if err != nil || mod == nil {
-		return nil, false
+		return messageAssociation{}, false
 	}
 	dm, err := b.GetDomainModel(mod.ID)
 	if err != nil || dm == nil {
-		return nil, false
+		return messageAssociation{}, false
 	}
 	for _, a := range dm.Associations {
 		if a != nil && a.Name == parts[1] {
-			return a, true
+			from, to := associationEnds(ctx, a)
+			return messageAssociation{fromQN: from, toQN: to, typ: a.Type, owner: a.Owner}, true
 		}
 	}
-	// A cross-module association is stored on the module of its FROM entity, so
-	// it may not be in the module its name suggests.
+	// An association to an entity in another module is a CrossAssociation on
+	// the FROM entity's module, its far end held by name. It was treated as
+	// unresolvable, so a member over it was refused at exec after check
+	// passed it (ako/mxcli#3053).
 	for _, a := range dm.CrossAssociations {
 		if a != nil && a.Name == parts[1] {
-			return nil, false // shape differs; handled as unresolvable for now
+			return messageAssociation{fromQN: entityQNByID(ctx, a.ParentID), toQN: a.ChildRef, typ: a.Type, owner: a.Owner}, true
 		}
 	}
-	return nil, false
+	return messageAssociation{}, false
 }
 
 // entityQNByID resolves an entity ID to its qualified name.
@@ -325,12 +337,12 @@ func resolveAssociationCardinality(ctx *ExecContext, assocQN, holderQN, targetQN
 		return 0, mdlerrors.NewValidation(fmt.Sprintf(
 			"%s: the association %s does not exist", where, assocQN))
 	}
-	fromQN, toQN := associationEnds(ctx, assoc)
+	fromQN, toQN := assoc.fromQN, assoc.toQN
 	switch {
 	case fromQN == holderQN && toQN == targetQN:
 		// Following the reference: one target per holder for a Reference, many
 		// for a ReferenceSet.
-		if assoc.Type == domainmodel.AssociationTypeReferenceSet {
+		if assoc.typ == domainmodel.AssociationTypeReferenceSet {
 			return -1, nil
 		}
 		return 1, nil
@@ -338,7 +350,7 @@ func resolveAssociationCardinality(ctx *ExecContext, assocQN, holderQN, targetQN
 		// The reverse: many holders point at one target, so from the target's
 		// side the element repeats — unless the Reference is owned by both
 		// ends, which makes it one-to-one and single this way too.
-		if assoc.Type == domainmodel.AssociationTypeReference && assoc.Owner == domainmodel.AssociationOwnerBoth {
+		if assoc.typ == domainmodel.AssociationTypeReference && assoc.owner == domainmodel.AssociationOwnerBoth {
 			return 1, nil
 		}
 		return -1, nil
@@ -781,6 +793,9 @@ func execAlterMessageDefinition(ctx *ExecContext, s *ast.AlterMessageDefinitionS
 		return err
 	}
 
+	// pathMoves is what a SET changes in the paths of the mappings built on
+	// this definition (ako/mxcli#3148).
+	var pathMoves map[string]messageDefPath
 	switch s.Op {
 	case "ADD":
 		name := memberName(s.Member)
@@ -816,7 +831,9 @@ func execAlterMessageDefinition(ctx *ExecContext, s *ast.AlterMessageDefinitionS
 		// SET changes the ExposedName and nothing else. It is not a model
 		// rename: the underlying attribute or association is untouched, which is
 		// why the keyword is SET rather than RENAME.
+		before := messageDefPathTable(def.Root)
 		child.ExposedName = s.ExposedName
+		pathMoves = messageDefPathMoves(before, messageDefPathTable(def.Root))
 	default:
 		return mdlerrors.NewValidation("unsupported ALTER MESSAGE DEFINITION operation")
 	}
@@ -825,6 +842,15 @@ func execAlterMessageDefinition(ctx *ExecContext, s *ast.AlterMessageDefinitionS
 		return err
 	}
 	ctx.ReportMutation("Modified", "message definition: %s", label)
+	if len(pathMoves) > 0 {
+		moved, err := moveMappingPaths(ctx, label, pathMoves)
+		if err != nil {
+			return mdlerrors.NewBackend("update mappings on the message definition", err)
+		}
+		for _, m := range moved {
+			ctx.ReportMutation("Modified", "%s: follows the new member name", m)
+		}
+	}
 	return nil
 }
 

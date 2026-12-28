@@ -6,7 +6,9 @@ package executor
 import (
 	"encoding/base64"
 	"fmt"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"log"
+	"sort"
 	"strings"
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
@@ -411,7 +413,7 @@ func (fb *flowBuilder) addCallJavaActionAction(s *ast.CallJavaActionStmt) model.
 			// When the argument is a variable like $Email, resolve its entity type from varTypes.
 			value = &microflows.EntityTypeCodeActionParameterValue{
 				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
-				Entity:      fb.entityTypeArgument(arg.Value),
+				Entity:      fb.checkedEntityTypeArgument("call java action "+actionQN, arg),
 			}
 		} else if isEmptyJavaActionArgument(arg.Value) {
 			if microflowTypeParams[arg.Name] {
@@ -479,7 +481,7 @@ func (fb *flowBuilder) addCallJavaActionAction(s *ast.CallJavaActionStmt) model.
 		UseReturnVariable:  s.OutputVariable != "",
 	}
 	if s.OutputVariable != "" && fb.varTypes != nil {
-		if varType := javaActionResultType(jaDef, javaActionArgVariables(s), fb.varTypes); varType != "" {
+		if varType := javaActionResultType(jaDef, fb.javaActionArgTypes(s, jaDef)); varType != "" {
 			fb.varTypes[s.OutputVariable] = varType
 		}
 	}
@@ -521,29 +523,114 @@ func javaActionReturnVarType(returnType javaactions.CodeActionReturnType) string
 
 // javaActionResultType is the type a call of jaDef binds its result to,
 // "Module.Entity" or "List of Module.Entity": the declared return type, or —
-// for a list of a type parameter — the list the first of argVars that holds
-// one holds (varTypes), argVars being the variables the call passes as they
-// stand. "" when the result holds no entity or that is not known, and the
+// for a return typed by a type parameter T — the entity the argument for T
+// binds. bound holds each argument's type by parameter name: the entity an
+// `entity <T>` argument names, else the type of the variable passed as it
+// stands. "" when the result holds no entity or that is not known, and the
 // caller records the declaration as Unknown. It reads the definition and the
-// argument variables, not the statement, so a stored call's result can be
-// typed the way the full build (addCallJavaActionAction) types it
-// (ako/mxcli#1777).
-func javaActionResultType(jaDef *javaactions.JavaAction, argVars []string, varTypes map[string]string) string {
+// argument types, not the statement, so a stored call's result can be typed
+// the way the full build (addCallJavaActionAction) types it (ako/mxcli#1777).
+//
+// T is matched against the parameter that binds it. Taking the first list
+// argument instead typed `RetrieveFor<InputType, ResultType>(ObjectList: List
+// of InputType, RetrieveEntity: entity <ResultType>) returns List of
+// ResultType` as the input list, and a call with only `entity <T>` as nothing
+// at all (ako/mxcli#2701).
+func javaActionResultType(jaDef *javaactions.JavaAction, bound map[string]string) string {
 	if jaDef == nil {
 		return ""
 	}
 	if varType := javaActionReturnVarType(jaDef.ReturnType); varType != "" {
 		return varType
 	}
-	if !returnsTypeParameterList(jaDef) {
+	tpName, tpID, isList, ok := returnTypeParameter(jaDef.ReturnType)
+	if !ok {
 		return ""
 	}
-	return firstListType(argVars, varTypes)
+	if tpName == "" && tpID == "" {
+		// A type parameter the definition does not name: the list an argument
+		// holds, as before.
+		if !isList {
+			return ""
+		}
+		for _, p := range jaDef.Parameters {
+			if p != nil && strings.HasPrefix(bound[p.Name], "List of ") {
+				return bound[p.Name]
+			}
+		}
+		// A definition read without its parameters: the arguments, in name
+		// order so the answer does not depend on map order.
+		names := make([]string, 0, len(bound))
+		for n := range bound {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			if strings.HasPrefix(bound[n], "List of ") {
+				return bound[n]
+			}
+		}
+		return ""
+	}
+	for _, p := range jaDef.Parameters {
+		if p == nil {
+			continue
+		}
+		var entity string
+		switch t := p.ParameterType.(type) {
+		case *types.EntityTypeParameterType:
+			if sameTypeParameter(t.TypeParameterID, t.TypeParameterName, tpID, tpName) {
+				entity = bound[p.Name]
+			}
+		case *types.ListType:
+			if t.Entity == "" && sameTypeParameter(t.TypeParameterID, t.TypeParameter, tpID, tpName) {
+				entity, _ = strings.CutPrefix(bound[p.Name], "List of ")
+				if entity == bound[p.Name] {
+					entity = "" // not a list
+				}
+			}
+		case *types.TypeParameter:
+			if sameTypeParameter(t.TypeParameterID, t.TypeParameter, tpID, tpName) && !strings.HasPrefix(bound[p.Name], "List of ") {
+				entity = bound[p.Name]
+			}
+		}
+		if entity == "" {
+			continue
+		}
+		if isList {
+			return "List of " + entity
+		}
+		return entity
+	}
+	return ""
+}
+
+// returnTypeParameter names the type parameter a return type is typed by:
+// `List of T` (isList) or `T`. ok is false for any other return type.
+func returnTypeParameter(rt javaactions.CodeActionReturnType) (name string, id model.ID, isList, ok bool) {
+	switch t := rt.(type) {
+	case *types.ListType:
+		if t.Entity == "" {
+			return t.TypeParameter, t.TypeParameterID, true, true
+		}
+	case *types.TypeParameter:
+		return t.TypeParameter, t.TypeParameterID, false, true
+	}
+	return "", "", false, false
+}
+
+// sameTypeParameter reports whether two references name the same type
+// parameter: by ID when both carry one, else by name.
+func sameTypeParameter(idA model.ID, nameA string, idB model.ID, nameB string) bool {
+	if idA != "" && idB != "" {
+		return idA == idB
+	}
+	return nameA != "" && nameA == nameB
 }
 
 // returnsTypeParameterList reports whether jaDef returns a list of one of its
-// type parameters, whose entity is the one a list argument holds. ListType is
-// always stored as a pointer by the parser; there is no value form in the SDK.
+// type parameters. ListType is always stored as a pointer by the parser; there
+// is no value form in the SDK.
 func returnsTypeParameterList(jaDef *javaactions.JavaAction) bool {
 	t, ok := jaDef.ReturnType.(*javaactions.ListType)
 	return ok && t.Entity == ""
@@ -557,6 +644,36 @@ func firstListType(vars []string, varTypes map[string]string) string {
 		}
 	}
 	return ""
+}
+
+// javaActionArgTypes is the type each argument of s binds, by parameter name:
+// the entity an `entity <T>` argument names, else the type of a variable
+// passed as it stands (varTypes).
+func (fb *flowBuilder) javaActionArgTypes(s *ast.CallJavaActionStmt, jaDef *javaactions.JavaAction) map[string]string {
+	entityParams := map[string]bool{}
+	if jaDef != nil {
+		for _, p := range jaDef.Parameters {
+			if p == nil {
+				continue
+			}
+			if _, ok := p.ParameterType.(*types.EntityTypeParameterType); ok {
+				entityParams[p.Name] = true
+			}
+		}
+	}
+	bound := map[string]string{}
+	for _, arg := range s.Arguments {
+		if entityParams[arg.Name] {
+			if !isEmptyJavaActionArgument(arg.Value) {
+				bound[arg.Name] = fb.entityTypeArgument(arg.Value)
+			}
+			continue
+		}
+		if varExpr, ok := arg.Value.(*ast.VariableExpr); ok {
+			bound[arg.Name] = fb.varTypes[varExpr.Name]
+		}
+	}
+	return bound
 }
 
 // javaActionArgVariables are the variables s passes as arguments as they
@@ -599,6 +716,10 @@ func (fb *flowBuilder) addCallJavaScriptActionAction(s *ast.CallJavaScriptAction
 	// be resolved, so the prior Basic shape stands rather than guessing the
 	// parameter's kind from how the argument is spelled.
 	entityTypeParams := make(map[string]bool)
+	// A Nanoflow-typed parameter takes a nanoflow NAME, stored as
+	// Nanoflows$NanoflowParameterValue; written as a Basic value it was CE0115
+	// (ako/mxcli#2450).
+	nanoflowParams := make(map[string]bool)
 	if fb.backend != nil {
 		jsaDef, err := fb.backend.ReadJavaScriptActionByName(actionQN)
 		if err != nil {
@@ -609,6 +730,9 @@ func (fb *flowBuilder) addCallJavaScriptActionAction(s *ast.CallJavaScriptAction
 			for _, p := range jsaDef.Parameters {
 				if _, ok := p.ParameterType.(*types.EntityTypeParameterType); ok {
 					entityTypeParams[p.Name] = true
+				}
+				if _, ok := p.ParameterType.(*types.NanoflowType); ok {
+					nanoflowParams[p.Name] = true
 				}
 			}
 		}
@@ -625,7 +749,19 @@ func (fb *flowBuilder) addCallJavaScriptActionAction(s *ast.CallJavaScriptAction
 		if entityTypeParams[arg.Name] {
 			value = &microflows.EntityTypeCodeActionParameterValue{
 				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
-				Entity:      fb.entityTypeArgument(arg.Value),
+				Entity:      fb.checkedEntityTypeArgument("call javascript action "+actionQN, arg),
+			}
+		} else if nanoflowParams[arg.Name] {
+			name := ""
+			if !isEmptyJavaActionArgument(arg.Value) {
+				if msg := nanoflowParamArgRefusal(actionQN, arg.Name, arg.Value); msg != "" {
+					fb.addError("%s", msg)
+				}
+				name = strings.Trim(fb.exprToString(javaActionArgumentValue(arg.Value)), "'")
+			}
+			value = &microflows.NanoflowParameterValue{
+				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
+				Nanoflow:    name,
 			}
 		} else {
 			value = &microflows.BasicCodeActionParameterValue{
@@ -689,6 +825,50 @@ func (fb *flowBuilder) entityTypeArgument(expr ast.Expression) string {
 		}
 	}
 	return entityName
+}
+
+// checkedEntityTypeArgument is entityTypeArgument for a value that is
+// stored: the parameter value's Entity is an EntityIdentifier, so anything
+// but a qualified entity name — an `if … then … else`, a concatenation, an
+// attribute path — makes the project impossible to LOAD in mx check and Studio
+// Pro (StorageLoadException "… is not a valid EntityIdentifier",
+// ako/mxcli#3055). Such a value is refused and nothing is stored. `empty`
+// stores the unset value "", which describe leaves out.
+func (fb *flowBuilder) checkedEntityTypeArgument(what string, arg ast.CallArgument) string {
+	if isEmptyJavaActionArgument(arg.Value) {
+		return ""
+	}
+	name := fb.entityTypeArgument(arg.Value)
+	if !isEntityQualifiedName(name) {
+		fb.addError("%s: parameter %s takes an entity — a qualified name like 'Module.Entity', or a variable "+
+			"holding an object of it — not %s; to call it for more than one entity, use one call per entity "+
+			"(Studio Pro cannot load the project with any other value)",
+			what, arg.Name, strings.TrimSpace(fb.exprToString(arg.Value)))
+		return ""
+	}
+	return name
+}
+
+// isEntityQualifiedName reports whether s is Module.Entity: two identifiers
+// joined by one dot.
+func isEntityQualifiedName(s string) bool {
+	module, entity, ok := strings.Cut(s, ".")
+	return ok && isPlainIdentifier(module) && isPlainIdentifier(entity)
+}
+
+func isPlainIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		switch {
+		case r == '_', r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func isEmptyJavaActionArgument(expr ast.Expression) bool {
@@ -1204,6 +1384,58 @@ func (fb *flowBuilder) addCallExternalActionAction(s *ast.CallExternalActionStmt
 	return activity.ID
 }
 
+// addCallMLModelAction creates a Call ML model activity (ako/mxcli#2623).
+func (fb *flowBuilder) addCallMLModelAction(s *ast.CallMLModelStmt) model.ID {
+	action := &microflows.MLModelCallAction{
+		BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType: fb.ehType(s.ErrorHandling),
+		MappingDocument:   s.Mapping.String(),
+		InputVariable:     s.InputVariable,
+		OutputVariable:    s.OutputVariable,
+	}
+	if s.OutputVariable != "" {
+		if entity := fb.mlMappingOutputEntity(s.Mapping.String()); entity != "" {
+			fb.varTypes[s.OutputVariable] = entity
+		}
+	}
+
+	activityX := fb.posX
+	activity := &microflows.ActionActivity{
+		BaseActivity: microflows.BaseActivity{
+			BaseMicroflowObject: microflows.BaseMicroflowObject{
+				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
+				Position:    model.Point{X: fb.posX, Y: fb.posY},
+				Size:        model.Size{Width: ActivityWidth, Height: ActivityHeight},
+			},
+			AutoGenerateCaption: true,
+		},
+		Action: action,
+	}
+	fb.objects = append(fb.objects, activity)
+	fb.posX += fb.spacing
+	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, s.OutputVariable)
+	return activity.ID
+}
+
+// mlMappingOutputEntity returns the entity an ML model mapping document maps
+// the model's output to (MlModelMappings.Output.Entity), which is what the
+// Call ML model output variable holds; "" when the document is not found.
+func (fb *flowBuilder) mlMappingOutputEntity(qualifiedName string) string {
+	if fb.backend == nil || qualifiedName == "" {
+		return ""
+	}
+	unit, err := fb.backend.GetRawUnitByName("mlmapping", qualifiedName)
+	if err != nil || unit == nil || len(unit.Contents) == 0 {
+		return ""
+	}
+	v, err := bson.Raw(unit.Contents).LookupErr("MlModelMappings", "Output", "Entity")
+	if err != nil {
+		return ""
+	}
+	entity, _ := v.StringValueOK()
+	return entity
+}
+
 // addShowPageAction creates a SHOW PAGE statement.
 func (fb *flowBuilder) addShowPageAction(s *ast.ShowPageStmt) model.ID {
 	// Use page qualified name (BY_NAME_REFERENCE) - the modern Mendix format
@@ -1525,7 +1757,17 @@ func (fb *flowBuilder) declaringMemberRef(entityQN, memberName string) string {
 // in the generalization chain wins; failing that, an association the entity (or
 // an ancestor) owns is stored as one. Neither keeps the old attribute spelling,
 // which mxbuild names.
-func (fb *flowBuilder) bareFeedbackMember(entityQN, memberName string) (attributeName, associationName string) {
+func (fb *flowBuilder) bareFeedbackMember(variable, entityQN, memberName string) (attributeName, associationName string) {
+	// A name the entity provably does not have was written as
+	// `<entity>.<name>` anyway: CE1613 at build time (check-gap f25, measured
+	// on 11.16.1). The verdict and message are check --references' own; the
+	// refusal fails the write, so the spelling returned below is never stored.
+	if entityQN != "" && fb.backend != nil {
+		if res, _ := flowMemberVerdict(fb.backend, entityQN, memberName, true); res == memberMissing {
+			fb.addError("%s", missingMemberRefusal(feedbackMemberWhere(variable, memberName), entityQN, memberName,
+				nearMembersFor(fb.backend, entityQN)))
+		}
+	}
 	if entityQN != "" && fb.backend != nil {
 		if _, ok := DeclaringMemberRef(fb.backend, entityQN, memberName); !ok {
 			if ref, ok := DeclaringAssociationRef(fb.backend, entityQN, memberName); ok {
@@ -1578,6 +1820,13 @@ func (fb *flowBuilder) addValidationFeedbackAction(s *ast.ValidationFeedbackStmt
 	if fb.varTypes != nil {
 		entityQName = fb.varTypes[s.AttributePath.Variable]
 	}
+	// A primitive has no members: the member would be stored with no entity to
+	// qualify it, and MxBuild cannot load the project (check-gap f142).
+	if entityQName == "" && fb.declaredVars != nil {
+		if kind, ok := fb.declaredVars[s.AttributePath.Variable]; ok && isPrimitiveTypeName(kind) {
+			fb.addError("%s", feedbackOnPrimitiveRefusal(s.AttributePath.Variable, kind))
+		}
+	}
 	if len(s.AttributePath.Segments) > 0 {
 		segs := s.AttributePath.Segments
 		if len(segs) == 1 {
@@ -1585,7 +1834,7 @@ func (fb *flowBuilder) addValidationFeedbackAction(s *ast.ValidationFeedbackStmt
 			case 0:
 				// Single bare segment: an attribute, or an association the
 				// entity owns (#1322) — the dot count cannot tell them apart.
-				attributeName, associationName = fb.bareFeedbackMember(entityQName, segs[0].Name)
+				attributeName, associationName = fb.bareFeedbackMember(s.AttributePath.Variable, entityQName, segs[0].Name)
 			case 1:
 				// Qualified association names use Module.Association.
 				associationName = segs[0].Name
@@ -1617,6 +1866,15 @@ func (fb *flowBuilder) addValidationFeedbackAction(s *ast.ValidationFeedbackStmt
 
 	activityX := fb.posX
 
+	// Backstop: a stored attribute reference is Module.Entity.Attribute. A
+	// bare name cannot be loaded, whatever led here (unloadable-model-writes).
+	if attributeName != "" && !strings.Contains(attributeName, ".") && entityQName == "" {
+		if kind := fb.declaredVars[s.AttributePath.Variable]; !isPrimitiveTypeName(kind) {
+			fb.addError("validation feedback $%s/%s: the type of $%s is not known here, so the member would be stored "+
+				"unqualified and MxBuild could not load the project — give the feedback an object of a known entity",
+				s.AttributePath.Variable, attributeName, s.AttributePath.Variable)
+		}
+	}
 	action := &microflows.ValidationFeedbackAction{
 		BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
 		// fb.ehType, not explicitErrorHandling — see ehType's doc comment.
@@ -1842,6 +2100,16 @@ func (fb *flowBuilder) addRestCallAction(s *ast.RestCallStmt) model.ID {
 					fso = fb.mappingRootIsList(im)
 				}
 				contentType = importMappingContentType(im)
+				// The mapping's input object, as `import from mapping` checks it
+				// (ako/mxcli#1681): mxbuild refuses either mismatch.
+				switch {
+				case im.ParameterEntity != "" && s.Result.Parameter == "":
+					fb.addError("call rest service: mapping %s takes an input object of %s; pass it with `Parameter: $Obj` (mxbuild refuses the call without one: CE0244)",
+						s.Result.MappingName.String(), im.ParameterEntity)
+				case im.ParameterEntity == "" && s.Result.Parameter != "":
+					fb.addError("call rest service: mapping %s declares no input object, so `Parameter: $%s` has nothing to bind (mxbuild CE0246)",
+						s.Result.MappingName.String(), s.Result.Parameter)
+				}
 			}
 		}
 		rangeAll := false
@@ -1854,6 +2122,9 @@ func (fb *flowBuilder) addRestCallAction(s *ast.RestCallStmt) model.ID {
 			ForceSingleOccurrence: &fso,
 			RangeSingleObject:     &rangeAll,
 			ContentType:           contentType,
+			// The settings list (ako/mxcli#3019); "" writes YesWithoutEvents.
+			Commit:            s.Result.Commit,
+			ParameterVariable: s.Result.Parameter,
 		}
 	case ast.RestResultNone:
 		resultHandling = &microflows.ResultHandlingNone{
@@ -1914,11 +2185,13 @@ func (fb *flowBuilder) addSendRestRequestAction(s *ast.SendRestRequestStmt) mode
 	// Look up the operation definition to classify parameters and body kind.
 	// s.Operation.Module = "MfTest", s.Operation.Name = "RC_TestApi.PostJsonTemplate"
 	var opDef *model.RestClientOperation
+	var svcDef *model.ConsumedRestService
 	if fb.restServices != nil && s.Operation.Module != "" && strings.Contains(s.Operation.Name, ".") {
 		dotIdx := strings.Index(s.Operation.Name, ".")
 		serviceName := s.Operation.Name[:dotIdx]
 		opName := s.Operation.Name[dotIdx+1:]
 		opDef = lookupRestOperation(fb.restServices, serviceName, opName)
+		svcDef = lookupRestService(fb.restServices, serviceName)
 	}
 
 	// Build OutputVariable
@@ -1943,19 +2216,24 @@ func (fb *flowBuilder) addSendRestRequestAction(s *ast.SendRestRequestStmt) mode
 
 	// Build parameter mappings, routing to ParameterMappings (path) or
 	// QueryParameterMappings (query) based on the operation definition.
-	paramMappings, queryParamMappings := buildRestParameterMappings(s.Parameters, opDef, operationQN)
+	params, baseURLMapping := splitBaseURLParameter(s.Parameters, svcDef, opDef, s.Operation.Module)
+	paramMappings, queryParamMappings := buildRestParameterMappings(params, opDef, operationQN)
 
-	// RestOperationCallAction does not support custom error handling (CE6035).
-	// ON ERROR clauses in the MDL are silently ignored for this action type.
+	// A custom error handler is allowed here, as on every call action; it was
+	// dropped on the strength of an unmeasured CE6035 (ako/mxcli#2534).
+	// explicitErrorHandling keeps an activity with no clause as it was stored.
 	action := &microflows.RestOperationCallAction{
-		BaseElement:            model.BaseElement{ID: model.ID(types.GenerateID())},
-		Operation:              operationQN,
-		OutputVariable:         outputVar,
-		BodyVariable:           bodyVar,
-		ParameterMappings:      paramMappings,
-		QueryParameterMappings: queryParamMappings,
+		BaseElement:             model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType:       explicitErrorHandling(fb, s.ErrorHandling),
+		Operation:               operationQN,
+		OutputVariable:          outputVar,
+		BodyVariable:            bodyVar,
+		ParameterMappings:       paramMappings,
+		QueryParameterMappings:  queryParamMappings,
+		BaseUrlParameterMapping: baseURLMapping,
 	}
 
+	activityX := fb.posX
 	activity := &microflows.ActionActivity{
 		BaseActivity: microflows.BaseActivity{
 			BaseMicroflowObject: microflows.BaseMicroflowObject{
@@ -1971,8 +2249,61 @@ func (fb *flowBuilder) addSendRestRequestAction(s *ast.SendRestRequestStmt) mode
 	fb.objects = append(fb.objects, activity)
 	fb.posX += fb.spacing
 
+	fb.finishCustomErrorHandler(activity.ID, activityX, s.ErrorHandling, s.OutputVariable)
+
 	return activity.ID
 }
+
+// lookupRestService finds a consumed REST service by name.
+func lookupRestService(services []*model.ConsumedRestService, serviceName string) *model.ConsumedRestService {
+	for _, svc := range services {
+		if svc.Name == serviceName {
+			return svc
+		}
+	}
+	return nil
+}
+
+// splitBaseURLParameter takes `baseUrl = …` out of a send rest request's
+// parameters when the service's base URL is Dynamic: it then sets the
+// service's baseUrl parameter (BaseUrlParameterMapping, Parameter
+// Module.Service.baseUrl), not a path or query parameter (ako/mxcli#2971).
+// An operation parameter of the same name keeps it; so does an unknown or
+// fixed service, as before.
+func splitBaseURLParameter(params []ast.SendRestParamDef, svc *model.ConsumedRestService, op *model.RestClientOperation, module string) ([]ast.SendRestParamDef, *microflows.RestParameterMapping) {
+	if svc == nil || !svc.BaseUrlDynamic {
+		return params, nil
+	}
+	if op != nil {
+		for _, p := range op.Parameters {
+			if strings.EqualFold(p.Name, restBaseURLParameter) {
+				return params, nil
+			}
+		}
+		for _, p := range op.QueryParameters {
+			if strings.EqualFold(p.Name, restBaseURLParameter) {
+				return params, nil
+			}
+		}
+	}
+	var rest []ast.SendRestParamDef
+	var mapping *microflows.RestParameterMapping
+	for _, p := range params {
+		if mapping == nil && strings.EqualFold(p.Name, restBaseURLParameter) {
+			mapping = &microflows.RestParameterMapping{
+				Parameter: module + "." + svc.Name + "." + restBaseURLParameter,
+				Value:     p.Expression,
+			}
+			continue
+		}
+		rest = append(rest, p)
+	}
+	return rest, mapping
+}
+
+// restBaseURLParameter is the name Studio Pro gives a Dynamic base URL's
+// parameter.
+const restBaseURLParameter = "baseUrl"
 
 // lookupRestOperation finds a specific operation in a consumed REST service list.
 func lookupRestOperation(services []*model.ConsumedRestService, serviceName, opName string) *model.RestClientOperation {
@@ -2216,6 +2547,14 @@ func (fb *flowBuilder) addImportFromMappingAction(s *ast.ImportFromMappingStmt) 
 		resultHandling.SingleObject = true
 		resultHandling.RangeSingleObject = &t
 		resultHandling.ForceSingleOccurrence = &t
+	} else if s.Single {
+		// Studio Pro's Force single occurrence (ako/mxcli#3002): the range is
+		// All, the flag forces one occurrence, and the variable is an object —
+		// whatever the mapping's root shape.
+		f, t := false, true
+		resultHandling.SingleObject = true
+		resultHandling.RangeSingleObject = &f
+		resultHandling.ForceSingleOccurrence = &t
 	} else if s.LimitExpr != nil || s.OffsetExpr != nil {
 		f := false
 		resultHandling.ForceSingleOccurrence = &f
@@ -2244,7 +2583,7 @@ func (fb *flowBuilder) addImportFromMappingAction(s *ast.ImportFromMappingStmt) 
 	// Only FIRST overrides the mapping's cardinality; saying nothing leaves both
 	// axes to the inference, which is what keeps existing scripts writing what
 	// they always did.
-	rangeAuthored := s.First
+	rangeAuthored := s.First || s.Single
 
 	// Determine single vs list and result entity from the import mapping.
 	// JSON structure check covers JSON-backed mappings; for XML schema or
@@ -2420,6 +2759,13 @@ func (fb *flowBuilder) addSendEmailAction(s *ast.SendEmailStmt) model.ID {
 		}
 		action.SecurityType = sec
 	}
+	if !s.CheckServerIdentitySet {
+		var pv *types.ProjectVersion
+		if fb.backend != nil {
+			pv = fb.backend.ProjectVersion()
+		}
+		action.CheckServerIdentity = defaultCheckServerIdentity(pv, action.SecurityType)
+	}
 	if s.Timeout > 0 {
 		action.ConnectionTimeout = s.Timeout
 	}
@@ -2454,7 +2800,113 @@ func (fb *flowBuilder) addSendEmailAction(s *ast.SendEmailStmt) model.ID {
 	return activity.ID
 }
 
+// addIncrementCounterAction writes `increment counter`: Studio Pro's Increment
+// Counter (by one) without `by`, its Counter (by a value) with it.
+func (fb *flowBuilder) addIncrementCounterAction(s *ast.IncrementCounterStmt) model.ID {
+	eh := microflows.ErrorHandlingTypeRollback
+	if s.ErrorHandling != nil {
+		eh = fb.ehType(s.ErrorHandling)
+	}
+	var action microflows.MicroflowAction
+	if s.By != nil {
+		action = &microflows.CounterMeterAction{
+			BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+			ErrorHandlingType: eh,
+			Name:              fb.optExprToString(s.Name),
+			Value:             fb.optExprToString(s.By),
+			Tags:              fb.meterTags(s.Tags),
+		}
+	} else {
+		action = &microflows.IncrementCounterMeterAction{
+			BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+			ErrorHandlingType: eh,
+			Name:              fb.optExprToString(s.Name),
+			Tags:              fb.meterTags(s.Tags),
+		}
+	}
+	return fb.addMeterActivity(action, s.ErrorHandling)
+}
+
+// addAssertAction writes `assert` (Microflows$AssertAction, 11.18). The failure
+// message is a string template built by the same rule as a send email subject.
+func (fb *flowBuilder) addAssertAction(s *ast.AssertStmt) model.ID {
+	if !fb.isTestflow {
+		doc := "microflow"
+		if fb.isNanoflow {
+			doc = "nanoflow"
+		}
+		fb.addError("[%s] "+assertOutsideTestflowMessage, assertOutsideTestflowRule, doc, doc)
+	}
+	action := &microflows.AssertAction{
+		BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType: microflows.ErrorHandlingTypeRollback,
+		Expression:        fb.optExprToString(s.Expression),
+		FailureMessage:    fb.emailTemplate(s.FailureMessage),
+	}
+	return fb.addMeterActivity(action, nil)
+}
+
+// addSetGaugeAction writes `set gauge … to …` (GaugeMeterAction).
+func (fb *flowBuilder) addSetGaugeAction(s *ast.SetGaugeStmt) model.ID {
+	eh := microflows.ErrorHandlingTypeRollback
+	if s.ErrorHandling != nil {
+		eh = fb.ehType(s.ErrorHandling)
+	}
+	action := &microflows.GaugeMeterAction{
+		BaseElement:       model.BaseElement{ID: model.ID(types.GenerateID())},
+		ErrorHandlingType: eh,
+		Name:              fb.optExprToString(s.Name),
+		Value:             fb.optExprToString(s.Value),
+		Tags:              fb.meterTags(s.Tags),
+	}
+	return fb.addMeterActivity(action, s.ErrorHandling)
+}
+
+func (fb *flowBuilder) meterTags(tags []ast.MeterTag) []*microflows.MeterTag {
+	out := make([]*microflows.MeterTag, 0, len(tags))
+	for _, t := range tags {
+		mt := &microflows.MeterTag{Key: fb.optExprToString(t.Key), Value: fb.optExprToString(t.Value)}
+		mt.ID = model.ID(types.GenerateID())
+		out = append(out, mt)
+	}
+	return out
+}
+
+func (fb *flowBuilder) addMeterActivity(action microflows.MicroflowAction, eh *ast.ErrorHandlingClause) model.ID {
+	activity := &microflows.ActionActivity{
+		BaseActivity: microflows.BaseActivity{
+			BaseMicroflowObject: microflows.BaseMicroflowObject{
+				BaseElement: model.BaseElement{ID: model.ID(types.GenerateID())},
+				Position:    model.Point{X: fb.posX, Y: fb.posY},
+				Size:        model.Size{Width: ActivityWidth, Height: ActivityHeight},
+			},
+			AutoGenerateCaption: true,
+		},
+		Action: action,
+	}
+	activityX := fb.posX
+	fb.objects = append(fb.objects, activity)
+	fb.posX += fb.spacing
+	fb.finishCustomErrorHandler(activity.ID, activityX, eh, "")
+	return activity.ID
+}
+
 // emailSecurityType maps the MDL security word to the stored enum value.
+// defaultCheckServerIdentity is the Check server identity a new Send email
+// action gets in Studio Pro (ako/mxcli#3223). From 11.18 it is on for STARTTLS
+// (MDL tls) and SSL — the 11.18.0 release notes: "now enabled by default for
+// new actions, and can be changed for both STARTTLS and SSL/TLS"; the upgrade
+// sets existing ones to Yes, as ako/TestApp's converted Email.EmailMF stores
+// it. Before 11.18 it is off and offered for SSL only. With no security there
+// is no server identity to check. An unknown version is taken as pre-11.18,
+// which is what mxcli wrote before.
+func defaultCheckServerIdentity(pv *types.ProjectVersion, sec microflows.EmailSecurityType) bool {
+	if sec == microflows.EmailSecurityNone {
+		return false
+	}
+	return pv != nil && pv.IsAtLeast(11, 18)
+}
+
 func emailSecurityType(word string) (microflows.EmailSecurityType, bool) {
 	switch strings.ToLower(word) {
 	case "none":
@@ -2596,4 +3048,23 @@ func mappingResultType(h *microflows.ResultHandlingMapping) string {
 		return string(h.ResultEntityID)
 	}
 	return "List of " + string(h.ResultEntityID)
+}
+
+// isPrimitiveTypeName reports whether a declared variable's type name (as
+// fb.declaredVars holds it) is a primitive, which has no members.
+func isPrimitiveTypeName(kind string) bool {
+	switch kind {
+	case "String", "Integer", "Long", "Decimal", "Boolean", "DateTime", "Enumeration":
+		return true
+	}
+	return false
+}
+
+// feedbackOnPrimitiveRefusal is the refusal for validation feedback on a
+// variable of a primitive type, shared by check (MDL118) and exec (check-gap
+// f142, measured on MxBuild 11.16.1).
+func feedbackOnPrimitiveRefusal(variable, kind string) string {
+	return fmt.Sprintf("validation feedback $%s/…: $%s is %s, not an object — feedback marks a member of an object; "+
+		"written, the member would be stored without an entity and MxBuild cannot load the project "+
+		"(\"… is not a valid AttributeIdentifier\")", variable, variable, withAn(kind))
 }

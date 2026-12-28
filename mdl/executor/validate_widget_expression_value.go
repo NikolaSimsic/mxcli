@@ -49,7 +49,13 @@ func validateWidgetExpressionValuesIn(w *ast.WidgetV3, def *WidgetDefinition, it
 	for _, key := range keys {
 		var text string
 		isExpr := false
+		var list []string
 		switch v := w.Properties[key].(type) {
+		case []string:
+			if len(v) == 0 {
+				continue // `[]` is MDL-WIDGET27's
+			}
+			list = v
 		case *ast.WidgetExpressionV3:
 			text, isExpr = v.Text, true
 		case *ast.DataSourceV3:
@@ -79,6 +85,16 @@ func validateWidgetExpressionValuesIn(w *ast.WidgetV3, def *WidgetDefinition, it
 				op, known = loadEmbeddedSchema(def.WidgetID, "").operation(key)
 			}
 		}
+		if list != nil {
+			// An Expression property written in brackets parses as a list, and
+			// the writer has no list to store: exec used to write the template
+			// default in its place (ako/mxcli#2809). The same spelling on
+			// DynamicClasses is MDL-WIDGET32 already (validateExpressionPropertyLists).
+			if op == "expression" && !isListValuedExpressionProp(key) {
+				out = append(out, bracketedExpressionViolation(w, key, locationPrefix))
+			}
+			continue
+		}
 		switch {
 		case op == "expression":
 			continue
@@ -94,6 +110,9 @@ func validateWidgetExpressionValuesIn(w *ast.WidgetV3, def *WidgetDefinition, it
 			continue
 		case op == "image" && isImageObjectVariable(text):
 			// `Image: $currentObject` binds the object in context (#1476).
+			continue
+		case op == "file" && isImageObjectVariable(text):
+			// So does a file property's `file: $currentObject` (#3106).
 			continue
 		case isExpr && !known && (def != nil || item != nil || schema != nil):
 			// A key the definition does not map: MDL-WIDGET01 (unknown) or

@@ -147,27 +147,8 @@ func describePage(ctx *ExecContext, name ast.QualifiedName) error {
 		props = append(props, fmt.Sprintf("Params: ( %s )", strings.Join(params, ", ")))
 	}
 	// Output page variables from raw BSON
-	if rawData != nil {
-		vars := getBsonArrayMaps(rawData["Variables"])
-		if len(vars) > 0 {
-			varParts := []string{}
-			for _, v := range vars {
-				varName, _ := v["Name"].(string)
-				defaultVal, _ := v["DefaultValue"].(string)
-				varTypeName := "Unknown"
-				if vt, ok := v["VariableType"].(map[string]any); ok {
-					if vtType, ok := vt["$Type"].(string); ok {
-						// An enumeration carries the name it points at, so it has to
-						// be read alongside the $Type or DESCRIBE loses the type again
-						// at the far end of the round trip (#977).
-						enumQN, _ := vt["Enumeration"].(string)
-						varTypeName = pageVariableMDLType(vtType, enumQN)
-					}
-				}
-				varParts = append(varParts, pageVariableMDL(ctx, varName, varTypeName, defaultVal))
-			}
-			props = append(props, fmt.Sprintf("Variables: ( %s )", strings.Join(varParts, ", ")))
-		}
+	if v := documentVariablesMDL(ctx, rawData); v != "" {
+		props = append(props, v)
 	}
 
 	// Output widgets from raw page data, grouped by layout placeholder. A single
@@ -289,16 +270,21 @@ func describeSnippet(ctx *ExecContext, name ast.QualifiedName) error {
 	if folderPath := h.BuildFolderPath(foundSnippet.ContainerID); folderPath != "" {
 		fmt.Fprintf(ctx.Output, " folder %s", mdlQuote(ctx, folderPath))
 	}
+	snippetProps := []string{}
 	if len(params) > 0 {
-		snippetProps := []string{}
-		if len(params) > 0 {
-			paramParts := []string{}
-			for _, p := range params {
-				paramName, _ := p["Name"].(string)
-				paramParts = append(paramParts, fmt.Sprintf("$%s: %s", paramName, snippetParamTypeMDL(p["ParameterType"])))
-			}
-			snippetProps = append(snippetProps, fmt.Sprintf("Params: ( %s )", strings.Join(paramParts, ", ")))
+		paramParts := []string{}
+		for _, p := range params {
+			paramName, _ := p["Name"].(string)
+			paramParts = append(paramParts, fmt.Sprintf("$%s: %s", paramName, snippetParamTypeMDL(p["ParameterType"])))
 		}
+		snippetProps = append(snippetProps, fmt.Sprintf("Params: ( %s )", strings.Join(paramParts, ", ")))
+	}
+	// A snippet's own variables, as a page's: leaving them out made the
+	// describe → create or modify round trip drop them (ako/mxcli#3059).
+	if v := documentVariablesMDL(ctx, rawData); v != "" {
+		snippetProps = append(snippetProps, v)
+	}
+	if len(snippetProps) > 0 {
 		fmt.Fprintf(ctx.Output, " (%s)", strings.Join(snippetProps, ", "))
 	}
 
@@ -319,6 +305,35 @@ func describeSnippet(ctx *ExecContext, name ast.QualifiedName) error {
 
 	fmt.Fprint(ctx.Output, "\n")
 	return nil
+}
+
+// documentVariablesMDL renders a page's or snippet's stored Variables list as
+// its `Variables: ( … )` clause, or "" when it has none.
+func documentVariablesMDL(ctx *ExecContext, rawData map[string]any) string {
+	if rawData == nil {
+		return ""
+	}
+	vars := getBsonArrayMaps(rawData["Variables"])
+	if len(vars) == 0 {
+		return ""
+	}
+	varParts := []string{}
+	for _, v := range vars {
+		varName, _ := v["Name"].(string)
+		defaultVal, _ := v["DefaultValue"].(string)
+		varTypeName := "Unknown"
+		if vt, ok := v["VariableType"].(map[string]any); ok {
+			if vtType, ok := vt["$Type"].(string); ok {
+				// An enumeration carries the name it points at, so it has to
+				// be read alongside the $Type or DESCRIBE loses the type again
+				// at the far end of the round trip (#977).
+				enumQN, _ := vt["Enumeration"].(string)
+				varTypeName = pageVariableMDLType(vtType, enumQN)
+			}
+		}
+		varParts = append(varParts, pageVariableMDL(ctx, varName, varTypeName, defaultVal))
+	}
+	return fmt.Sprintf("Variables: ( %s )", strings.Join(varParts, ", "))
 }
 
 // describeLayout handles DESCRIBE LAYOUT command - outputs MDL-style representation.
@@ -380,6 +395,13 @@ func describeLayout(ctx *ExecContext, name ast.QualifiedName) error {
 	// output cannot be fed back in.
 	rawData, _ := ctx.Backend.GetRawUnit(foundLayout.ID)
 	header := layoutHeaderMDL(ctx, layoutTypeStr, foundLayout.Class, layoutOuterName(rawData))
+	// The folder, so describe → exec files the layout where it is
+	// (ako/mxcli#2460).
+	if h, err := getHierarchy(ctx); err == nil && h != nil {
+		if folderPath := h.BuildFolderPath(foundLayout.ContainerID); folderPath != "" {
+			header += ",\n  folder: " + mdlQuote(ctx, folderPath)
+		}
+	}
 	if native := nativeLayoutContent(rawData); native != nil {
 		if on, _ := native["ShowBottomBar"].(bool); on {
 			header += ",\n  showbottombar: true"
@@ -607,6 +629,11 @@ func snippetParamTypeMDL(paramType any) string {
 	switch bsonType {
 	case "", "Pages$EntityType", "Forms$EntityType", "DataTypes$ObjectType":
 		return extractEntityQualifiedName(paramType)
+	case "DataTypes$EnumerationType":
+		// The enumeration is named beside the $Type; without it describe
+		// printed the raw `DataTypes$EnumerationType`, which does not re-parse.
+		enumQN, _ := ptMap["Enumeration"].(string)
+		return pageVariableMDLType(bsonType, enumQN)
 	}
 	return primitiveParamTypeMDL(bsonType)
 }
@@ -857,6 +884,7 @@ type rawDataGridColumn struct {
 	Visible           string      // expression, e.g. "true"
 	DynamicCellClass  string      // expression
 	Tooltip           string      // text
+	TooltipParams     []string    // parameters of the tooltip's placeholders (ako/mxcli#3153)
 	// ExtraProps are the column settings MDL has no keyword for (minWidth,
 	// allowEventPropagation, …) that differ from their defaults, printed under
 	// the key the widget declares. OmittedProps names those that could not be.
@@ -872,10 +900,37 @@ type rawTableCell struct {
 	Widgets     []string
 }
 
+// rawTable is a Forms$Table read for describe: its column weights, and its
+// rows with their cells in the order the builder places them back.
+type rawTable struct {
+	WidthUnit    string
+	ColumnWidths []int
+	Rows         []rawTableRow
+}
+
+type rawTableRow struct {
+	// Appearance holds the row's Class / Style / DynamicClasses /
+	// DesignProperties and its visibility, as a layout grid row's does.
+	Appearance rawWidget
+	Cells      []rawTableCellMDL
+}
+
+type rawTableCellMDL struct {
+	Row, Column      int // 1-based, the ALTER PAGE address
+	RowSpan, ColSpan int
+	IsHeader         bool
+	Appearance       rawWidget
+	Widgets          []rawWidget
+}
+
 type rawWidget struct {
 	Type    string
 	Name    string
 	Content string
+	// ContentIsAssociation says Content is the association a pluggable widget
+	// binds (a combo box or drop-down filter in association mode), printed
+	// `Association:` rather than `Attribute:` (ako/mxcli#2709).
+	ContentIsAssociation bool
 	// SnippetParams is a snippet call's argument list, `P = $v, …`, printed as
 	// `Params: ( … )` (ako/mxcli#826).
 	SnippetParams string
@@ -901,6 +956,7 @@ type rawWidget struct {
 	Class          string // CSS class from Appearance
 	Style          string // Inline CSS style from Appearance
 	DynamicClasses string // Dynamic-classes expression from Appearance
+	TabIndex       int    // Forms$ widget TabIndex; 0 is Studio Pro's default
 	Parameters     []string
 	Children       []rawWidget
 	FilterWidgets  []rawWidget // For Gallery filter widgets
@@ -929,12 +985,18 @@ type rawWidget struct {
 	// IsPassword is Forms$TextBox.IsPasswordBox. Security-relevant: a text box
 	// that round-trips without it renders the value in plaintext (ako/mxcli#550).
 	IsPassword bool
+	// AutoFocus is Forms$TextBox.AutoFocus (ako/mxcli#2519).
+	AutoFocus bool
 	// KeyboardType is a text box's Forms$TextBox.KeyboardType (ako/mxcli#1209).
 	KeyboardType string
 	// NumberOfLines and Autocomplete are a text area's; nil when not stored
 	// (ako/mxcli#977).
 	NumberOfLines *int64
-	Autocomplete  *bool
+	Autocomplete  *bool // a text box's too (ako/mxcli#2710)
+	// AriaRequired is an attribute input's "Aria required"; AutocompletePurpose
+	// a text box's, "" when not stored (ako/mxcli#2710).
+	AriaRequired        bool
+	AutocompletePurpose string
 	// UnsayableOutputMappings counts the output mappings (Mendix 11.5) of a
 	// button's flow call that describe could not print as `returns ( … )`
 	// (ako/mxcli#977).
@@ -955,6 +1017,10 @@ type rawWidget struct {
 	// but ALTER PAGE can address as `table1 cell(row, col)`; describe lists
 	// them so the address is discoverable (mendixlabs/mxcli#1453).
 	TableCells []rawTableCell
+	// Table is a classic Forms$Table as MDL can write it again (ako/mxcli#2622);
+	// nil when the stored grid is not one the builder can rebuild, in which
+	// case describe falls back to the commented TableCells listing.
+	Table *rawTable
 	// Formatting is the widget's Forms$FormattingInfo as MDL properties
 	// (DateFormat, CustomDateFormat, DecimalPrecision, GroupDigits), only the
 	// non-default ones (ako/mxcli#968).
@@ -1110,7 +1176,11 @@ type rawWidget struct {
 	// Images$Image, so the same three-part Module.Collection.Image name as
 	// ImageObject but a different property, which is why it is not that field.
 	DefaultImage string
+	IconSize     string // the Image widget's iconSize, in pixels; "14" is the default
 	OnClickType  string // "action", "enlarge"
+	// IsBackgroundImage is the Image widget's isBackgroundImage, "true" when it
+	// is a background with widgets in its content slot (ako/mxcli#3143).
+	IsBackgroundImage string
 }
 
 // rawExplicitProp represents a non-default property extracted from a CustomWidget.
@@ -1401,6 +1471,9 @@ func wrapStringLiteralExpression(value string) string {
 // pageParamTypeMDL returns the MDL type string for a page parameter.
 // Primitive params return "String", "Integer", etc.; entity params return the qualified name.
 func pageParamTypeMDL(p *pages.PageParameter) string {
+	if p.TypeName == "DataTypes$EnumerationType" {
+		return pageVariableMDLType(p.TypeName, p.EnumerationName)
+	}
 	if p.TypeName != "" {
 		return primitiveParamTypeMDL(p.TypeName)
 	}

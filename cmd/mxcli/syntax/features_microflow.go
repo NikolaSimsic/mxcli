@@ -48,7 +48,7 @@ func init() {
 			"  Host: <expr>,                       -- required\n" +
 			"  Port: <expr>,                       -- required\n" +
 			"  SecurityType: none | ssl | tls,     -- default tls\n" +
-			"  CheckServerIdentity: true | false,  -- ssl only\n" +
+			"  CheckServerIdentity: true | false,  -- default true for tls/ssl from 11.18\n" +
 			"  ConnectionTimeout: <milliseconds>,  -- default 20000\n" +
 			"  Authentication: basic (Username: <expr>, Password: <expr>),\n" +
 			") [ON ERROR ...];\n\n" +
@@ -69,7 +69,10 @@ func init() {
 			"Headers are plain strings, not expressions: letters, digits and hyphens in\n" +
 			"the name, one line in the value (MDL-EMAIL03). Attachment names a\n" +
 			"System.FileDocument variable, a list of them, or a specialization.\n" +
-			"CheckServerIdentity applies to SSL only (MDL-EMAIL02).\n\n" +
+			"CheckServerIdentity is on by default from Mendix 11.18 for tls (STARTTLS)\n" +
+			"and ssl, as Studio Pro sets it; before 11.18 it is off and applies to SSL\n" +
+			"only. Unstated, the project's default is written and describe omits it.\n" +
+			"With SecurityType: none it has no effect (MDL-EMAIL02).\n\n" +
 			"Studio Pro's Test Email tab is an editor tool and is not part of MDL: a\n" +
 			"rewrite of the microflow stores it empty.",
 		Example: "mdl 1;\n" +
@@ -96,16 +99,105 @@ func init() {
 	})
 
 	Register(SyntaxFeature{
+		Path:     "microflow.ml-model",
+		Features: []string{"microflows/ml_model_call"},
+		Summary:  "CALL ML MODEL — Studio Pro's Call ML model activity, through an ML model mapping",
+		Keywords: []string{"ml", "ml model", "call ml model", "machine learning", "onnx", "ml mapping", "model mapping"},
+		Syntax: "[$Output =] CALL ML MODEL Module.MLModelMapping($Input) [ON ERROR ...];\n\n" +
+			"Microflow only (MDL091 in a nanoflow). Microflows$MLModelCallAction: the\n" +
+			"mapping document (MLMappings$MLMappingDocument, made in Studio Pro from an\n" +
+			"ONNX model) names an input and an output entity; $Input is an object of the\n" +
+			"input entity and $Output becomes an object of the output entity.\n" +
+			"Describe prints the activity in this form, so describe → exec keeps it\n" +
+			"(ako/mxcli#2623).",
+		Example: "mdl 1;\n" +
+			"create or modify microflow Sales.ACT_PredictChurn ($Input: Sales.ChurnInput)\n" +
+			"returns Decimal\n" +
+			"begin\n" +
+			"  $Prediction = call ml model Sales.ChurnModelMapping($Input);\n" +
+			"  return $Prediction/Probability;\n" +
+			"end;",
+		SeeAlso: []string{"microflow.error-handling", "microflow.nanoflow"},
+	})
+
+	Register(SyntaxFeature{
+		Path:     "microflow.get-authentication-data",
+		Features: []string{"integration/get_authentication_data"},
+		Summary:  "GET AUTHENTICATION DATA — read the credentials an authentication document resolves to (Mendix 11.18)",
+		Keywords: []string{
+			"get authentication data", "authentication data", "authenticationdata", "access token",
+			"bearer token", "authentication header", "oauth token", "authentication",
+		},
+		Syntax: "$Var = GET AUTHENTICATION DATA Module.AuthenticationDocument [ON ERROR ...];\n\n" +
+			"Microflow only, Mendix 11.18+ (beta); Authentication$GetAuthenticationDataAction.\n" +
+			"The output variable is required and is an object of System.AuthenticationData\n" +
+			"(AuthenticationType, AuthenticationDocumentName, Expiry). Its headers, query\n" +
+			"parameters and properties are System.AuthenticationHeader /\n" +
+			"AuthenticationQueryParameter / AuthenticationProperty objects (Key, Value),\n" +
+			"reached over System.AuthenticationHeader_AuthenticationData and its siblings.\n\n" +
+			"The document must exist: `check --references` reports a missing one, which\n" +
+			"mxbuild reports as CE1613. ON ERROR CONTINUE is CE6035 (MDL076); a custom\n" +
+			"handler works. DESCRIBE omits ON ERROR ROLLBACK, the stored default.",
+		Example: "mdl 1;\n" +
+			"create or modify microflow Billing.ACT_CallInvoiceApi () returns String\n" +
+			"begin\n" +
+			"  $AuthenticationData = get authentication data Billing.InvoiceApi;\n" +
+			"  retrieve $Headers from $AuthenticationData/System.AuthenticationHeader_AuthenticationData;\n" +
+			"  $Header = head $Headers;\n" +
+			"  return $Header/Value;\n" +
+			"end;",
+		SeeAlso: []string{"authentication", "microflow.error-handling"},
+	})
+
+	Register(SyntaxFeature{
+		Path:     "microflow.metrics",
+		Features: []string{"microflows/metrics_activities"},
+		Summary:  "INCREMENT COUNTER / SET GAUGE — the metrics activities (OpenTelemetry, Prometheus, … via Micrometer)",
+		Keywords: []string{
+			"metrics", "metric", "counter", "increment counter", "gauge", "set gauge",
+			"opentelemetry", "otel", "otlp", "prometheus", "micrometer", "telemetry",
+			"observability", "meter", "tags",
+		},
+		Syntax: "INCREMENT COUNTER <name> [( Tags: ( <key>: <value>, ... ) )] [ON ERROR ...];\n" +
+			"INCREMENT COUNTER <name> BY <value> [( Tags: (...) )] [ON ERROR ...];\n" +
+			"SET GAUGE <name> TO <value> [( Tags: (...) )] [ON ERROR ...];\n\n" +
+			"Microflow only, Mendix 9.5+. Studio Pro's Metrics Activities: without BY,\n" +
+			"Increment Counter (by one; Microflows$IncrementCounterMeterAction); with BY,\n" +
+			"Counter (Microflows$CounterMeterAction); SET GAUGE is Gauge\n" +
+			"(Microflows$GaugeMeterAction). The runtime reports them through the\n" +
+			"registries in the Metrics.Registries custom runtime setting\n" +
+			"(opentelemetry, prometheus, jmx, influx, statsd).\n\n" +
+			"The name, the value and every tag key and value are expressions, as Studio\n" +
+			"Pro stores them: a quoted literal or a constant (@Module.MetricName).\n" +
+			"Name, tag keys and tag values are String; a counter's BY is Integer/Long;\n" +
+			"a gauge's TO is Decimal (Integer accepted). Anything else is CE0117\n" +
+			"(`check --references` reports E009 first).\n\n" +
+			"A literal name starts with a letter, holds only letters, digits, dots and\n" +
+			"underscores, and does not start with 'mx' in any case (MDL-METRIC01;\n" +
+			"mxbuild CE7040/CE7048/CE7049). A counter only goes up: BY with a negative\n" +
+			"literal is MDL-METRIC02 (mxbuild accepts it; the runtime does not).\n" +
+			"ON ERROR CONTINUE is CE6035 on all three (MDL076); a custom handler works.",
+		Example: "mdl 1;\n" +
+			"create or modify microflow Shop.ACT_PlaceOrder ($Order: Shop.Order)\n" +
+			"begin\n" +
+			"  increment counter 'shop.orders.placed' (Tags: ('channel': $Order/Channel));\n" +
+			"  increment counter 'shop.orders.items' by $Order/ItemCount;\n" +
+			"  set gauge @Shop.OpenOrdersMetric to $Order/OpenOrderCount (Tags: ('region': 'eu'));\n" +
+			"end;",
+		SeeAlso: []string{"microflow.error-handling", "microflow.nanoflow"},
+	})
+
+	Register(SyntaxFeature{
 		Path:     "microflow.create",
-		Features: []string{"microflows/deep_link_url"},
+		Features: []string{"microflows/deep_link_url", "microflows/parameter_optional"},
 		Summary:  "Create a microflow with parameters, return type, and body",
 		Keywords: []string{
 			"create microflow", "new microflow", "define microflow",
-			"parameters", "returns", "folder",
+			"parameters", "optional parameter", "default value", "returns", "folder",
 			"exposed as", "expose as microflow action", "expose as workflow action",
 			"toolbox", "icon", "image",
 		},
-		Syntax: "CREATE MICROFLOW Module.Name ($P1: String, $P2: Integer)\n  RETURNS Type AS $Result\n  [FOLDER 'FolderPath']\n  [EXPOSED AS MICROFLOW ACTION 'Caption' IN 'Category'\n     [ICON 'icon.png'] [ICON DARK 'icon-dark.png']\n     [IMAGE 'image.png'] [IMAGE DARK 'image-dark.png']]\n  [EXPOSED AS WORKFLOW ACTION 'Caption' IN 'Category']\n  [NOT EXPOSED AS MICROFLOW|WORKFLOW ACTION]\nBEGIN\n  <statements>\nEND;\n\nEXPOSED AS puts the microflow in Studio Pro's toolbox, so whoever drags it in\ndoes not need to know it is a microflow. There are two toolboxes — the\nmicroflow editor's and the workflow editor's — so the clause names which.\nThe icon is a 64x64 PNG and the image a 256x192 PNG, read from disk relative\nto the .mdl file's own directory. An OMITTED clause preserves what is stored, so\nremoving an entry is NOT EXPOSED and clearing one bitmap is DROP ICON/IMAGE.\n\n" +
+		Syntax: "CREATE MICROFLOW Module.Name ($P1: String, $P2: Integer [OPTIONAL [DEFAULT expression]])\n  RETURNS Type AS $Result\n  [FOLDER 'FolderPath']\n  [EXPOSED AS MICROFLOW ACTION 'Caption' IN 'Category'\n     [ICON 'icon.png'] [ICON DARK 'icon-dark.png']\n     [IMAGE 'image.png'] [IMAGE DARK 'image-dark.png']]\n  [EXPOSED AS WORKFLOW ACTION 'Caption' IN 'Category']\n  [NOT EXPOSED AS MICROFLOW|WORKFLOW ACTION]\nBEGIN\n  <statements>\nEND;\n\nOPTIONAL lets a caller leave the argument out (Studio Pro's unticked\n\"Required\", Mendix 10.17+); DEFAULT is the expression the flow then gets.\nDESCRIBE prints both, so a rebuild keeps them; a call may omit an optional\nparameter. Nanoflow parameters take the same clause.\n\nEXPOSED AS puts the microflow in Studio Pro's toolbox, so whoever drags it in\ndoes not need to know it is a microflow. There are two toolboxes — the\nmicroflow editor's and the workflow editor's — so the clause names which.\nThe icon is a 64x64 PNG and the image a 256x192 PNG, read from disk relative\nto the .mdl file's own directory. An OMITTED clause preserves what is stored, so\nremoving an entry is NOT EXPOSED and clearing one bitmap is DROP ICON/IMAGE.\n\n" +
 			"Three document properties have their own header clauses:\n\n" +
 			"  URL 'item/{Key}'                 the deep link (Mendix 10.6+)\n" +
 			"  URL SEARCH PARAMETERS ($Filter)  parameters passed as query arguments\n" +
@@ -229,13 +321,18 @@ func init() {
 		Keywords: []string{
 			"if", "elsif", "else", "then", "end if",
 			"loop", "while", "break", "continue", "return",
-			"conditional", "branch", "iterate",
+			"conditional", "branch", "iterate", "decision caption", "caption",
 		},
 		Syntax: "IF condition THEN\n  ...\nELSIF condition THEN\n  ...\nELSE\n  ...\nEND IF;\n\nLOOP $Item IN $List BEGIN ... END LOOP;\nWHILE condition BEGIN ... END WHILE;\nRETURN $Value;\nRETURN empty;\n\n" +
 			"-- WHILE takes BEGIN and END WHILE like LOOP. Without the `mdl 1;` header both\n" +
 			"-- may still be left out, with a warning (MDL-V1-WHILE); under `mdl 1;` that\n" +
-			"-- is an error. `mxcli fmt --upgrade --header` inserts them.",
-		Example: "IF $Customer = empty THEN\n  LOG ERROR NODE 'Svc' 'Not found';\n  RETURN empty;\nELSIF $Customer/Active = false THEN\n  LOG WARNING 'Inactive customer';\nELSE\n  CHANGE $Customer (LastAccess = [%CurrentDateTime%]);\nEND IF;\n\nLOOP $Item IN $OrderLines BEGIN\n  COMMIT $Item;\nEND LOOP;",
+			"-- is an error. `mxcli fmt --upgrade --header` inserts them.\n\n" +
+			"-- A decision's caption is drawn inside its diamond. Without @caption an IF is\n" +
+			"-- captioned with its whole condition, which wraps mid-token; give a compound\n" +
+			"-- or long condition a short phrase: @caption 'Has stints?' before the IF.\n" +
+			"-- check reports a missing one as MDL-CAPTION01 (info); lint CONV012 finds\n" +
+			"-- stored decisions captioned with such a condition.",
+		Example: "@caption 'Customer missing?'\nIF $Customer = empty THEN\n  LOG ERROR NODE 'Svc' 'Not found';\n  RETURN empty;\nELSIF $Customer/Active = false THEN\n  LOG WARNING 'Inactive customer';\nELSE\n  CHANGE $Customer (LastAccess = [%CurrentDateTime%]);\nEND IF;\n\nLOOP $Item IN $OrderLines BEGIN\n  COMMIT $Item;\nEND LOOP;",
 		SeeAlso: []string{"microflow.variables", "microflow.error-handling", "microflow.splits"},
 	})
 
@@ -253,6 +350,9 @@ func init() {
 			"  WHEN (empty) THEN                  -- required (MDL056 / CE0079)\n" +
 			"    ...\n" +
 			"END CASE;                            -- no ELSE (MDL008)\n\n" +
+			"-- Every enumeration value needs a branch (CE0079; mxcli check -p: MDL106), a value\n" +
+			"-- the enumeration does not have is CE1613 (values are case-sensitive; MDL106), and\n" +
+			"-- one named in two branches is CE0771 (MDL105).\n\n" +
 			"CASE Module.Rule(Param = $Value)     -- a RULE returning an enumeration\n" +
 			"  WHEN Value1 THEN ...               -- same call syntax as IF on a rule;\n" +
 			"  WHEN (empty) THEN ...              -- with -p every value needs a branch\n" +
@@ -266,8 +366,10 @@ func init() {
 			"  WHEN (empty) THEN                  -- the NULL-object branch, not a default\n" +
 			"    ...\n" +
 			"END SPLIT;\n\n" +
-			"Both take `WHEN ... THEN` branches. `SPLIT TYPE` needs one per subtype AND\n" +
-			"the base entity; its `(empty)` branch is the null object and covers no type.\n" +
+			"Both take `WHEN ... THEN` branches. `SPLIT TYPE` needs a branch for the\n" +
+			"subject's own entity (CE0090); a subtype may be left out (MxBuild 11.16.1).\n" +
+			"Branch only on that entity or a specialization (CE0774), each once (CE0771):\n" +
+			"check reports all three as MDL109. The `(empty)` branch is the null object.\n" +
 			"Legacy `CASE Module.Entity` / `ELSE` inside SPLIT TYPE still parse (MDL065).",
 		Example: "CASE $Order/Status\n  WHEN Draft, Submitted THEN\n    LOG INFO 'Not shipped yet';\n  WHEN Approved THEN\n    LOG INFO 'Ready to ship';\n  WHEN (empty) THEN\n    LOG INFO 'No status';\nEND CASE;\n\nSPLIT TYPE $Animal\n  WHEN Zoo.Dog THEN\n    LOG INFO 'woof';\n  WHEN Zoo.Cat THEN\n    LOG INFO 'meow';\n  WHEN Zoo.Animal THEN\n    LOG INFO 'some other animal';\n  WHEN (empty) THEN\n    LOG INFO 'no animal at all';\nEND SPLIT;",
 		SeeAlso: []string{"microflow.control-flow", "microflow.variables"},
@@ -413,6 +515,33 @@ func init() {
 	})
 
 	Register(SyntaxFeature{
+		Path:    "microflow.describe-layout",
+		Summary: "DESCRIBE MICROFLOW|NANOFLOW ... WITH LAYOUT: state the whole layout, derived parts included",
+		Keywords: []string{
+			"layout", "describe", "@start", "@anchor", "@position", "explicit",
+			"default", "derived", "full layout", "visuals",
+		},
+		Syntax: "DESCRIBE MICROFLOW Module.Name WITH LAYOUT;\n" +
+			"DESCRIBE NANOFLOW Module.Name WITH LAYOUT;\n" +
+			"DESCRIBE MICROFLOW Module.Name WITH HANDLES, LAYOUT;\n\n" +
+			"-- A plain DESCRIBE leaves out a layout annotation the builder would\n" +
+			"-- produce on its own: @start at its derived spot, an @position the layout\n" +
+			"-- computes, an @anchor side that is the default. WITH LAYOUT states them\n" +
+			"-- all -- @start, every @position, and an @anchor with both sides on\n" +
+			"-- every connected activity and decision -- so a tool reading the output\n" +
+			"-- into a layout model can tell \"not stated\" from \"default\".\n" +
+			"-- The output still executes, and CREATE OR MODIFY with it reports the\n" +
+			"-- flow unchanged.",
+		Example: "DESCRIBE MICROFLOW Mod.ACT_layout WITH LAYOUT;\n\n" +
+			"-- emits, where a plain DESCRIBE prints only the @position:\n" +
+			"--   @start(0, 200)\n" +
+			"--   @position(160, 200)\n" +
+			"--   @anchor(from: right, to: left)\n" +
+			"--   declare $x Boolean = false;",
+		SeeAlso: []string{"microflow.describe-handles"},
+	})
+
+	Register(SyntaxFeature{
 		Path:    "microflow.merge-join",
 		Summary: "Named join points: MERGE <label> and JOIN <label>",
 		Keywords: []string{
@@ -530,7 +659,7 @@ func init() {
 			"reduce", "all", "any", "fold",
 			// A CE number in the cached `syntax --json` index leads an agent
 			// debugging the build error back to the right topic (issue #1002).
-			"$currentObject", "predicate", "CE0117", "CE0109", "CE0023", "MDL101", "MDL-LISTOP01",
+			"$currentObject", "predicate", "CE0117", "CE0109", "CE0016", "CE0023", "MDL101", "MDL-LISTOP01",
 			"contains", "equals", "by", "where", "MDL-DEPR003", "MDL-DEPR004", "MDL-V1-LIST",
 		},
 		Syntax: "$List = CREATE LIST OF Module.Entity;\n" +
@@ -554,6 +683,8 @@ func init() {
 			"$Bool   = CONTAINS $Object IN $List;\n$Bool   = EQUALS $L1 AND $L2;\n" +
 			"$Result = RANGE $List OFFSET offset LIMIT amount;\n\n" +
 			"-- Aggregate list: BY an attribute, or OF an expression over $currentObject.\n" +
+			"-- SUM, AVERAGE, MINIMUM and MAXIMUM BY take an AutoNumber, Decimal, Integer or Long\n" +
+			"-- attribute; any other type is CE0016 (refused by check).\n" +
 			"$Count = COUNT $List;\n$Sum = SUM $List BY Attr;\n$Sum = SUM $List OF expression;\n" +
 			"$Avg = AVERAGE $List BY Attr;\n$Min = MINIMUM $List BY Attr;\n$Max = MAXIMUM $List BY Attr;\n" +
 			"$AllMatch = ALL $List WHERE boolean-expression;\n$AnyMatch = ANY $List WHERE boolean-expression;\n\n" +
@@ -573,8 +704,13 @@ func init() {
 			"$currentObject -- the same variable the aggregate expressions use:\n\n" +
 			"  FILTER $Orders WHERE $currentObject/Amount > 0\n\n" +
 			"A bare attribute name after WHERE means the same thing; mxcli resolves it\n" +
-			"against the list's entity and writes $currentObject/Attr. Naming any\n" +
-			"other variable there is MDL-LISTOP01.\n\n" +
+			"against the list's entity and writes $currentObject/Attr. Other\n" +
+			"variables in scope are fine as values -- parameters, earlier results, a\n" +
+			"loop's iterator:\n\n" +
+			"  FILTER $Orders WHERE $currentObject/Amount > $Min\n" +
+			"  FIND $Orders WHERE $currentObject/Name = $Ref/Name\n\n" +
+			"Only the item under test must be $currentObject (or a bare attribute);\n" +
+			"a variable that is not in scope is MDL-LISTOP01.\n\n" +
 			"Because the operand is a variable, activities cannot nest. Give each\n" +
 			"its own statement:\n\n" +
 			"  $Approved = FILTER $Orders WHERE $currentObject/Status = 'Approved';\n" +
@@ -800,7 +936,7 @@ func init() {
 
 	Register(SyntaxFeature{
 		Path:     "microflow.workflow-actions",
-		Features: []string{"workflows/workflow_microflow_actions", "workflows/workflow_operations", "workflows/workflow_operation_pause_continue", "workflows/workflow_operation_retry_unpause", "workflows/get_workflow_data", "workflows/get_workflows", "workflows/get_workflow_activity_records", "workflows/workflow_definition_selection"},
+		Features: []string{"workflows/workflow_microflow_actions", "workflows/workflow_operations", "workflows/workflow_operation_pause_continue", "workflows/workflow_operation_retry_unpause", "workflows/get_workflow_data", "workflows/get_workflows", "workflows/get_workflow_activity_records", "workflows/generate_jump_to_options", "workflows/apply_jump_to_option", "workflows/workflow_definition_selection"},
 		Summary:  "Start and manage workflows from a microflow: call workflow, get workflow data, workflow operation, lock/unlock",
 		Keywords: []string{
 			"call workflow", "start workflow", "trigger workflow", "workflow from microflow",
@@ -809,13 +945,17 @@ func init() {
 			"retry workflow", "restart workflow", "continue workflow",
 			"open workflow", "open user task", "lock workflow", "unlock workflow",
 			"pause all", "unpause all", "workflow actions",
+			"generate jump to options", "apply jump to option", "jump to", "jump-to options",
 		},
 		Syntax: "-- Microflow statements (not nanoflow ones). Each takes an optional ON ERROR clause.\n" +
 			"$Wf = CALL WORKFLOW Module.Workflow ($ContextObj);      -- start an instance\n" +
 			"$Data = GET WORKFLOW DATA $Wf AS Module.Workflow;       -- the instance's context object\n" +
 			"$Wfs = GET WORKFLOWS FOR $ContextObj;                   -- instances running on an object\n" +
 			"$Records = GET WORKFLOW ACTIVITY RECORDS $Wf;           -- the instance's activity history\n" +
-			"WORKFLOW OPERATION ABORT $Wf [REASON <expression>];\n" +
+			"$Details = GENERATE JUMP TO OPTIONS $Wf;                -- a System.WorkflowJumpToDetails (9.14+)\n" +
+			"[$Wf2 =] APPLY JUMP TO OPTION $Details;                 -- move the instance; a System.Workflow (9.15+)\n" +
+			"WORKFLOW OPERATION ABORT $Wf [REASON '<text {1}>' [WITH ({1} = <expression>, …)] | REASON <expression>];\n" +
+			"  -- the reason is a text template; an expression is the whole reason, stored as '{1}'\n" +
 			"WORKFLOW OPERATION PAUSE | UNPAUSE | RETRY | RESTART | CONTINUE $Wf;\n" +
 			"OPEN WORKFLOW $Wf;                                      -- show the instance's admin page\n" +
 			"OPEN USER TASK $Task;                                   -- show the task's page\n" +
@@ -828,6 +968,10 @@ func init() {
 			"-- System.WorkflowDefinition. A lock always names its workflow: a bare\n" +
 			"-- `LOCK WORKFLOW ALL` is refused (MDL-WF17) — it built as CE1825. PAUSE ALL /\n" +
 			"-- UNPAUSE ALL are Studio Pro's \"Pause / Unpause instances\".\n" +
+			"-- GENERATE JUMP TO OPTIONS / APPLY JUMP TO OPTION are Studio Pro's \"Generate\n" +
+			"-- jump-to options\" and \"Apply jump-to option\" (Marketplace WorkflowCommons'\n" +
+			"-- ACT_Workflow_JumpTo): set the chosen activity on the details object in\n" +
+			"-- between. Neither takes ON ERROR CONTINUE (CE6035, MDL076).\n" +
 			"-- Completing a user task and notifying a running workflow are their own\n" +
 			"-- topics: workflow.set-task-outcome and workflow.notify.",
 		Example: "mdl 1;\n" +
@@ -844,6 +988,13 @@ func init() {
 			"  $Data = get workflow data $Workflow as HR.WF_Approval;\n" +
 			"  $Records = get workflow activity records $Workflow;\n" +
 			"  open workflow $Workflow;\n" +
+			"end;\n\n" +
+			"-- Move a running instance to another activity (Studio Pro's jump-to)\n" +
+			"create microflow HR.ACT_JumpTo ($Workflow: System.Workflow)\n" +
+			"begin\n" +
+			"  $WorkflowJumpToDetails = generate jump to options $Workflow;\n" +
+			"  -- ... let the user pick the target on $WorkflowJumpToDetails ...\n" +
+			"  apply jump to option $WorkflowJumpToDetails;\n" +
 			"end;\n\n" +
 			"create microflow HR.ACT_Withdraw ($Workflow: System.Workflow, $Task: System.WorkflowUserTask)\n" +
 			"begin\n" +
@@ -901,6 +1052,34 @@ func init() {
 	})
 
 	Register(SyntaxFeature{
+		Path:     "microflow.testflow",
+		Features: []string{"testing/testflow", "testing/assert"},
+		Summary:  "CREATE TESTFLOW / ASSERT — Mendix 11.18 native tests, run with mxcli test --testflows",
+		Keywords: []string{
+			"testflow", "testflows", "create testflow", "list testflows", "describe testflow",
+			"drop testflow", "assert", "unit test", "test", "native test", "tests_run",
+		},
+		Syntax: "CREATE [OR MODIFY] TESTFLOW Module.Name [()]\n[FOLDER 'path']\nBEGIN\n  <statements>\n  ASSERT <boolean expression> [( FailureMessage: '<template>' [WITH ({1} = <expr>, ...)] )];\nEND;\n\n" +
+			"LIST TESTFLOWS [IN Module];\nDESCRIBE TESTFLOW Module.Name;\nDROP TESTFLOW Module.Name;\n\n" +
+			"Mendix 11.18+. A testflow (Microflows$Testflow) takes no parameters and\n" +
+			"returns nothing; its body is a microflow body plus ASSERT. An assert\n" +
+			"fails the test when its expression is false; the failure message is a\n" +
+			"template like a log message's, with {1}, {2}, ... filled from WITH.\n\n" +
+			"ASSERT is allowed only in a testflow: in a microflow mxbuild reports\n" +
+			"CE0009, and `mxcli check` refuses it first (MDL-ASSERT01); nanoflows and\n" +
+			"rules refuse it too.\n\n" +
+			"Run testflows against a running app with `mxcli test --testflows`.",
+		Example: "mdl 1;\n" +
+			"create or modify testflow Sales.TF_OrderTotal\n" +
+			"folder 'Tests'\n" +
+			"begin\n" +
+			"  $Total = call microflow Sales.SUB_Total(Quantity = 3, Price = 2);\n" +
+			"  assert $Total = 6 (FailureMessage: 'Expected 6, got {1}' with ({1} = toString($Total)));\n" +
+			"end;\n",
+		SeeAlso: []string{"microflow.create", "microflow.rule"},
+	})
+
+	Register(SyntaxFeature{
 		Path:    "microflow.rule",
 		Summary: "CREATE RULE — reusable decision logic, callable only from a decision",
 		Keywords: []string{
@@ -953,7 +1132,7 @@ func init() {
 
 	Register(SyntaxFeature{
 		Path:    "microflow.layout",
-		Summary: "Canvas layout annotations — @position, @start, @anchor, @curve, @caption, @color, @excluded",
+		Summary: "Canvas layout annotations — @position, @start, @anchor, @curve, @caption, @color, @excluded, @documentation",
 		Keywords: []string{
 			"position", "start", "anchor", "curve", "layout", "canvas",
 			"annotation", "caption", "color", "excluded", "bezier",
@@ -968,18 +1147,34 @@ func init() {
 			"                                      -- leaves by; to = the side the flow ARRIVING at\n" +
 			"                                      -- this statement enters by (not its far end)\n" +
 			"@curve(from: (40, -90), to: (-40, 90))  -- the flow's bezier control vectors\n" +
+			"@curve(true: (from: (15, 0), to: (-30, 0)), false: (…))  -- on an IF: one outcome's edge\n" +
+			"@curve(orthogonal)                    -- a line drawn with right angles (10.16+)\n" +
+			"@curve(orthogonal: (525, 281))        -- … with its bent segments' stored offsets\n" +
 			"@merge(x, y)                          -- the implicit merge that closes a split\n" +
+			"@merge(x, y, w, h)                    -- … and its box, when not the default 40x40\n" +
+			"@size(w, h)                           -- a LOOP's box, a `while true`'s loop-head merge,\n" +
+			"                                      -- or a `merge <label>`'s box; left out, computed;\n" +
+			"                                      -- on an activity or a decision, a resized box\n" +
+			"                                      -- (default 120x60 / 90x60); left out, kept as stored\n" +
 			"@anchor(from: bottom, to: top, true: (…), false: (…))  -- on an IF: to = its incoming flow,\n" +
 			"                                      -- from = the flow leaving its closing merge\n" +
 			"@anchor(true: (to: top))              -- one branch's edge; either side may be left out\n" +
+			"@anchor(true: (merge: left))          -- the side the branch's LAST flow enters the\n" +
+			"                                      -- closing merge by; also on a CASE outcome\n" +
 			"@anchor(Open: (from: right), (empty): (from: bottom))  -- on a CASE: one outcome's edge,\n" +
 			"                                      -- keyed by its WHEN value; from = its merge's exit\n" +
 			"@caption 'text'\n@color Green\n@annotation 'a note'\n@excluded\n" +
+			"@documentation 'text'                 -- an action's, decision's or loop's documentation;\n" +
+			"                                      -- left out, create or modify keeps the stored one\n" +
 			"@applyentityaccess | @applyentityaccess(false)  -- DOCUMENT-level, before CREATE MICROFLOW/RULE\n" +
 			"@annotation(id: n1, text: 'a note', position: (x, y), size: (w, h))\n" +
 			"@annotation(id: n1)                   -- attaches THAT note to another activity\n" +
 			"@annotation(existing: 'note text')    -- ALTER fragments only: attaches the stored note\n" +
-			"                                      -- with that text (it must be the only one)\n\n" +
+			"                                      -- with that text (it must be the only one)\n" +
+			"@annotation(text: 'a note', link: start)  -- a line from the note to the start event\n" +
+			"@annotation(text: 'a note', link: n1)     -- a line from the note to the note `id: n1`\n" +
+			"@annotation(text: 'a note', position: (x, y), free: true)  -- a note on the canvas,\n" +
+			"                                      -- attached to nothing (`free: false`: attached)\n\n" +
 			"An @anchor never reaches the far end of its own outgoing flow: that end is\n" +
 			"the NEXT statement's `to:`. A straight vertical edge from A down to B is\n" +
 			"@anchor(from: bottom) on A and @anchor(to: top) on B; `to: top` on A alone\n" +
@@ -990,8 +1185,14 @@ func init() {
 			"outside it: @anchor(to:) on the handler's first statement is the side the\n" +
 			"error edge enters, @anchor(from:) and @curve shape the edge leaving a\n" +
 			"statement — for the last one, the edge that rejoins the main flow.\n\n" +
-			"@curve has no per-branch form: on a split it curves every outgoing edge, and\n" +
-			"@curve(true: …) is refused (MDL060). An @anchor parameter that is not a\n" +
+			"On an IF, the flat @curve curves both outcomes alike; @curve(true: (…),\n" +
+			"false: (…)) shapes each on its own, an outcome left out staying straight,\n" +
+			"and describe prints that form when the two differ; `true: (orthogonal)`\n" +
+			"takes the line style too. The flows out of the start event and out of a\n" +
+			"merge have no statement to annotate: they are drawn orthogonally when the\n" +
+			"flows around them are (ako/mxcli#3310). Only an IF takes the per-outcome\n" +
+			"form: on\n" +
+			"any other statement it is refused (MDL060). An @anchor parameter that is not a\n" +
 			"side mxcli knows is refused too (MDL092) rather than left on the default.\n\n" +
 			"An unrecognised @name is an error (MDL059): it would parse and do nothing,\n" +
 			"so a typo of @position would silently discard the layout. That covers\n" +
@@ -1012,7 +1213,17 @@ func init() {
 			"Mendix stores no waypoints — a flow's shape is two control vectors, each a\n" +
 			"pixel offset from its end of the line. (0, 0) at both ends is straight.\n" +
 			"@position on a split belongs to the SPLIT, so its end-if join has its own\n" +
-			"annotation. Container Size is still computed, not authorable.\n\n" +
+			"annotation.\n\n" +
+			"Inside a LOOP or WHILE body, @position is in the LOOP BOX's coordinates,\n" +
+			"from its top-left corner, not the canvas's: Mendix stores a body node that\n" +
+			"way, and describe prints it so. A box left without @size is sized to reach\n" +
+			"its body (the body's right and bottom edges plus 50px), so a body written in\n" +
+			"canvas coordinates under a loop at x = 1200 makes a box over 1200px wide\n" +
+			"that covers its neighbours (ako/mxcli#2564); check warns about such a body\n" +
+			"(MDL-LOOP01) and gives the shift. The first body activity sits\n" +
+			"at (210, height / 2). create or modify moves a body node to a changed\n" +
+			"@position and fits the box to the moved body, or to the @size it states;\n" +
+			"`mxcli layout flows` refits every box.\n\n" +
 			"WITHOUT @position the builder places everything. The main line runs left to\n" +
 			"right and wraps onto a new row past 2880px; the line joining two rows leaves\n" +
 			"the bottom of one and arrives on top of the next. A guard (if … return; end\n" +
@@ -1048,6 +1259,12 @@ func init() {
 			"is scoped to the flow being authored and is not stored in the model —\n" +
 			"DESCRIBE re-derives labels, and emits one only for a note that really is\n" +
 			"shared. Two notes with identical text and no id stay two notes.\n\n" +
+			"A line from a note to the START EVENT, or to ANOTHER NOTE, has no statement\n" +
+			"to sit on, so the note states it: `link: start`, or `link: n1` for the note\n" +
+			"declared `id: n1` anywhere in the flow (it may come further down). The note\n" +
+			"written with `link:` is the line's origin, as stored. Repeatable. An ALTER\n" +
+			"fragment has no start event, so `link: start` is refused there. DESCRIBE\n" +
+			"prints both, so they survive a round trip. (ako/mxcli#2670)\n\n" +
 			"An ALTER fragment is built alone, so it cannot see those labels; it names a\n" +
 			"note already stored in the flow by its text: @annotation(existing: '…'). The\n" +
 			"text must be the text of exactly one note of the flow (CRLF and LF line\n" +
@@ -1067,9 +1284,11 @@ func init() {
 			"    case-split: first-right-rest-columns\n" +
 			"    guard: true-right               # early return on the line\n" +
 			"    wrap: off                       # or max-row-width: <px>\n" +
-			"`mxcli layout config` shows the style in force. A flow drawn in a non-default\n" +
-			"style carries a `@mxcli-layout: …` line in its /** … */ documentation: keep\n" +
-			"it when copying a described flow, never write one by hand. (ako/mxcli#1832)",
+			"`mxcli layout config` shows the style in force. Nothing about the style is\n" +
+			"stored in the flow: DESCRIBE judges positions against the project style, and a\n" +
+			"flow drawn in another prints the @position lines that keep it. An\n" +
+			"`@mxcli-layout: …` documentation line from an older release is honoured once and\n" +
+			"removed on the next write; never write one. (ako/mxcli#1832, #2635)",
 		Example: "create microflow MyModule.ACT_Flow (\n  @position(145, 0)\n  $In: String\n)\nreturns String as $Out\nbegin\n" +
 			"  @start(145, 100)\n  @position(200, 100)\n  @anchor(from: bottom)\n" +
 			"  @curve(from: (40, -90), to: (-40, 90))\n  declare $Tmp String = $In;\n" +
@@ -1097,6 +1316,8 @@ func init() {
 			"<range> — Studio Pro's Range on the import activity:\n" +
 			"  ALL                          bind the whole result\n" +
 			"  FIRST                        bind ONE object (not a one-element list)\n" +
+			"  SINGLE                       Force single occurrence: range All, bound as\n" +
+			"                               ONE object even from a list-rooted mapping\n" +
 			"  LIMIT <expr> [OFFSET <expr>] a bounded list\n\n" +
 			"Omit it and the cardinality is inferred from the mapping's root shape.\n" +
 			"The range does not change WHAT the mapping returns: an object-rooted\n" +
@@ -1105,9 +1326,13 @@ func init() {
 			"an object-rooted mapping builds clean and throws at runtime — mxcli\n" +
 			"check refuses both as MDL-MAP04, and mxcli lint reports an activity\n" +
 			"already in the model that stores FIRST on such a mapping under the\n" +
-			"same ID. Drop the range on such a mapping.",
+			"same ID. Drop the range on such a mapping.\n" +
+			"With no range a list-rooted mapping binds a LIST; `check -p` reports a\n" +
+			"later `$Var/Attr` on it (CE0117 otherwise). DESCRIBE prints SINGLE for\n" +
+			"an activity saved in Studio Pro with Force single occurrence.",
 		Example: "$Pets  = import from mapping Shop.IMM_Pets($Json) all;\n" +
 			"$Pet   = import from mapping Shop.IMM_Pets($Json) first;\n" +
+			"$Event = import from mapping Shop.IMM_Events($Json) single;\n" +
 			"$Page  = import from mapping Shop.IMM_Pets($Json) limit 10 offset 5;\n" +
 			"import from mapping Shop.IMM_Embed($Json) (Parameter: $Collection, Commit: Yes);\n" +
 			"$Json2 = export to mapping Shop.EMM_Pet($Pet);",

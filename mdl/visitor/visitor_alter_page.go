@@ -12,6 +12,7 @@ import (
 
 	"github.com/mendixlabs/mxcli/mdl/ast"
 	"github.com/mendixlabs/mxcli/mdl/grammar/parser"
+	"github.com/mendixlabs/mxcli/mdl/types"
 )
 
 // exitAlterDocumentStatement handles the generic
@@ -165,6 +166,19 @@ func (b *Builder) buildAlterPageAssignment(ctx *parser.AlterPageAssignmentContex
 		}
 		return name, buildParamListV3(pl)
 	}
+	// Icon: a built-in widget's icon, read as CREATE PAGE reads it; `none`
+	// (or an empty name) removes it — a WidgetIcon of no kind
+	// (mendixlabs/mxcli#2231).
+	if ctx.ICON() != nil {
+		if ctx.NONE() != nil {
+			return "Icon", &ast.WidgetIcon{Kind: types.MenuIconNone}
+		}
+		icon := buildWidgetIconV3(ctx.WidgetIconV3())
+		if icon == nil || (icon.Kind != types.MenuIconGlyph && strings.TrimSpace(icon.Name) == "") {
+			return "Icon", &ast.WidgetIcon{Kind: types.MenuIconNone}
+		}
+		return "Icon", icon
+	}
 	// An expression-typed property takes the expression as written, from
 	// whichever value alternative matched (visitor_widget_expression.go).
 	if id := ctx.IdentifierOrKeyword(); id != nil && ctx.STRING_LITERAL() == nil {
@@ -212,6 +226,25 @@ func (b *Builder) buildAlterPageAssignment(ctx *parser.AlterPageAssignmentContex
 			return unquoteStringLit(sl), buildActionV3(acCtx)
 		}
 		return "Action", buildActionV3(acCtx)
+	}
+
+	// Visible: Attr in (v1, …) / Editable: Attr in (…) — "based on attribute
+	// value", read exactly as CREATE PAGE reads it, so the line DESCRIBE prints
+	// can be set on another widget (ako/mxcli#3011).
+	if ctx.IN() != nil && (ctx.VISIBLE() != nil || ctx.EDITABLE() != nil) {
+		vw := &ast.VisibleWhenV3{}
+		if refCtx := ctx.WidgetAttributeRefV3(); refCtx != nil {
+			vw.Attribute = buildWidgetAttributeRefV3(refCtx)
+		} else {
+			vw.Attribute = getQualifiedNameText(ctx.QualifiedName())
+		}
+		for _, v := range ctx.AllVisibleValueV3() {
+			vw.Values = append(vw.Values, unquoteIdentifier(v.GetText()))
+		}
+		if ctx.VISIBLE() != nil {
+			return "VisibleWhen", vw
+		}
+		return "EditableWhen", vw
 	}
 
 	// Visible = [expr] / Editable = [expr] — conditional visibility/editability.
@@ -368,6 +401,12 @@ func (b *Builder) buildAlterTarget(ctx parser.IAlterTargetContext) ast.WidgetRef
 		item := &ast.NavItemRef{List: identifierOrKeywordText(ids[0]), Ordinal: ref.Ordinal}
 		if sl := tc.STRING_LITERAL(); sl != nil {
 			item.Text = unquoteStringLit(sl)
+			if item.Text == "" {
+				// An empty text would leave the address as the bare list
+				// (mendixlabs/mxcli#2241).
+				b.addError(fmt.Errorf("alter target %s: an empty text addresses no item — address it by position, %s item@n, "+
+					"or by a widget it holds, %s item(name)", item.List+" item('')", item.List, item.List))
+			}
 		} else if len(ids) == 2 {
 			item.Widget = identifierOrKeywordText(ids[1])
 		}
@@ -401,6 +440,15 @@ func (b *Builder) buildAlterTarget(ctx parser.IAlterTargetContext) ast.WidgetRef
 		ref.Widget = identifierOrKeywordText(tc.IdentifierOrKeyword(0))
 		if sl := tc.STRING_LITERAL(); sl != nil {
 			ref.ColumnCaption = unquoteStringLit(sl)
+			if ref.ColumnCaption == "" {
+				// An empty caption left the address as the bare grid, so
+				// `drop grid1 column('')` dropped the whole grid
+				// (mendixlabs/mxcli#2241). A column with no caption is reached
+				// by its attribute or by its position.
+				b.addError(fmt.Errorf("alter target %s: an empty caption addresses no column — address the column "+
+					"by its attribute, %s column(Attr), or by its position, %s.colN (N counted from 1)",
+					ref.Widget+" column('')", ref.Widget, ref.Widget))
+			}
 		} else if ap := tc.AttributePathV3(); ap != nil {
 			ref.ColumnAttribute = buildAttributePathV3(ap)
 		}
@@ -408,6 +456,11 @@ func (b *Builder) buildAlterTarget(ctx parser.IAlterTargetContext) ast.WidgetRef
 	}
 	if sl := tc.STRING_LITERAL(); sl != nil {
 		ref.Caption = unquoteStringLit(sl)
+		if ref.Caption == "" {
+			// An empty content address would read as no target at all
+			// (mendixlabs/mxcli#2241).
+			b.addError(fmt.Errorf("alter target %s: an empty quoted address names no element", "''"))
+		}
 		return ref
 	}
 	ids := tc.AllIdentifierOrKeyword()

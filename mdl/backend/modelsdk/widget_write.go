@@ -349,8 +349,10 @@ func init() {
 	// FileManager (mendixlabs/mxcli#151): the InputWidget null slots it has on
 	// Mendix 10/11 — no AttributeRef, SourceVariable or native accessibility,
 	// since it binds no attribute and has no native counterpart. Property set
-	// from the Model SDK (mendixmodelsdk 4.116.0) and the version table; no
-	// Studio Pro-authored file manager was available to diff against.
+	// from the Model SDK (mendixmodelsdk 4.116.0) and the version table, and
+	// since confirmed key for key against Studio Pro-authored file managers in
+	// the Excel Importer module (ako/mxcli#1004,
+	// TestFileManagerToGen_MatchesStudioProReference).
 	codec.RegisterTypeDefaults("Forms$FileManager", codec.TypeDefaults{
 		NullFields: []string{
 			"ScreenReaderLabel", "LabelTemplate",
@@ -593,10 +595,10 @@ func widgetToGen(w pages.Widget) (element.Element, error) {
 	case *pages.TextBox:
 		g := genPg.NewTextBox()
 		applyWidgetBase(g, &x.BaseWidget)
-		g.SetAriaRequired(false)
-		g.SetAutoFocus(false)
-		g.SetAutocomplete(true)
-		g.SetAutocompletePurpose("On")
+		g.SetAriaRequired(x.AriaRequired) // ako/mxcli#2710
+		g.SetAutoFocus(x.AutoFocus)       // ako/mxcli#2519
+		g.SetAutocomplete(x.Autocomplete == nil || *x.Autocomplete)
+		g.SetAutocompletePurpose(orDefaultStr(x.AutocompletePurpose, "On"))
 		if ref := inputAttributeRefToGen(x.AttributePath, x.AttributeRefSteps); ref != nil {
 			g.SetAttributeRef(ref)
 		}
@@ -724,7 +726,7 @@ func widgetToGen(w pages.Widget) (element.Element, error) {
 	case *pages.TextArea:
 		g := genPg.NewTextArea()
 		applyWidgetBase(g, &x.BaseWidget)
-		g.SetAriaRequired(false)
+		g.SetAriaRequired(x.AriaRequired) // ako/mxcli#2710
 		g.SetAutoFocus(false)
 		if ref := inputAttributeRefToGen(x.AttributePath, x.AttributeRefSteps); ref != nil {
 			g.SetAttributeRef(ref)
@@ -772,7 +774,7 @@ func widgetToGen(w pages.Widget) (element.Element, error) {
 	case *pages.DatePicker:
 		g := genPg.NewDatePicker()
 		applyWidgetBase(g, &x.BaseWidget)
-		g.SetAriaRequired(false)
+		g.SetAriaRequired(x.AriaRequired) // ako/mxcli#2710
 		if ref := inputAttributeRefToGen(x.AttributePath, x.AttributeRefSteps); ref != nil {
 			g.SetAttributeRef(ref)
 		}
@@ -806,7 +808,7 @@ func widgetToGen(w pages.Widget) (element.Element, error) {
 	case *pages.RadioButtons:
 		g := genPg.NewRadioButtonGroup()
 		applyWidgetBase(g, &x.BaseWidget)
-		g.SetAriaRequired(false)
+		g.SetAriaRequired(x.AriaRequired) // ako/mxcli#2710
 		if ref := inputAttributeRefToGen(x.AttributePath, x.AttributeRefSteps); ref != nil {
 			g.SetAttributeRef(ref)
 		}
@@ -1102,6 +1104,9 @@ func widgetToGen(w pages.Widget) (element.Element, error) {
 
 	case *pages.DynamicImage:
 		return dynamicImageToGen(x)
+
+	case *pages.Table:
+		return tableToGen(x)
 
 	default:
 		return nil, fmt.Errorf("CreatePage: widget %T is not supported by either engine — "+
@@ -2133,12 +2138,22 @@ type parameterMappingTarget interface {
 // (widgetParam, widgetParamKind "" or "snippet"): Widget alone is CE0115 there
 // (ako/mxcli#2095), while a data view with no parameter behind it keeps Widget
 // alone, which passes.
-func bindParameterMappingValue(m parameterMappingTarget, variable, kind, expression, widgetParam, widgetParamKind string) {
+//
+// actionVariable is the key of one of the action variables the widget's action
+// offers (a Combo box's filterInput): Studio Pro stores it in SubKey beside the
+// widget, and the widget alone there is CE0115 (ako/mxcli#2923).
+func bindParameterMappingValue(m parameterMappingTarget, variable, kind, expression, widgetParam, widgetParamKind, actionVariable string) {
 	if variable != "" && kind != "" {
 		name := strings.TrimPrefix(variable, "$")
 		switch kind {
 		case "widget":
-			m.SetVariable(pageVariableToGen(name, widgetParam, widgetParamKind))
+			pv := pageVariableToGen(name, widgetParam, widgetParamKind)
+			if actionVariable != "" {
+				if gpv, ok := pv.(*genPg.PageVariable); ok {
+					gpv.SetSubKey(actionVariable)
+				}
+			}
+			m.SetVariable(pv)
 		case "parameter":
 			// sourceVariableToGen spells the page-parameter slot as the empty kind.
 			m.SetVariable(sourceVariableToGen(name, ""))
@@ -2176,8 +2191,8 @@ func microflowSettingsToGen(microflowName string, mappings []*pages.MicroflowPar
 	s.SetFormValidations(orDefaultStr(settings.FormValidations, "All"))
 	s.SetMicroflowQualifiedName(microflowName)
 	s.SetProgressBar(progressBarOrNone(settings.ProgressBar))
-	if settings.ProgressMessage != nil {
-		s.SetProgressMessage(textToGen(settings.ProgressMessage))
+	if msg := progressMessageFor(settings.ProgressBar, settings.ProgressMessage); msg != nil {
+		s.SetProgressMessage(textToGen(msg))
 	}
 	if settings.Confirmation != nil {
 		s.SetConfirmationInfo(confirmationInfoToGen(settings.Confirmation))
@@ -2187,7 +2202,7 @@ func microflowSettingsToGen(microflowName string, mappings []*pages.MicroflowPar
 		assignID(gm)
 		// Parameter is a BY_NAME reference: <MicroflowQName>.<ParameterName>.
 		gm.SetParameterQualifiedName(microflowName + "." + pm.ParameterName)
-		bindParameterMappingValue(gm, pm.Variable, pm.VariableKind, pm.Expression, pm.WidgetParameter, pm.WidgetParameterKind)
+		bindParameterMappingValue(gm, pm.Variable, pm.VariableKind, pm.Expression, pm.WidgetParameter, pm.WidgetParameterKind, pm.ActionVariable)
 		s.AddParameterMappings(gm)
 	}
 	for _, om := range outputs {
@@ -2527,8 +2542,8 @@ func clientActionToGen(a pages.ClientAction) (element.Element, error) {
 		g.SetDisabledDuringExecution(actionDisabledDuringExecution(x.ActionExecution))
 		g.SetNanoflowQualifiedName(x.NanoflowName)
 		g.SetProgressBar(progressBarOrNone(x.ProgressBar))
-		if x.ProgressMessage != nil {
-			g.SetProgressMessage(textToGen(x.ProgressMessage))
+		if msg := progressMessageFor(x.ProgressBar, x.ProgressMessage); msg != nil {
+			g.SetProgressMessage(textToGen(msg))
 		}
 		if x.Confirmation != nil {
 			g.SetConfirmationInfo(confirmationInfoToGen(x.Confirmation))
@@ -2538,7 +2553,7 @@ func clientActionToGen(a pages.ClientAction) (element.Element, error) {
 			assignID(m)
 			// Parameter is a BY_NAME reference: Nanoflow.ParamName.
 			m.SetParameterQualifiedName(x.NanoflowName + "." + pm.ParameterName)
-			bindParameterMappingValue(m, pm.Variable, pm.VariableKind, pm.Expression, pm.WidgetParameter, pm.WidgetParameterKind)
+			bindParameterMappingValue(m, pm.Variable, pm.VariableKind, pm.Expression, pm.WidgetParameter, pm.WidgetParameterKind, pm.ActionVariable)
 			g.AddParameterMappings(m)
 		}
 		for _, om := range x.OutputMappings {
@@ -2655,4 +2670,19 @@ func orDefaultFileManagerType(t pages.FileManagerType) pages.FileManagerType {
 		return pages.FileManagerTypeBoth
 	}
 	return t
+}
+
+// progressMessageFor is the ProgressMessage a flow call stores: the one given,
+// else, with a progress bar set, an empty Texts$Text — never null. Studio Pro
+// stores a Text whenever a progress bar is set (33 of 33 on a real 10.24
+// project) and null only for None; a null beside Blocking crashed its page
+// export in MicroflowSettings.WriteProperties (ako/mxcli#2448).
+func progressMessageFor(bar string, msg *model.Text) *model.Text {
+	if msg != nil {
+		return msg
+	}
+	if progressBarOrNone(bar) != "None" {
+		return &model.Text{}
+	}
+	return nil
 }

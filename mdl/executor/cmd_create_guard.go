@@ -151,6 +151,8 @@ func createGuardTargetOf(stmt ast.Statement) (createGuardTarget, bool) {
 		return doc("microflow", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListMicroflows() })
 	case *ast.CreateNanoflowStmt:
 		return doc("nanoflow", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListNanoflows() })
+	case *ast.CreateTestflowStmt:
+		return doc("testflow", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListTestflows() })
 	case *ast.CreateRuleStmt:
 		return doc("rule", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListRules() })
 	case *ast.CreateJavaActionStmt:
@@ -163,6 +165,10 @@ func createGuardTargetOf(stmt ast.Statement) (createGuardTarget, bool) {
 		return doc("snippet", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListSnippets() })
 	case *ast.CreateLayoutStmt:
 		return doc("layout", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListLayouts() })
+	case *ast.CreateBuildingBlockStmt:
+		return doc("building block", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListBuildingBlocks() })
+	case *ast.CreatePageTemplateStmt:
+		return doc("page template", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListPageTemplates() })
 	case *ast.CreateEnumerationStmt:
 		return doc("enumeration", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListEnumerations() })
 	case *ast.CreateConstantStmt:
@@ -179,6 +185,10 @@ func createGuardTargetOf(stmt ast.Statement) (createGuardTarget, bool) {
 		return doc("odata service", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListPublishedODataServices() })
 	case *ast.CreateBusinessEventServiceStmt:
 		return doc("business event service", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListBusinessEventServices() })
+	case *ast.CreateChangeDataCaptureServiceStmt:
+		return doc("change data capture service", s.Name, func(ctx *ExecContext) (any, error) {
+			return ctx.Backend.ListChangeDataCaptureServices()
+		})
 	case *ast.CreateWorkflowStmt:
 		return doc("workflow", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListWorkflows() })
 	case *ast.CreateImageCollectionStmt:
@@ -189,6 +199,8 @@ func createGuardTargetOf(stmt ast.Statement) (createGuardTarget, bool) {
 		return doc("scheduled event", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListScheduledEvents() })
 	case *ast.CreateRegularExpressionStmt:
 		return doc("regular expression", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListRegularExpressions() })
+	case *ast.CreateAuthenticationStmt:
+		return doc("authentication", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListAuthentications() })
 	case *ast.CreateJsonStructureStmt:
 		return doc("json structure", s.Name, func(ctx *ExecContext) (any, error) { return ctx.Backend.ListJsonStructures() })
 	case *ast.CreateMessageDefinitionCollectionStmt:

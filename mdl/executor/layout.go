@@ -313,7 +313,7 @@ func (m *layoutMeasurer) measureEnumSplitStatement(s *ast.EnumSplitStmt) Bounds 
 	var branchHeights []int
 	for _, c := range s.Cases {
 		bounds := m.measureBranch(c.Body)
-		maxBranchWidth = max(maxBranchWidth, bounds.Width)
+		maxBranchWidth = max(maxBranchWidth, bounds.Width+caseGroupShift(len(c.Values)))
 		branchHeights = append(branchHeights, max(bounds.Height, ActivityHeight))
 	}
 	if len(s.ElseBody) > 0 {
@@ -388,27 +388,29 @@ func (m *layoutMeasurer) measureIfStatement(s *ast.IfStmt) Bounds {
 // centre, as if that were its left edge, and came out 45px short: the merge of an
 // enclosing IF stood inside the activity after it (ako/mxcli#1773).
 func (m *layoutMeasurer) measureIf(s *ast.IfStmt, atTail bool) Bounds {
+	s = withColumnElse(m.layoutStyle(), s)
 	// Measure THEN branch
 	thenBounds := m.measureBranch(s.ThenBody)
 
-	// Measure ELSE branch
-	elseBounds := m.measureBranch(s.ElseBody)
-
-	// Width: split + max(then, else) + merge + spacing
-	branchWidth := max(thenBounds.Width, elseBounds.Width)
-	// If branches are empty, we still need some width for the flow lines
-	if branchWidth == 0 {
-		branchWidth = HorizontalSpacing / 2
-	}
-
+	// The ELSE body is measured ONCE: as a column when the style stacks it
+	// under the split, else as a branch. Measuring it both ways — the branch
+	// result was replaced by the column's — repeated in every nested IF, so a
+	// chain of N decisions cost 2^N and a 58-deep one never finished
+	// (ako/mxcli#2704).
 	elseColumn := m.layoutStyle().IfElse == IfElseColumn && ifHasElse(s)
-	var column Bounds
+	var elseBounds, column Bounds
+	var branchWidth int
 	if elseColumn {
 		column = m.measureColumn(s.ElseBody)
 		branchWidth = elseColumnBranchWidth(thenBounds, column)
-		if branchWidth == 0 {
-			branchWidth = HorizontalSpacing / 2
-		}
+	} else {
+		elseBounds = m.measureBranch(s.ElseBody)
+		// Width: split + max(then, else) + merge + spacing
+		branchWidth = max(thenBounds.Width, elseBounds.Width)
+	}
+	// If branches are empty, we still need some width for the flow lines
+	if branchWidth == 0 {
+		branchWidth = HorizontalSpacing / 2
 	}
 
 	// addIfStatement centres the merge at splitX + SplitWidth +
@@ -432,16 +434,20 @@ func (m *layoutMeasurer) measureIf(s *ast.IfStmt, atTail bool) Bounds {
 		// what reaches below it (see measureGuardTrueRight).
 		totalHeight = 2 * (max(thenBounds.Height, ActivityHeight)/2 + BranchGap + max(column.Height, ActivityHeight))
 	} else if len(s.ElseBody) > 0 {
-		// IF WITH ELSE: TRUE path horizontal (main line), FALSE path below
-		// Height = THEN branch height + gap + ELSE branch height
+		// IF WITH ELSE: TRUE path on the line, FALSE path below it. Reported,
+		// like the column, as twice what reaches below the line. It was the
+		// sum of the two heights, as if they were centred on the line; but the
+		// ELSE hangs wholly below it, so an enclosing IF put its own ELSE that
+		// much too high, and with two levels of nesting onto the inner ELSE's
+		// activities (ako/mxcli#2796).
 		thenHeight := max(thenBounds.Height, ActivityHeight)
 		elseHeight := max(elseBounds.Height, ActivityHeight)
-		totalHeight = thenHeight + BranchGap + elseHeight
+		totalHeight = 2 * (thenHeight/2 + BranchGap + elseHeight)
 	} else {
-		// IF WITHOUT ELSE: FALSE path horizontal (main line), TRUE path below
-		// Height = main activity height + gap + THEN branch height
+		// IF WITHOUT ELSE: FALSE path on the line, TRUE path below it; twice
+		// what reaches below the line, for the same reason.
 		thenHeight := max(thenBounds.Height, ActivityHeight)
-		totalHeight = ActivityHeight + BranchGap + thenHeight
+		totalHeight = 2 * (ActivityHeight/2 + BranchGap + thenHeight)
 	}
 
 	return Bounds{Width: totalWidth, Height: totalHeight}

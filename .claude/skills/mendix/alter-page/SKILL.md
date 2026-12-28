@@ -181,8 +181,7 @@ set (Action: call microflow Module.ACT_Other) on btnSave
 set (Action: SAVE CHANGES CLOSE PAGE) on btnSave
 set (Action: SHOW PAGE Module.DetailPage) on btnEdit
 
--- Retarget ONE named action slot of a pluggable widget, by the widget's own
--- property key (the same key `create page` takes: `createFileAction: …`).
+-- ONE named action slot of a pluggable widget, by its property key (as `create page` takes it):
 set ('createFileAction': call microflow Module.ACT_CreateFile) on fileUploader1
 set ('onSelectionChange': show page Module.Detail) on dgOrders
 
@@ -214,11 +213,14 @@ so a silent write would build cleanly and then fail to open.
 |----------|-------------|------------|---------|
 | `Action` (alias `onClick`) | Widgets with an on-click action: ACTIONBUTTON, LINKBUTTON, CONTAINER, LISTVIEW, STATICIMAGE, DYNAMICIMAGE — and a pluggable widget's click slot (GALLERY / DATAGRID row click). A gallery row click on a single-click selection is refused under `mdl 1;` (MDL-WIDGET36): add `onClickTrigger: 'double'` to the SET, or `replace` the gallery with `Selection: None` | Any `create page` action expression | `set (Action: call microflow M.ACT_Go) on card1` |
 | `'<slotKey>'` | Pluggable widgets — any **action-typed** property (File Uploader `createFileAction`, DataGrid 2 `onSelectionChange`, …) | Any `create page` action expression | `set ('createFileAction': call microflow M.ACT_Create) on fileUploader1` — refused, naming the widget's action slots, if the key is not action-typed |
+| `OnChange`, `OnEnter`, `OnLeave`, `OnEnterKeyPress` | Built-in inputs: TEXTBOX, TEXTAREA, DATEPICKER, DROPDOWN, CHECKBOX, RADIOBUTTONS (`OnEnterKeyPress`: TEXTBOX only). The stored names (`OnChangeAction`, …) work too | Any `create page` action expression | `set (OnChange: call microflow M.OCH_Amount(Entry = $currentObject)) on txtAmount` — refused, naming the widget's event actions, if it has no such event |
 | `caption` | ACTIONBUTTON, LINKBUTTON | String | `set (caption: 'Submit') on btnSave` |
 | `content` | DYNAMICTEXT | String | `set (content: 'New Heading') on txtTitle` |
 | `RenderMode` | DYNAMICTEXT | Text, Paragraph, H1–H6 (any case; another value is refused, naming the set) | `set (RenderMode: H2) on txtTitle` |
 | `label` | TEXTBOX, TEXTAREA, DATEPICKER, COMBOBOX, CHECKBOX, RADIOBUTTONS | String | `set (label: 'full Name') on txtName` |
 | `buttonstyle` | ACTIONBUTTON, LINKBUTTON | Primary, Default, Success, Danger, Warning, Info | `set (buttonstyle: danger) on btnDelete` |
+| `Icon` | ACTIONBUTTON, LINKBUTTON and other built-in widgets that store an icon | Any `create page` icon form, or `none` to remove it | `set (Icon: 'Atlas_Core.Atlas_Filled.pencil') on btnEdit`, `set (Icon: image M.Images.logo)`, `set (Icon: glyph 57377)`, `set (Icon: none) on btnCancel` |
+| `FormOrientation`, `LabelWidth` | DATAVIEW | Horizontal \| Vertical; integer 0..12 (0 = Vertical) | `set (FormOrientation: Vertical) on dv1`, `set (LabelWidth: 4) on dv1` — Horizontal keeps a width already set, else 3 |
 | `class` | Any widget | CSS class string | `set (class: 'card mx-2') on container1` |
 | `style` | Any widget (see warning below) | Inline CSS string | `set (style: 'padding: 16px;') on container1` |
 | `editable` | Input widgets | String | `set (editable: 'Never') on txtReadOnly` |
@@ -227,11 +229,9 @@ so a silent write would build cleanly and then fail to open.
 | `Title` | Page-level only (case-sensitive) | String | `set (Title: 'Edit Customer')` |
 | `Documentation` | Page-level only (case-sensitive) | String (`''` clears) | `set (Documentation: 'Coordinator triage step.')` |
 | `layout` | Page-level only | Qualified name | `set layout = Atlas_Core.Atlas_Default` |
-| `PopupWidth` | Page-level only (case-sensitive) | Integer ≥ 0 (pixels; 0 = auto-size) | `set (PopupWidth: 800)` |
-| `PopupHeight` | Page-level only (case-sensitive) | Integer ≥ 0 (pixels; 0 = auto-size) | `set (PopupHeight: 480)` |
+| `PopupWidth`, `PopupHeight` | Page-level only (case-sensitive) | Integer ≥ 0 (pixels; 0 = auto-size) | `set (PopupWidth: 800, PopupHeight: 480)` |
 | `PopupResizable` | Page-level only (case-sensitive) | Boolean | `set (PopupResizable: true)` |
-| `Class` | Page-level (case-sensitive, no ON) | CSS class string | `set (Class: 'container-fluid bg-light')` |
-| `Style` | Page-level (case-sensitive, no ON) | Inline CSS string | `set (Style: 'min-height: 100vh')` |
+| `Class`, `Style` | Page-level (case-sensitive, no ON) | CSS class / inline CSS string | `set (Class: 'container-fluid bg-light', Style: 'min-height: 100vh')` |
 | `Visible` (conditional) | Any widget | expression | `set (Visible: $currentObject/Name != '') on ctnDetails` |
 | `Editable` (conditional) | Input widgets | expression | `set (Editable: $currentObject/Active) on txtName` |
 | `'quotedProp'` | Pluggable widgets | String, Boolean, Number | `set ('showLabel': false) on cbStatus` |
@@ -451,7 +451,7 @@ alter page MyModule.Order_Edit {
 Adds a `Forms$PageParameter` (or `Forms$SnippetParameter`) to the stored document and touches nothing else — reach for it instead of `create or replace page`, which rebuilds every widget and loses whatever `describe` does not round-trip. Same declaration as `Params:` on CREATE.
 
 - **A page with a `Url` needs a `{Name}` segment per parameter** (CE5601). Set it in the same statement — `set (Url: 'orders/{Customer}/{Order}');` — or exec refuses and prints the URL to use.
-- **A snippet parameter must be an entity** (MDL087 / CE0046).
+- **A snippet parameter is an entity, or a primitive from Mendix 11.17** — below 11.17 a primitive is CE0046 and refused (MDL-VERSION01).
 - **Callers are not updated.** Every page that opens this page (or places this snippet) must now pass the parameter; `mxcli docker check` names the ones that do not.
 
 ### DROP Parameters - Remove a Parameter

@@ -86,6 +86,11 @@ var moduleDocKindsAfterDomainModel = []moduleDocKind{
 		l, err := ctx.Backend.ListRegularExpressions()
 		return docs(l, err, func(x *model.RegularExpression) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
 	}},
+	// Reads constants, which describe module prints before its documents.
+	{ast.DescribeAuthentication, func(ctx *ExecContext) ([]moduleDoc, error) {
+		l, err := ctx.Backend.ListAuthentications()
+		return docs(l, err, func(x *model.Authentication) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
+	}},
 	{ast.DescribeImageCollection, func(ctx *ExecContext) ([]moduleDoc, error) {
 		l, err := ctx.Backend.ListImageCollections()
 		return docs(l, err, func(x *types.ImageCollection) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
@@ -134,6 +139,14 @@ var moduleDocKindsAfterDomainModel = []moduleDocKind{
 		l, err := ctx.Backend.ListBusinessEventServices()
 		return docs(l, err, func(x *model.BusinessEventService) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
 	}},
+	// A change data capture service names entities and their members, so it
+	// follows the domain model like the other publishers.
+	{ast.DescribeChangeDataCaptureService, func(ctx *ExecContext) ([]moduleDoc, error) {
+		l, err := ctx.Backend.ListChangeDataCaptureServices()
+		return docs(l, err, func(x *model.ChangeDataCaptureService) moduleDoc {
+			return moduleDoc{x.ID, x.ContainerID, x.Name}
+		})
+	}},
 	{ast.DescribeDataTransformer, func(ctx *ExecContext) ([]moduleDoc, error) {
 		l, err := ctx.Backend.ListDataTransformers()
 		return docs(l, err, func(x *model.DataTransformer) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
@@ -159,6 +172,10 @@ var moduleDocKindsAfterDomainModel = []moduleDocKind{
 		l, err := ctx.Backend.ListRules()
 		return docs(l, err, func(x *microflows.Rule) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
 	}},
+	{ast.DescribeTestflow, func(ctx *ExecContext) ([]moduleDoc, error) {
+		l, err := ctx.Backend.ListTestflows()
+		return docs(l, err, func(x *microflows.Testflow) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
+	}},
 	{ast.DescribeMicroflow, func(ctx *ExecContext) ([]moduleDoc, error) {
 		l, err := ctx.Backend.ListMicroflows()
 		return docs(l, err, func(x *microflows.Microflow) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
@@ -181,6 +198,10 @@ var moduleDocKindsAfterDomainModel = []moduleDocKind{
 	{ast.DescribeBuildingBlock, func(ctx *ExecContext) ([]moduleDoc, error) {
 		l, err := ctx.Backend.ListBuildingBlocks()
 		return docs(l, err, func(x *pages.BuildingBlock) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
+	}},
+	{ast.DescribePageTemplate, func(ctx *ExecContext) ([]moduleDoc, error) {
+		l, err := ctx.Backend.ListPageTemplates()
+		return docs(l, err, func(x *pages.PageTemplate) moduleDoc { return moduleDoc{x.ID, x.ContainerID, x.Name} })
 	}},
 	{ast.DescribePage, func(ctx *ExecContext) ([]moduleDoc, error) {
 		l, err := ctx.Backend.ListPages()
@@ -279,12 +300,12 @@ func (r *moduleDescribeRun) emitKinds(kinds []moduleDocKind) {
 }
 
 // readOnlyDescribeKinds are the document types whose describe is a report
-// (a widget tree, an icon table) rather than a statement MDL can execute —
-// building blocks and icon collections cannot be created from MDL. In a module
-// dump their report is emitted commented out, so the document is accounted for
-// and the dump still parses as a script.
+// (an icon table) rather than a statement MDL can execute — icon collections
+// cannot be created from MDL. In a module dump their report is emitted
+// commented out, so the document is accounted for and the dump still parses as
+// a script. Building blocks and page templates left this list when they
+// became creatable (ako/mxcli#2579).
 var readOnlyDescribeKinds = map[ast.DescribeObjectType]bool{
-	ast.DescribeBuildingBlock:  true,
 	ast.DescribeIconCollection: true,
 }
 

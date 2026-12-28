@@ -129,7 +129,21 @@ func bsonInt(v any) int {
 	return 0
 }
 
+// parseRawWidget parses one stored widget. The tab index is read here, once,
+// rather than in each type's branch: every Forms$ widget stores it, and a branch
+// that forgot it made describe drop a `TabIndex:` exec had written
+// (ako/mxcli#3168). Only when the parse yields the widget itself — a branch
+// that flattens a widget into its children has no element to carry it.
 func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...string) []rawWidget {
+	out := parseRawWidgetBody(ctx, w, parentEntityContext...)
+	typeName, _ := w["$Type"].(string)
+	if len(out) == 1 && out[0].Type == typeName && strings.HasPrefix(typeName, "Forms$") {
+		out[0].TabIndex = bsonInt(w["TabIndex"])
+	}
+	return out
+}
+
+func parseRawWidgetBody(ctx *ExecContext, w map[string]any, parentEntityContext ...string) []rawWidget {
 	inheritedCtx := ""
 	if len(parentEntityContext) > 0 {
 		inheritedCtx = parentEntityContext[0]
@@ -449,6 +463,13 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 		widget.ReadOnlyStyle = extractReadOnlyStyle(ctx, w) // ako/mxcli#977
 		widget.IsPassword, _ = w["IsPasswordBox"].(bool)
 		widget.KeyboardType, _ = w["KeyboardType"].(string)
+		widget.AutoFocus, _ = w["AutoFocus"].(bool) // ako/mxcli#2519
+		// ako/mxcli#2710
+		widget.AriaRequired, _ = w["AriaRequired"].(bool)
+		widget.AutocompletePurpose, _ = w["AutocompletePurpose"].(string)
+		if b, ok := w["Autocomplete"].(bool); ok {
+			widget.Autocomplete = &b
+		}
 		widget.ValidationExpression, widget.ValidationMessage = extractWidgetValidation(ctx, w)
 		widget.SubmitBehaviour, widget.SubmitOnInputDelay = extractSubmitBehaviour(w)
 		widget.OnChange = extractOnChangeAction(ctx, w)
@@ -467,6 +488,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 		widget.Placeholder = extractPlaceholderText(ctx, w)
 		widget.Editable = extractEditable(ctx, w)
 		widget.ReadOnlyStyle = extractReadOnlyStyle(ctx, w) // ako/mxcli#977
+		widget.AriaRequired, _ = w["AriaRequired"].(bool)   // ako/mxcli#2710
 		widget.SubmitBehaviour, widget.SubmitOnInputDelay = extractSubmitBehaviour(w)
 		widget.OnChange = extractOnChangeAction(ctx, w)
 		widget.OnEnter, widget.OnLeave = extractFocusEventActions(ctx, w)
@@ -492,6 +514,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 		widget.Content = extractInputAttribute(ctx, w)
 		widget.Editable = extractEditable(ctx, w)
 		widget.ReadOnlyStyle = extractReadOnlyStyle(ctx, w) // ako/mxcli#977
+		widget.AriaRequired, _ = w["AriaRequired"].(bool)   // ako/mxcli#2710
 		widget.OnChange = extractOnChangeAction(ctx, w)
 		widget.OnEnter, widget.OnLeave = extractFocusEventActions(ctx, w)
 		widget.Formatting = describeInputFormatting(ctx, "datepicker", w)
@@ -506,6 +529,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 		widget.Content = extractInputAttribute(ctx, w)
 		widget.Editable = extractEditable(ctx, w)
 		widget.ReadOnlyStyle = extractReadOnlyStyle(ctx, w) // ako/mxcli#977
+		widget.AriaRequired, _ = w["AriaRequired"].(bool)   // ako/mxcli#2710
 		widget.OnChange = extractOnChangeAction(ctx, w)
 		widget.OnEnter, widget.OnLeave = extractFocusEventActions(ctx, w)
 		return []rawWidget{widget}
@@ -539,6 +563,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 			widget.DataSource = extractComboBoxDataSource(ctx, w)
 			if widget.DataSource != nil {
 				widget.Content = associationRefForContext(extractCustomWidgetPropertyAssociationQN(ctx, w, "attributeAssociation"), inheritedCtx)
+				widget.ContentIsAssociation = true
 				// The association starts at a page or snippet parameter:
 				// `$Param.Module.Assoc`, qualified, since no entity is in scope
 				// to shorten it against.
@@ -582,6 +607,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 			extractCustomWidgetPropertyString(ctx, w, "baseType") == "ref" {
 			widget.DataSource = extractCustomWidgetPropertyDataSource(ctx, w, "refOptions")
 			widget.Content = associationRefForContext(extractCustomWidgetPropertyAssociationQN(ctx, w, "refEntity"), inheritedCtx)
+			widget.ContentIsAssociation = true
 			widget.CaptionAttribute = extractCustomWidgetPropertyAttributeRef(ctx, w, "refCaption")
 		}
 		// For DataGrid2, also extract datasource, columns, CONTROLBAR widgets, paging, and selection
@@ -713,7 +739,7 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 				// The custom content of the mode described, as the block that
 				// writes it, its widgets bound to the option entity
 				// (ako/mxcli#1744); content of any other slot is still named.
-				widget.ChildSlots = comboBoxCustomContent(ctx, w, comboBoxDescribedMode(&widget, database), ownEntity)
+				widget.ChildSlots = comboBoxCustomContent(ctx, w, comboBoxDescribedMode(&widget, database), ownEntity, inheritedCtx)
 				widget.HiddenContent = withoutDescribedContent(comboBoxHiddenContent(w), widget.ChildSlots)
 			}
 		}
@@ -962,12 +988,100 @@ func parseRawWidget(ctx *ExecContext, w map[string]any, parentEntityContext ...s
 
 	case "Forms$Table":
 		widget.TableCells = parseTableCells(w)
+		widget.Table = parseTable(ctx, w, inheritedCtx)
 		return []rawWidget{widget}
 
 	default:
 		// For unknown types, just note them
 		return []rawWidget{widget}
 	}
+}
+
+// parseTable reads a classic table as describe prints it back (ako/mxcli#2622).
+// It returns nil unless placing the stored cells in row-major order, the way
+// buildTableV3 places written ones, puts every cell exactly where it is stored
+// and covers the grid once — Studio Pro's shape (33 of 33 measured tables). A
+// table that is not is left to the commented listing, rather than printed as
+// MDL that would rebuild a different grid.
+func parseTable(ctx *ExecContext, w map[string]any, entityContext string) *rawTable {
+	tbl := &rawTable{WidthUnit: extractString(w["WidthUnit"])}
+	for _, c := range getBsonArrayElements(w["ColumnWidths"]) {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			return nil
+		}
+		tbl.ColumnWidths = append(tbl.ColumnWidths, int(bsonInt(cm["Value"])))
+	}
+	columns := len(tbl.ColumnWidths)
+	for _, r := range getBsonArrayElements(w["Rows"]) {
+		rm, ok := r.(map[string]any)
+		if !ok {
+			return nil
+		}
+		var row rawTableRow
+		extractAppearance(&row.Appearance, rm)
+		extractConditionalSettings(ctx, &row.Appearance, rm)
+		tbl.Rows = append(tbl.Rows, row)
+	}
+	if columns == 0 || len(tbl.Rows) == 0 {
+		return nil
+	}
+	covered := make([][]bool, len(tbl.Rows))
+	for i := range covered {
+		covered[i] = make([]bool, columns)
+	}
+	next := make([]int, len(tbl.Rows)) // the builder's column cursor per row
+	lastRow := 0
+	for _, c := range getBsonArrayElements(w["Cells"]) {
+		cm, ok := c.(map[string]any)
+		if !ok {
+			return nil
+		}
+		row, col := int(bsonInt(cm["TopRowIndex"])), int(bsonInt(cm["LeftColumnIndex"]))
+		rows, cols := int(bsonInt(cm["Height"])), int(bsonInt(cm["Width"]))
+		if row < lastRow || row >= len(tbl.Rows) || rows < 1 || cols < 1 ||
+			row+rows > len(tbl.Rows) || col+cols > columns {
+			return nil
+		}
+		lastRow = row
+		for next[row] < columns && covered[row][next[row]] {
+			next[row]++
+		}
+		if next[row] != col {
+			return nil
+		}
+		for dr := 0; dr < rows; dr++ {
+			for dc := 0; dc < cols; dc++ {
+				if covered[row+dr][col+dc] {
+					return nil
+				}
+				covered[row+dr][col+dc] = true
+			}
+		}
+		next[row] = col + cols
+		cell := rawTableCellMDL{Row: row + 1, Column: col + 1, RowSpan: rows, ColSpan: cols}
+		cell.IsHeader, _ = cm["IsHeader"].(bool)
+		extractAppearance(&cell.Appearance, cm)
+		for _, cw := range getBsonArrayElements(cm["Widgets"]) {
+			if m, ok := cw.(map[string]any); ok {
+				cell.Widgets = append(cell.Widgets, parseRawWidget(ctx, m, entityContext)...)
+			}
+		}
+		tbl.Rows[row].Cells = append(tbl.Rows[row].Cells, cell)
+	}
+	for r := range covered {
+		for _, ok := range covered[r] {
+			if !ok {
+				return nil
+			}
+		}
+		if len(tbl.Rows[r].Cells) == 0 {
+			// A row wholly covered by spans from above has no cell to write
+			// it with; MDL cannot say it.
+			return nil
+		}
+	}
+	return tbl
 }
 
 // parseTableCells reads a legacy table's cells in stored order. A cell's
@@ -1472,13 +1586,22 @@ func extractSnippetCallParams(w map[string]any) string {
 // An input bound directly to a page variable stores no AttributeRef and names
 // the variable in SourceVariable.LocalVariable; it prints as `$ShowAll`, the
 // spelling the builder takes. describe used to print it unbound, so a round
-// trip silently cut the binding (mendixlabs/mxcli#1235).
+// trip silently cut the binding (mendixlabs/mxcli#1235). A primitive page or
+// snippet parameter, the same, as `$Label`.
 func extractInputAttribute(ctx *ExecContext, w map[string]any) string {
 	sv, _ := w["SourceVariable"].(map[string]any)
 	widget := extractString(sv["Widget"])
 	attrRef, _ := w["AttributeRef"].(map[string]any)
 	if local := extractString(sv["LocalVariable"]); local != "" && widget == "" && attrRef == nil {
 		return "$" + local
+	}
+	// The same for a primitive parameter: Studio Pro names a page's in
+	// SourceVariable.PageParameter and a snippet's (11.17+) in
+	// SnippetParameter, with no AttributeRef (ako/TestApp
+	// Snippet.SnippetPrimitiveParameter). Printed unbound, describe → exec
+	// wrote an input that edits nothing.
+	if param := parameterSourceName(w["SourceVariable"]); param != "" && attrRef == nil {
+		return "$" + param
 	}
 	// Read straight from a page or snippet parameter — a widget outside every
 	// data container (TestApp Snip_WorkflowUserTaskView_Details): `$Param.Attr`.

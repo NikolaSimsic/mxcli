@@ -105,7 +105,20 @@ const defaultSlotContainer = "template"
 //	    into it). Timeline went from 2 to 6 of 6 rules, so its hidden
 //	    enumerations are refused with MDL-WIDGET10 rather than reaching mx check
 //	    as CE0463 (ako/mxcli#1762). Bump forces existing projects to regenerate.
-const WidgetDefGeneratorVersion = 20
+//	21 — a widget whose derived name is a built-in keyword gets a name of its
+//	    own (List View Controls' DropDownFilter, ako/mxcli#2707). Bump forces
+//	    existing projects to regenerate, which removes the file under the
+//	    taken keyword.
+//	22 — a top-level `image` property gets a mapping, by its own key (the
+//	    native Image's `imageObject`, also `Image:`); before, it was
+//	    known-but-unmapped and its value landed in PrimitiveValue, which mx
+//	    reads as no image (ako/mxcli#2921). Bump forces existing projects to
+//	    regenerate.
+//	23 — a top-level `file` property gets a mapping (the Document Viewer's
+//	    `file`, bound as `file: $currentObject`); before, it was
+//	    known-but-unmapped, nothing was stored and mx failed CE0642
+//	    (ako/mxcli#3106). Bump forces existing projects to regenerate.
+const WidgetDefGeneratorVersion = 23
 
 // WidgetDefinition describes how to construct a pluggable widget from MDL syntax.
 // Loaded from embedded JSON definition files (*.def.json).
@@ -265,11 +278,14 @@ type ItemSlotMapping struct {
 type BuildContext struct {
 	AttributePath  string
 	AttributePaths []string // For operations that process multiple attributes
-	AssocPath      string
-	EntityName     string
-	PrimitiveVal   string
-	DataSource     pages.DataSource
-	Action         pages.ClientAction // Domain-typed client action
+	// AttributePathSteps runs parallel to AttributePaths: the association hops
+	// of each, nil for an own-entity attribute (ako/mxcli#2234).
+	AttributePathSteps [][]pages.AttributeRefStep
+	AssocPath          string
+	EntityName         string
+	PrimitiveVal       string
+	DataSource         pages.DataSource
+	Action             pages.ClientAction // Domain-typed client action
 	// ClientParams carries the `contentparams:` bindings for a `{1}`-style
 	// template, resolved while the AST widget is still in hand. applyOperation
 	// does not receive the AST, and a numeric placeholder written without its
@@ -323,6 +339,11 @@ type PluggableWidgetEngine struct {
 	// widget.xml's `dataSource="…"`, so it is the vendor's answer rather than
 	// ours. nil outside a build.
 	currentPropertyTypeIDs map[string]pages.PropertyTypeIDEntry
+
+	// currentActionVariables names the action variables a top-level action
+	// property of the build in progress offers, read from the loaded template
+	// (ako/mxcli#2923). nil outside a build, or when the backend cannot say.
+	currentActionVariables func(propertyKey string) []string
 
 	// dataSourceEntities maps a datasource property's KEY to the entity that
 	// property's value resolved to, for the build in progress.
@@ -397,19 +418,36 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 
 	propertyTypeIDs := builder.PropertyTypeIDs()
 
+	// The widget's ID is minted, and its name registered, before its slots
+	// are built: a data view in a grid's own control bar listening to that
+	// grid's selection (`DataSource: selection dgItems`, the selection-driven
+	// command bar) is built inside it, and refused "widget not found" while
+	// the grid was registered only once it was finished. Studio Pro and
+	// mxbuild accept it (mendixlabs/mxcli#1911).
+	widgetID := model.ID(types.GenerateID())
+	if err := e.pageBuilder.registerWidgetName(w.Name, widgetID); err != nil {
+		return nil, err
+	}
+
 	// The template's per-property datasource links, and the per-datasource
 	// entities the mappings below will fill in. Saved/restored like currentDef,
 	// so a nested widget cannot see its parent's.
 	oldPropertyTypeIDs := e.currentPropertyTypeIDs
 	oldDataSourceEntities := e.dataSourceEntities
 	oldDataSourceKeys := e.currentDataSourceKeys
+	oldActionVariables := e.currentActionVariables
 	e.currentPropertyTypeIDs = propertyTypeIDs
 	e.dataSourceEntities = nil
 	e.currentDataSourceKeys = nil
+	e.currentActionVariables = nil
+	if d, ok := builder.(backend.WidgetActionVariableDeclarer); ok {
+		e.currentActionVariables = d.ActionVariableKeys
+	}
 	defer func() {
 		e.currentPropertyTypeIDs = oldPropertyTypeIDs
 		e.dataSourceEntities = oldDataSourceEntities
 		e.currentDataSourceKeys = oldDataSourceKeys
+		e.currentActionVariables = oldActionVariables
 	}()
 
 	// 2. Select mode and get mappings/slots
@@ -458,9 +496,10 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 	// it is the template's captured configuration — the values an unmapped
 	// property will actually be stored with. A rule keyed on one of those has to
 	// be evaluated against them; see hiddenUnnamedProperties.
+	storedValues := builder.PrimitiveValues()
 	hiddenSkip := e.hiddenUnnamedProperties(def, w,
 		widgetPropertyDefaults(e.pageBuilder.getProjectPath(), def.WidgetID),
-		builder.PrimitiveValues())
+		storedValues)
 	for _, mapping := range mappings {
 		if reset, hidden := hiddenSkip[strings.ToLower(mapping.PropertyKey)]; hidden {
 			if reset != "" && mapping.Operation == "primitive" {
@@ -496,7 +535,9 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 	//
 	// The set of properties that must be default-valued is the widget's to decide,
 	// not mxcli's; making it a subset of what MDL has words for was the mistake.
-	for propKey, reset := range unmappedHiddenResets(mappings, e.visibilityRules(def), hiddenSkip) {
+	scriptValues, _ := widgetValueMap(w, def)
+	skipRules := e.evaluatedRules(def, configurationValues(storedValues, scriptValues))
+	for propKey, reset := range unmappedHiddenResets(mappings, skipRules, hiddenSkip) {
 		resetToDeclaredDefault(builder, propertyTypeIDs, propKey, reset)
 	}
 
@@ -666,8 +707,10 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 		// A selection is read by its key as well as by `Selection:`
 		// (selectionMappingValue), so this pass must not write it a second
 		// time — as a PrimitiveValue, which is where `itemSelection: Single`
-		// used to end up (mendixlabs/mxcli#1618).
-		if m.Operation == "selection" {
+		// used to end up (mendixlabs/mxcli#1618). An image read by its key is
+		// the same case: written again here, the entry's name went into
+		// PrimitiveValue beside the Image the mapping set (ako/mxcli#2921).
+		if m.Operation == "selection" || ((m.Operation == "image" || m.Operation == "file") && m.Source == "") {
 			for _, k := range append([]string{m.PropertyKey}, m.MdlAliases...) {
 				selectionKeys[strings.ToLower(k)] = true
 			}
@@ -862,10 +905,18 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 	// generator skips — lift them on the fly from the installed .mpk's
 	// editorConfig.js (#574 Phase 2), so version-specific applicability is
 	// honoured without a hand-maintained table.
-	visibility := def.PropertyVisibility
-	if len(visibility) == 0 {
-		visibility = resolveWidgetVisibilityRules(e.pageBuilder.getProjectPath(), def.WidgetID)
-	}
+	// Asked of the FINAL configuration — every mapping applied — and answered by
+	// the package's own getProperties where it runs (ako/mxcli#1776): a widget
+	// with its own hide helper had no lifted rule, so its hidden text templates
+	// kept their default text, CE0463 on a property the script never set
+	// (ako/mxcli#2507).
+	//
+	// The whole configuration, as the resets above and check see it: the
+	// primitives the builder holds, and every value the statement binds — an
+	// attribute, an expression, an action. Primitives alone made an attribute
+	// the statement binds read as unset, so a rule `!isSet(values.evaluation)`
+	// hid, and nulled, a text template the script had set (ako/mxcli#2548).
+	visibility := e.evaluatedRules(def, configurationValues(builder.PrimitiveValues(), scriptValues))
 	if len(visibility) > 0 {
 		builder.ApplyPropertyVisibility(visibility)
 	}
@@ -873,8 +924,7 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 	// not set is null, as Studio Pro stores it (ako/mxcli#1967, CE0463).
 	builder.NullTemplatesOfUnsetDataSources()
 
-	// 5. Build CustomWidget
-	widgetID := model.ID(types.GenerateID())
+	// 5. Build CustomWidget (widgetID was reserved above, with the name)
 	// `label:` on a widget that declares a `label` of its own (a PDS Form
 	// label, the Badge button) is that key, written above by its mapping — not
 	// also a widget-level LabelTemplate beside it (ako/mxcli#2180).
@@ -883,11 +933,6 @@ func (e *PluggableWidgetEngine) Build(def *WidgetDefinition, w *ast.WidgetV3) (*
 		label = ""
 	}
 	cw := builder.Finalize(widgetID, w.Name, label, def.DefaultEditable)
-
-	if err := e.pageBuilder.registerWidgetName(w.Name, cw.ID); err != nil {
-		return nil, err
-	}
-
 	return cw, nil
 }
 
@@ -943,11 +988,11 @@ func (e *PluggableWidgetEngine) isPrimaryAttributeMapping(mapping PropertyMappin
 // Rules come from the .def.json, falling back to a live lift from the installed
 // .mpk (the same two sources the visibility application uses).
 func (e *PluggableWidgetEngine) hiddenUnnamedProperties(def *WidgetDefinition, w *ast.WidgetV3, defaults, stored map[string]string) map[string]string {
-	rules := e.visibilityRules(def)
+	values, explicit := widgetValueMap(w, def)
+	rules := e.evaluatedRules(def, configurationValues(stored, values))
 	if len(rules) == 0 {
 		return nil
 	}
-	values, explicit := widgetValueMap(w, def)
 	out := map[string]string{}
 	for _, rule := range rules {
 		if rule.Nested() || rule.HiddenWhen == nil {
@@ -956,6 +1001,14 @@ func (e *PluggableWidgetEngine) hiddenUnnamedProperties(def *WidgetDefinition, w
 		key := strings.ToLower(rule.PropertyKey)
 		if explicit[key] {
 			continue // named by the script — MDL-WIDGET10's business, not ours
+		}
+		if rule.Evaluated() {
+			// The package's own answer for this configuration: no condition to
+			// resolve (ako/mxcli#1776).
+			if rule.HiddenWhen.Operator == types.OperatorAlways {
+				out[key] = defaults[defaultsKey("", rule.PropertyKey)]
+			}
+			continue
 		}
 		condKey := strings.ToLower(rule.HiddenWhen.PropertyKey)
 		condVal, known := values[condKey]
@@ -1033,7 +1086,39 @@ func (e *PluggableWidgetEngine) visibilityRules(def *WidgetDefinition) []types.W
 	if len(def.PropertyVisibility) > 0 {
 		return def.PropertyVisibility
 	}
-	return resolveWidgetVisibilityRules(e.pageBuilder.getProjectPath(), def.WidgetID)
+	return resolveWidgetVisibilityRules(e.engineProjectPath(), def.WidgetID)
+}
+
+// engineProjectPath is the project the engine builds into, "" when it has none
+// (a unit test's bare engine).
+func (e *PluggableWidgetEngine) engineProjectPath() string {
+	if e == nil || e.pageBuilder == nil {
+		return ""
+	}
+	return e.pageBuilder.getProjectPath()
+}
+
+// evaluatedRules is the widget's visibility for one configuration: the lifted
+// rules, with the top-level ones replaced by the answer of running the
+// installed package's getProperties on values (ako/mxcli#1776) when it runs.
+func (e *PluggableWidgetEngine) evaluatedRules(def *WidgetDefinition, values map[string]string) []types.WidgetVisibilityRule {
+	return evaluatedVisibilityRules(e.engineProjectPath(), def.WidgetID, e.visibilityRules(def), values)
+}
+
+// configurationValues is what a property-visibility question is asked about:
+// the template's captured values, overridden by what the statement resolves to.
+// Keys of both may differ in case; the evaluator compares them case-insensitively.
+func configurationValues(stored, script map[string]string) map[string]string {
+	out := make(map[string]string, len(stored)+len(script))
+	for k, v := range stored {
+		out[strings.ToLower(k)] = v
+	}
+	for k, v := range script {
+		if v != "" {
+			out[strings.ToLower(k)] = v
+		}
+	}
+	return out
 }
 
 // unmappedHiddenResets returns the hidden properties that the property-mapping
@@ -1126,6 +1211,12 @@ func (e *PluggableWidgetEngine) applyOperation(builder backend.WidgetObjectBuild
 		} else {
 			builder.SetImage(propKey, ctx.PrimitiveVal)
 		}
+	case "file":
+		// A file property binds only the object in context; stored in the
+		// image object's shape, an EntityRef to its entity (ako/mxcli#3106).
+		if ctx.ImageEntity != "" {
+			builder.SetImageEntity(propKey, ctx.ImageEntity)
+		}
 	case "icon":
 		if ctx.Icon != nil {
 			builder.SetIcon(propKey, ctx.Icon)
@@ -1173,7 +1264,14 @@ func (e *PluggableWidgetEngine) applyOperation(builder backend.WidgetObjectBuild
 	case "action":
 		builder.SetAction(propKey, ctx.Action)
 	case "attributeObjects":
-		builder.SetAttributeObjects(propKey, ctx.AttributePaths)
+		paths, steps := ctx.AttributePaths, ctx.AttributePathSteps
+		if len(paths) == 0 && ctx.AttributePath != "" {
+			// The singular `Attribute: A` feeding a list property — a text,
+			// number or date filter's `attributes` (ako/mxcli#3192).
+			paths = []string{ctx.AttributePath}
+			steps = [][]pages.AttributeRefStep{ctx.AttributeSteps}
+		}
+		builder.SetAttributeObjects(propKey, paths, steps)
 	default:
 		return mdlerrors.NewValidationf("unknown operation %q for property %s", opName, propKey)
 	}
@@ -1591,6 +1689,19 @@ func contextAssociationAttributePath(attr string) (path string, ok bool) {
 	return path, true
 }
 
+// filterAttributeBinding resolves one entry of an `Attributes:` list — a data
+// grid filter's attribute — against entity. `Assoc/…/Attr` becomes the final
+// attribute plus its hops (ako/mxcli#2234): resolved as one name it was stored
+// as the flat attribute `Entity.Assoc/Attr`, which mxbuild rejects with CE1613.
+// The filter's attribute is linked to the grid's datasource, so as for a
+// column a reference set is a valid hop.
+func (e *PluggableWidgetEngine) filterAttributeBinding(w *ast.WidgetV3, propertyKey, attr, entity string) (string, []pages.AttributeRefStep, error) {
+	if _, isPath := contextAssociationAttributePath(attr); isPath {
+		return e.pageBuilder.pluggableAssociationAttributePath(w, propertyKey, attr, entity, false)
+	}
+	return e.pageBuilder.resolveAttributePathForEntity(attr, entity), nil, nil
+}
+
 // contextAssociationAttributeBinding resolves a context-relative association
 // path on a pluggable widget's attribute property against the entity the
 // property binds to. See pageBuilder.pluggableAssociationAttributePath.
@@ -1826,16 +1937,54 @@ func (e *PluggableWidgetEngine) resolveMapping(mapping PropertyMapping, w *ast.W
 				return nil, err
 			}
 			if act != nil {
-				built, err := e.pageBuilder.buildClientActionV3(act)
+				built, err := e.buildAction(act, w.Name, mapping.PropertyKey)
 				if err != nil {
 					return nil, mdlerrors.NewBackend("build action for "+mapping.PropertyKey, err)
 				}
 				ctx.Action = built
 			}
 		}
+		// A top-level image property, by its own key or an alias: the native
+		// Image's `imageObject` / `Image:` (ako/mxcli#2921). The value is read
+		// as the Source-addressed web image's is — a collection entry, or the
+		// object in context.
+		if mapping.Operation == "image" {
+			if raw, key, ok := namedPropRaw(mapping, w); ok {
+				if ref, isRef := imageObjectReference(w, key, raw); isRef {
+					entity, err := e.resolveImageObject(w, mapping.PropertyKey, key, ref)
+					if err != nil {
+						return nil, err
+					}
+					ctx.ImageEntity = entity
+					return ctx, nil
+				}
+				text, err := scalarPropertyText(w, key, raw, "image")
+				if err != nil {
+					return nil, err
+				}
+				ctx.PrimitiveVal = text
+			}
+		}
+		// A top-level file property: only the object in context
+		// (ako/mxcli#3106).
+		if mapping.Operation == "file" {
+			if raw, key, ok := namedPropRaw(mapping, w); ok {
+				ref, isRef := imageObjectReference(w, key, raw)
+				if !isRef {
+					ref = fmt.Sprint(raw)
+				}
+				entity, err := e.resolveObjectBinding(w, mapping.PropertyKey, key, ref, systemFileDocumentEntity)
+				if err != nil {
+					return nil, err
+				}
+				ctx.ImageEntity = entity
+				return ctx, nil
+			}
+		}
 		// A top-level expression property, by its own key or an alias
 		// (mendixlabs/mxcli#1578). The value's shape decides nothing here: a
-		// quoted, a bare and a bracketed expression are all its text.
+		// quoted and a bare expression are both its text; a bracketed list is
+		// refused by scalarPropertyText (MDL-WIDGET32, ako/mxcli#2809).
 		if mapping.Operation == "expression" {
 			if raw, key, ok := namedPropRaw(mapping, w); ok {
 				text, err := scalarPropertyText(w, key, raw, "expression")
@@ -1960,13 +2109,22 @@ func (e *PluggableWidgetEngine) resolveMapping(mapping PropertyMapping, w *ast.W
 				if len(attrs) > 1 {
 					return nil, mdlerrors.NewValidation(singleAttributeOverflowMessage(w, mapping, attrs))
 				}
-				ctx.AttributePath = e.pageBuilder.resolveAttributePathForEntity(attrs[0], entity)
+				finalQN, steps, err := e.filterAttributeBinding(w, mapping.PropertyKey, attrs[0], entity)
+				if err != nil {
+					return nil, err
+				}
+				ctx.AttributePath, ctx.AttributeSteps = finalQN, steps
 				break
 			}
 			ctx.AttributePaths = make([]string, 0, len(attrs))
+			ctx.AttributePathSteps = make([][]pages.AttributeRefStep, 0, len(attrs))
 			for _, attr := range attrs {
-				ctx.AttributePaths = append(ctx.AttributePaths,
-					e.pageBuilder.resolveAttributePathForEntity(attr, entity))
+				finalQN, steps, err := e.filterAttributeBinding(w, mapping.PropertyKey, attr, entity)
+				if err != nil {
+					return nil, err
+				}
+				ctx.AttributePaths = append(ctx.AttributePaths, finalQN)
+				ctx.AttributePathSteps = append(ctx.AttributePathSteps, steps)
 			}
 		}
 
@@ -2021,15 +2179,15 @@ func (e *PluggableWidgetEngine) resolveMapping(mapping PropertyMapping, w *ast.W
 		}
 
 	case "Association":
-		// Accept either the explicit `Association:` keyword or the generic
-		// `attribute:` keyword for the reference the widget binds (e.g. a ComboBox
-		// in association mode). Before this, only `attribute:` was read, so a
-		// natural `combobox (Association: Mod.A_B, …)` silently dropped the binding
-		// and failed the build with CE0642. (traceops #23)
-		attr := w.GetStringProp("Association")
-		if attr == "" {
-			attr = w.GetAttribute()
+		// The reference the widget binds is written `Association:`. The
+		// `Attribute:` spelling was accepted as an alias, and check, exec and
+		// describe disagreed on it (ako/mxcli#2709): it is refused, as check
+		// refuses it (MDL-WIDGET57).
+		if attributeNamesBoundAssociation(e.currentDef, w) {
+			msg, suggestion := attributeForAssociationMessage(w)
+			return nil, mdlerrors.NewValidation(msg + ". " + suggestion)
 		}
+		attr := w.GetStringProp("Association")
 		if name, rest, named := namedObjectBinding(attr); named {
 			// `$Param.Assoc`: the association starts at a page or snippet
 			// parameter (Snip_TaskDashboard_Header's referenceSelector5).
@@ -2074,7 +2232,7 @@ func (e *PluggableWidgetEngine) resolveMapping(mapping PropertyMapping, w *ast.W
 
 	case "OnClick":
 		if action := w.GetAction(); action != nil {
-			act, err := e.pageBuilder.buildClientActionV3(action)
+			act, err := e.buildAction(action, w.Name, mapping.PropertyKey)
 			if err != nil {
 				return nil, mdlerrors.NewBackend("build action", err)
 			}
@@ -2083,7 +2241,7 @@ func (e *PluggableWidgetEngine) resolveMapping(mapping PropertyMapping, w *ast.W
 
 	case "OnChange":
 		if action := w.GetOnChange(); action != nil {
-			act, err := e.pageBuilder.buildClientActionV3(action)
+			act, err := e.buildAction(action, w.Name, mapping.PropertyKey)
 			if err != nil {
 				return nil, mdlerrors.NewBackend("build action", err)
 			}
@@ -2648,7 +2806,9 @@ func applyColumnHeaderFallback(spec *backend.ObjectListItemSpec, hasHeaderSlot b
 		case "header":
 			headerIdx = i
 			// An explicit `Caption: ''` reaches here as a texttemplate with no
-			// text and no params; treat it like an absent header.
+			// text and no params. It is a STATED empty header — what clearing it
+			// in Studio Pro stores — and is never filled with the attribute's
+			// name (ako/mxcli#3191); only a header left out falls back.
 			headerEmpty = p.Operation == "texttemplate" && p.TextTemplate == "" && len(p.Parameters) == 0
 		case "attribute":
 			attrPath = p.AttributePath
@@ -2656,6 +2816,14 @@ func applyColumnHeaderFallback(spec *backend.ObjectListItemSpec, hasHeaderSlot b
 	}
 	// A present, non-empty header needs nothing.
 	if headerIdx >= 0 && !headerEmpty {
+		return
+	}
+	// A stated empty header is written empty, attribute or not: one empty
+	// translation (EmptyText), the shape described below for the attribute-less
+	// column, never a null TextTemplate (CE0463).
+	if headerIdx >= 0 {
+		spec.Properties[headerIdx].Operation = "texttemplate"
+		spec.Properties[headerIdx].EmptyText = true
 		return
 	}
 	// Fallback header text: the bound attribute's leaf name
@@ -2674,23 +2842,11 @@ func applyColumnHeaderFallback(spec *backend.ObjectListItemSpec, hasHeaderSlot b
 		// caption was carried back, so `Caption: ''` could not clear one. Scoped
 		// by the hasHeaderSlot gate above to datagrid columns, never to other
 		// texttemplates.
-		if headerIdx >= 0 {
-			spec.Properties[headerIdx].Operation = "texttemplate"
-			spec.Properties[headerIdx].EmptyText = true
-			return
-		}
 		spec.Properties = append(spec.Properties, backend.ObjectListItemProperty{
 			PropertyKey: "header",
 			Operation:   "texttemplate",
 			EmptyText:   true,
 		})
-		return
-	}
-	if headerIdx >= 0 {
-		// Fill the empty header in place rather than appending a duplicate.
-		spec.Properties[headerIdx].Operation = "texttemplate"
-		spec.Properties[headerIdx].TextTemplate = fallback
-		spec.Properties[headerIdx].EntityContext = ""
 		return
 	}
 	spec.Properties = append(spec.Properties, backend.ObjectListItemProperty{
@@ -2905,10 +3061,20 @@ func (e *PluggableWidgetEngine) applyChildSlots(builder backend.WidgetObjectBuil
 			if lowerType == "controlbar" {
 				e.pageBuilder.argCtx = argContextForChildren(child, outerArgCtx)
 			}
+			// The slot's widgets bind where the template says the slot does:
+			// its linked datasource's entity, or — a slot linked to none, a
+			// combo box's menu footer — the enclosing data container's, not
+			// the entity the widget's own datasource left in context
+			// (ako/mxcli#3105).
+			savedEntityContext := e.pageBuilder.entityContext
+			if scope := e.bindingScopeFor(slot.PropertyKey); scope.Kind != scopeShared && scope.Entity != "" {
+				e.pageBuilder.entityContext = scope.Entity
+			}
 			for _, slotChild := range child.Children {
 				widget, err := e.pageBuilder.buildWidgetV3(slotChild)
 				if err != nil {
 					e.pageBuilder.argCtx = outerArgCtx
+					e.pageBuilder.entityContext = savedEntityContext
 					return err
 				}
 				if widget != nil {
@@ -2916,6 +3082,7 @@ func (e *PluggableWidgetEngine) applyChildSlots(builder backend.WidgetObjectBuil
 				}
 			}
 			e.pageBuilder.argCtx = outerArgCtx
+			e.pageBuilder.entityContext = savedEntityContext
 		} else {
 			widget, err := e.pageBuilder.buildWidgetV3(child)
 			if err != nil {
@@ -3024,4 +3191,14 @@ func refuseUnroutedActionKeywords(ctx *ExecContext, def *WidgetDefinition, mappi
 		}
 	}
 	return nil
+}
+
+// buildAction builds the action of the widget's top-level property
+// propertyKey, with the action variables it offers in scope (ako/mxcli#2923).
+func (e *PluggableWidgetEngine) buildAction(action *ast.ActionV3, widget, propertyKey string) (pages.ClientAction, error) {
+	var keys []string
+	if e.currentActionVariables != nil {
+		keys = e.currentActionVariables(propertyKey)
+	}
+	return e.pageBuilder.buildWidgetAction(action, widget, keys)
 }

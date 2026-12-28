@@ -52,11 +52,13 @@ import (
 //
 // What the patch cannot express — a decision added or changed inside a loop
 // body, a redrawn connector, a reordered parameter — is not rebuilt under
-// `mdl 1`: the whole-document rebuild is what reset curves, dropped merges and
-// moved element IDs on Studio Pro-authored flows (#721 class A). It is refused
-// with the reason instead. Under mdl 0 the rebuild still runs, with the
-// MDL-V1-REBUILD warning (ADR-0011: a new refusal applies only under the
-// header that opts into it).
+// `mdl 1` on a flow someone drew: the whole-document rebuild is what reset
+// curves, dropped merges and moved element IDs on Studio Pro-authored flows
+// (#721 class A). It is refused with the reason instead. A flow still laid out
+// exactly as mxcli draws it has nothing of that to lose, and is rebuilt, with
+// the reason reported (rebuildLosesNothingDrawn, ako/mxcli#1399). Under mdl 0
+// the rebuild still runs, with the MDL-V1-REBUILD warning (ADR-0011: a new
+// refusal applies only under the header that opts into it).
 
 // flowRebuildRefused is the language change: the lossy fallback becomes a
 // refusal under mdl 1. It is gated in the executor rather than the visitor
@@ -67,7 +69,8 @@ var flowRebuildRefused = langver.Change{
 	Since: langver.V1,
 	Old: "`create or modify microflow|nanoflow` rebuilds the whole stored flow when the change cannot be " +
 		"spliced in, which resets curves, drops merges and renumbers element IDs",
-	New: "a refusal that names the change the splice cannot make, with nothing written",
+	New: "a refusal that names the change the splice cannot make, with nothing written — " +
+		"for a flow laid out exactly as mxcli draws it, the rebuild, reported `rebuilt: …`",
 }
 
 // flowDecl is what diff-then-patch needs of a CREATE MICROFLOW or CREATE
@@ -138,6 +141,11 @@ type notSpliceable struct {
 	// the loop's body with alter, the one statement that can make the change
 	// (ako/mxcli#1693).
 	loopHandle string
+	// scriptFault is a reason that is the statement's own error — a variable
+	// read where it is not declared — rather than something the splice
+	// cannot place: a rebuild would write it as it stands, so it is never
+	// rebuilt in place of the refusal under mdl 1.
+	scriptFault bool
 }
 
 func (e *notSpliceable) Error() string { return e.reason }
@@ -148,9 +156,11 @@ func cannotSplice(format string, args ...any) error {
 
 // modifyFlowInPlace applies a `create or modify` of an existing flow as a
 // patch. handled is false when the statement is not this path's to apply — no
-// such flow yet, or a change the splice cannot make under mdl 0 — and the
-// caller then runs the create / rebuild path.
-func modifyFlowInPlace(ctx *ExecContext, d *flowDecl) (handled bool, err error) {
+// such flow yet, or a change the splice cannot make that is rebuilt instead —
+// and the caller then runs the create / rebuild path. rebuilt is then the
+// note the caller adds to its "Replaced" line for a rebuild under mdl 1
+// ("rebuilt: <why the splice could not place it>"), "" otherwise.
+func modifyFlowInPlace(ctx *ExecContext, d *flowDecl) (handled bool, rebuilt string, err error) {
 	// The verdict only reads; what it writes comes after, outside the cache.
 	release := ctx.CacheUnitReads()
 	v := decideFlowModify(ctx, d)
@@ -159,15 +169,15 @@ func modifyFlowInPlace(ctx *ExecContext, d *flowDecl) (handled bool, err error) 
 	case v.why != nil:
 		return fallBack(ctx, d, v)
 	case v.err != nil:
-		return true, v.err
+		return true, "", v.err
 	case v.plan == nil:
-		return false, nil // a create
+		return false, "", nil // a create
 	}
 	p := v.plan
 	a, ops, moves, set, storedFolder := p.a, p.ops, p.moves, p.set, p.storedFolder
 	if p.mut != nil {
 		if err := p.mut.Save(); err != nil {
-			return true, mdlerrors.NewBackend("save modified "+d.kind(), err)
+			return true, "", mdlerrors.NewBackend("save modified "+d.kind(), err)
 		}
 	}
 	containerID := a.mf.ContainerID
@@ -175,14 +185,14 @@ func modifyFlowInPlace(ctx *ExecContext, d *flowDecl) (handled bool, err error) 
 	if moved {
 		mod, err := findModule(ctx, d.name.Module)
 		if err != nil {
-			return true, err
+			return true, "", err
 		}
 		to, err := resolveRequestedFolder(ctx, mod.ID, d.folder)
 		if err != nil {
-			return true, err
+			return true, "", err
 		}
 		if _, err := applyDocumentFolder(ctx, a.mf.ID, a.mf.ContainerID, to); err != nil {
-			return true, err
+			return true, "", err
 		}
 		containerID = to
 	}
@@ -213,7 +223,7 @@ func modifyFlowInPlace(ctx *ExecContext, d *flowDecl) (handled bool, err error) 
 	if moved {
 		invalidateHierarchy(ctx)
 	}
-	return true, nil
+	return true, "", nil
 }
 
 // movesFolder reports whether a declared folder clause moves a stored flow.
@@ -339,7 +349,7 @@ func planFlowModify(ctx *ExecContext, d *flowDecl) (*flowPlan, error) {
 		}
 		body := describedMemberSpellings(ctx, d.params, d.body, varTypes)
 		if ops, targets, moves, freeNotes, bodyPins, err = diffFlowBody(a, body, storedBody(stored), d.returnVar); err != nil {
-			return nil, asNotSpliceable(err)
+			return nil, a.notSpliceable(asNotSpliceable(err))
 		}
 	}
 	moves = append(moves, parameterMoves(d, storedParams)...)
@@ -364,7 +374,7 @@ func planFlowModify(ctx *ExecContext, d *flowDecl) (*flowPlan, error) {
 	p := &flowPlan{a: a, ops: ops, moves: moves, storedFolder: storedFolderOf(stored)}
 	if len(ops) > 0 || len(moves) > 0 || headerChanged || freeNotes != nil {
 		if p.mut, err = patch(ctx, a, ops, targets, moves, stated, bodyPins); err != nil {
-			return nil, cannotSplice("%v", err)
+			return nil, a.notSpliceable(cannotSplice("%v", err))
 		}
 		if headerChanged {
 			if p.set, err = p.mut.SetHeader(declared); err != nil {
@@ -422,6 +432,16 @@ func builtAsStored(ctx *ExecContext, d *flowDecl, a *alterFlowContext, build fun
 	return same
 }
 
+// notSpliceable marks err, a *notSpliceable, as the script's own fault when
+// the patch refused a read of an undeclared variable.
+func (a *alterFlowContext) notSpliceable(err error) error {
+	var ns *notSpliceable
+	if a.undeclaredRead && errors.As(err, &ns) {
+		ns.scriptFault = true
+	}
+	return err
+}
+
 // asNotSpliceable marks err as a change the splice cannot make, keeping its
 // text.
 func asNotSpliceable(err error) error {
@@ -433,14 +453,19 @@ func asNotSpliceable(err error) error {
 }
 
 // fallBack decides what a change the splice cannot make does: refused under
-// mdl 1, the whole-document rebuild with a warning under mdl 0. The verdict
-// and its wording are shared with diff and check (flow_verdict.go).
-func fallBack(ctx *ExecContext, d *flowDecl, v flowVerdict) (bool, error) {
-	if v.refused {
-		return true, flowRefusal(d, v.why)
+// mdl 1, unless the stored flow is mxcli's own layout, which is rebuilt and
+// reported as such; the whole-document rebuild with a warning under mdl 0.
+// The verdict and its wording are shared with diff and check
+// (flow_verdict.go).
+func fallBack(ctx *ExecContext, d *flowDecl, v flowVerdict) (bool, string, error) {
+	switch {
+	case v.refused:
+		return true, "", flowRefusal(d, v.why)
+	case v.rebuild:
+		return false, flowRebuiltNote(v.why), nil
 	}
 	fmt.Fprintf(ctx.progress(), "Warning [%s]: %s\n", flowRebuildRefused.Code, flowRebuildWarning(ctx, d, v.why))
-	return false, nil
+	return false, "", nil
 }
 
 // storedImportWithoutEntity returns the mapping of the first import-from-mapping
@@ -533,9 +558,15 @@ func describedFlowStmt(ctx *ExecContext, d *flowDecl, a *alterFlowContext) (ast.
 	var buf bytes.Buffer
 	// Full layout: stored activities are located by the @position printed above
 	// them, which the canonical describe leaves out when the engine derives it (#748).
-	prevOut, prevIn, prevFull := ctx.Output, ctx.describeIn, ctx.describeFullLayout
+	//
+	// Explicit layout too (ako/mxcli#2591): every anchor side the stored flow
+	// has is stated, so a script stating a side the stored flow already
+	// attaches by — the default included, as `describe … with layout` prints
+	// it — matches, rather than reading as a redraw. A side the script leaves
+	// unset is not compared (matchValue).
+	prevOut, prevIn, prevFull, prevExplicit := ctx.Output, ctx.describeIn, ctx.describeFullLayout, ctx.describeExplicitLayout
 	script := ctx.LanguageVersion
-	ctx.Output, ctx.describeIn, ctx.describeFullLayout = &buf, &script, true
+	ctx.Output, ctx.describeIn, ctx.describeFullLayout, ctx.describeExplicitLayout = &buf, &script, true, true
 	var err error
 	if d.nanoflow {
 		err = describeNanoflow(ctx, d.name)
@@ -543,7 +574,7 @@ func describedFlowStmt(ctx *ExecContext, d *flowDecl, a *alterFlowContext) (ast.
 		err = describeMicroflow(ctx, d.name)
 	}
 	src := describedSource(ctx, buf.String())
-	ctx.Output, ctx.describeIn, ctx.describeFullLayout = prevOut, prevIn, prevFull
+	ctx.Output, ctx.describeIn, ctx.describeFullLayout, ctx.describeExplicitLayout = prevOut, prevIn, prevFull, prevExplicit
 	if err != nil {
 		return nil, err
 	}
@@ -828,19 +859,22 @@ func diffFlowBody(a *alterFlowContext, declared, stored []ast.MicroflowStatement
 	stored, _ = withoutStart(stored)
 	// One spelling of each control-flow shape on both sides, so a script
 	// matches the flow built from it however describe prints it (#859).
-	declared, stored = canonicalFlow(declared), canonicalFlow(stored)
-	// The implicit end is stated against the canonical stored flow: a guard
-	// directly before the final end is described as an if/else whose else
-	// returns, which only the canonical form ends with that return
-	// (ako/mxcli#888).
-	declared = withImplicitEnd(declared, stored, returnVar)
-
-	pd := &patchDiff{loc: newStoredLocator(a)}
-	if err := pd.statements(declared, stored); err != nil {
-		return nil, nil, nil, nil, nil, err
+	pd, err := diffCanonical(a, canonicalFlow, declared, stored, declaredStart, returnVar)
+	var refused *notSpliceable
+	if errors.As(err, &refused) {
+		// An `if` whose else ends the path has a second spelling of the same
+		// graph, with its then-branch followed out of it. Where the first
+		// spelling cannot be spliced, the second may line the stored
+		// activities up (ako/mxcli#2958). If it cannot either, its refusal is
+		// the one reported: the first spelling's is then often about a return
+		// it paired with the wrong stored one, not about what changed.
+		alt, altErr := diffCanonical(a, canonicalFlowThenOut, declared, stored, declaredStart, returnVar)
+		var altRefused *notSpliceable
+		if altErr == nil || errors.As(altErr, &altRefused) {
+			pd, err = alt, altErr
+		}
 	}
-	pd.startEvent(a, declared, declaredStart)
-	if err := pd.followingEnd(declared, stored); err != nil {
+	if err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
 	// Drops go last. Each operation's scope check runs against the flow as the
@@ -859,6 +893,28 @@ func diffFlowBody(a *alterFlowContext, declared, stored []ast.MicroflowStatement
 		}
 	}
 	return ops, targets, pd.moves, freeNotes, pd.bodyPins, nil
+}
+
+// diffCanonical diffs declared against stored after canon has put both in one
+// spelling.
+func diffCanonical(a *alterFlowContext, canon func([]ast.MicroflowStatement) []ast.MicroflowStatement,
+	declared, stored []ast.MicroflowStatement, declaredStart *ast.Position, returnVar string) (*patchDiff, error) {
+	declared, stored = canon(declared), canon(stored)
+	// The implicit end is stated against the canonical stored flow: a guard
+	// directly before the final end is described as an if/else whose else
+	// returns, which only the canonical form ends with that return
+	// (ako/mxcli#888).
+	declared = withImplicitEnd(declared, stored, returnVar)
+
+	pd := &patchDiff{loc: newStoredLocator(a)}
+	if err := pd.statements(declared, stored); err != nil {
+		return nil, err
+	}
+	pd.startEvent(a, declared, declaredStart)
+	if err := pd.followingEnd(declared, stored); err != nil {
+		return nil, err
+	}
+	return pd, nil
 }
 
 // withImplicitEnd states the end a declared body falls through to as the
@@ -897,6 +953,10 @@ type patchDiff struct {
 	ops     []*ast.AlterFlowOperation
 	targets []mfmutator.Candidate
 	moves   []flowMove
+	// declaredLoop is the declared loop whose body inLoopBody is diffing: what
+	// it states of its box decides how the box is fitted when a body node
+	// moves (ako/mxcli#2564).
+	declaredLoop ast.MicroflowStatement
 	// bodyPins are the points the declared loop bodies state their nodes at
 	// (pinBody).
 	bodyPins []bodyPin
@@ -912,6 +972,18 @@ func (pd *patchDiff) add(op ast.AlterFlowOpKind, c mfmutator.Candidate, body []a
 // graph (only a loop nests a collection), so a branch is spliced the same way.
 func (pd *patchDiff) statements(declared, stored []ast.MicroflowStatement) error {
 	pairs := lcsStatements(declared, stored)
+	if u, ok := unwrappedDecision(declared, stored, pairs); ok {
+		c, err := pd.loc.locate(stored[u.at])
+		if err != nil {
+			return err
+		}
+		if err := pd.statements(declared[:u.declaredAt], stored[:u.at]); err != nil {
+			return err
+		}
+		pd.add(ast.AlterFlowDrop, c, nil)
+		pd.ops[len(pd.ops)-1].UnwrapKeep = u.keep
+		return pd.statements(declared[u.declaredAt:], u.path)
+	}
 	di, si := 0, 0
 	for p := 0; p <= len(pairs); p++ {
 		dEnd, sEnd := len(declared), len(stored)
@@ -1007,12 +1079,19 @@ func (pd *patchDiff) gap(ins []ast.MicroflowStatement, stored []ast.MicroflowSta
 			if err := pd.movedNode(d, s); err != nil {
 				return err
 			}
-			for i := range d.Cases {
-				if err := pd.statements(d.Cases[i].Body, s.Cases[i].Body); err != nil {
+			pairs, _ := caseBranchPairs(d, s)
+			for i, j := range pairs {
+				if j < 0 {
+					continue // a new branch: written with its values
+				}
+				if err := pd.statements(d.Cases[i].Body, s.Cases[j].Body); err != nil {
 					return err
 				}
 			}
-			return pd.statements(d.ElseBody, s.ElseBody)
+			if err := pd.statements(d.ElseBody, s.ElseBody); err != nil {
+				return err
+			}
+			return pd.caseValuesEdit(d, s)
 		}
 		if sameHandlerShell(ins[0], del[0]) {
 			return pd.handlerEdit(ins[0], del[0])
@@ -1101,12 +1180,13 @@ func (pd *patchDiff) gap(ins []ast.MicroflowStatement, stored []ast.MicroflowSta
 	}
 	rest, restStmts := cands, del
 	if len(ins) > 0 {
-		body, replaceNotes, err := keepStoredNotes(del[0], ins)
+		body, replaceNotes, rewords, err := keepStoredNotesRewording(del[0], ins)
 		if err != nil {
 			return err
 		}
 		pd.add(ast.AlterFlowReplace, cands[0], body)
 		pd.ops[len(pd.ops)-1].ReplaceNotes = replaceNotes
+		pd.ops[len(pd.ops)-1].RewordNotes = rewords
 		rest, restStmts = cands[1:], del[1:]
 	}
 	for i, c := range rest {
@@ -1229,33 +1309,143 @@ func sameIfShell(declared, stored ast.MicroflowStatement) (*ast.IfStmt, *ast.IfS
 }
 
 // sameCaseShell reports whether two statements are the same `case` — the
-// same subject, annotations and branches, each branch deciding on the same
-// values in the same order, and an else on both or neither — differing at most
-// inside its branches and in where the split is drawn. A branch's activities
-// are top-level nodes of the stored graph, as an if's are, so each branch is
-// spliced like one.
-//
-// The branches are paired by position, not by value: describe prints them in
-// the order the stored flows leave the split, and a script restating the flow
-// keeps that order. A reordered or regrouped branch is a change of the split
-// itself, which is still replaced (and refused for more than two paths).
+// same subject, the same notes, an else on both or neither — differing at most
+// in its branches: their bodies, their values, and which branches there are
+// (ako/mxcli#2618; a change inside a branch, mendixlabs/mxcli#1778). Its
+// branches are paired by caseBranchPairs: a declared branch is the stored one
+// it shares a value with, so branches written in another order still pair.
 func sameCaseShell(declared, stored ast.MicroflowStatement) (*ast.EnumSplitStmt, *ast.EnumSplitStmt, bool) {
 	d, ok1 := declared.(*ast.EnumSplitStmt)
 	s, ok2 := stored.(*ast.EnumSplitStmt)
-	if !ok1 || !ok2 || len(d.Cases) != len(s.Cases) || (len(d.ElseBody) == 0) != (len(s.ElseBody) == 0) {
+	if !ok1 || !ok2 || (len(d.ElseBody) == 0) != (len(s.ElseBody) == 0) {
 		return nil, nil, false
 	}
 	dShell, sShell := *d, *s
-	dShell.Cases, sShell.Cases = make([]ast.EnumSplitCase, len(d.Cases)), make([]ast.EnumSplitCase, len(s.Cases))
-	for i := range d.Cases {
-		dShell.Cases[i] = ast.EnumSplitCase{Value: d.Cases[i].Value, Values: d.Cases[i].Values}
-		sShell.Cases[i] = ast.EnumSplitCase{Value: s.Cases[i].Value, Values: s.Cases[i].Values}
-	}
+	dShell.Cases, sShell.Cases = nil, nil
 	dShell.ElseBody, sShell.ElseBody = nil, nil
+	// The case anchors are keyed by value, and go with the values; a case
+	// that states none and one that is described with them are the same.
+	dShell.Annotations, sShell.Annotations = withoutCaseAnchors(d.Annotations), withoutCaseAnchors(s.Annotations)
 	if !sameExceptPositions(&dShell, &sShell) {
 		return nil, nil, false
 	}
-	return d, s, true
+	pairs, _ := caseBranchPairs(d, s)
+	// A case none of whose branches is a stored one restated is not the
+	// stored case: nothing would stay but its subject.
+	for _, j := range pairs {
+		if j >= 0 {
+			return d, s, true
+		}
+	}
+	return nil, nil, false
+}
+
+// withoutCaseAnchors is a without its per-value anchors, nil when nothing else
+// is stated.
+func withoutCaseAnchors(a *ast.ActivityAnnotations) *ast.ActivityAnnotations {
+	if a == nil {
+		return nil
+	}
+	c := *a
+	c.CaseAnchors = nil
+	if reflect.DeepEqual(c, ast.ActivityAnnotations{}) {
+		return nil
+	}
+	return &c
+}
+
+// caseBranchPairs pairs each declared branch with the stored branch it is —
+// the first one not yet paired that has one of its values — or -1 for a new
+// branch, and returns the stored branches no declared one is.
+func caseBranchPairs(d, s *ast.EnumSplitStmt) (pairs []int, removed []int) {
+	claimed := make([]bool, len(s.Cases))
+	pairs = make([]int, len(d.Cases))
+	for i := range d.Cases {
+		pairs[i] = -1
+		for j := range s.Cases {
+			if !claimed[j] && shareCaseValue(enumSplitCaseValues(d.Cases[i]), enumSplitCaseValues(s.Cases[j])) {
+				pairs[i], claimed[j] = j, true
+				break
+			}
+		}
+	}
+	for j, c := range claimed {
+		if !c {
+			removed = append(removed, j)
+		}
+	}
+	return pairs, removed
+}
+
+// caseValuesEdit puts the declared `case` on the stored one in place, when its
+// branches differ in more than their bodies: a new enumeration value added to
+// a `when`, one moved to another `when`, a `when` taken out or a new one added
+// (ako/mxcli#2618). The branches pair by caseBranchPairs, as the bodies were
+// diffed; this runs after those, so it reads each branch's entry as it then
+// stands.
+func (pd *patchDiff) caseValuesEdit(declared, stored *ast.EnumSplitStmt) error {
+	pairs, removed := caseBranchPairs(declared, stored)
+	same := len(removed) == 0
+	branchStored := make([][]string, len(declared.Cases))
+	for i, j := range pairs {
+		if j < 0 {
+			same = false
+			continue
+		}
+		branchStored[i] = enumSplitCaseValues(stored.Cases[j])
+		if !sameCaseValueList(branchStored[i], enumSplitCaseValues(declared.Cases[i])) {
+			same = false
+		}
+	}
+	if same {
+		return nil
+	}
+	c, err := pd.loc.locate(stored)
+	if err != nil {
+		return err
+	}
+	if _, ok := c.Object.(*microflows.ExclusiveSplit); !ok {
+		return cannotSplice("the stored %s is not drawn as a decision", describeAt(stored))
+	}
+	pd.add(ast.AlterFlowReplace, c, []ast.MicroflowStatement{declared})
+	op := pd.ops[len(pd.ops)-1]
+	op.SetCaseValues, op.CaseBranchStored = true, branchStored
+	for _, j := range removed {
+		op.CaseRemoved = append(op.CaseRemoved, enumSplitCaseValues(stored.Cases[j]))
+	}
+	return nil
+}
+
+// shareCaseValue reports whether two branches have a value in common.
+func shareCaseValue(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if strings.EqualFold(strings.Trim(x, "\"`"), strings.Trim(y, "\"`")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sameCaseValueList reports whether two branches hold the same values, in
+// any order, matched as WHEN values are.
+func sameCaseValueList(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := map[string]int{}
+	for _, v := range a {
+		seen[strings.ToLower(strings.Trim(v, "\"`"))]++
+	}
+	for _, v := range b {
+		k := strings.ToLower(strings.Trim(v, "\"`"))
+		if seen[k] == 0 {
+			return false
+		}
+		seen[k]--
+	}
+	return true
 }
 
 // ifConditionChanged reports whether two statements are the same `if` but for
@@ -1377,28 +1567,24 @@ func conditionChanged(declared, stored ast.MicroflowStatement) bool {
 }
 
 // sameLoopShell reports whether two statements are the same loop — the same
-// kind and iteration — differing at most in its body and its geometry. (A loop
-// moved as well as edited inside is still a change inside the loop.)
+// kind and iteration — differing at most in its body, its geometry and its
+// notes. (A loop moved as well as edited inside is still a change inside the
+// loop; one with a reworded note is still the loop, whose notes are set in
+// place like a decision's — ako/mxcli#2907.)
 func sameLoopShell(declared, stored ast.MicroflowStatement) bool {
-	switch d := declared.(type) {
+	switch declared.(type) {
 	case *ast.LoopStmt:
-		s, ok := stored.(*ast.LoopStmt)
-		if !ok {
+		if _, ok := stored.(*ast.LoopStmt); !ok {
 			return false
 		}
-		dShell, sShell := *d, *s
-		dShell.Body, sShell.Body = nil, nil
-		return sameIgnoringLayout(&dShell, &sShell)
 	case *ast.WhileStmt:
-		s, ok := stored.(*ast.WhileStmt)
-		if !ok {
+		if _, ok := stored.(*ast.WhileStmt); !ok {
 			return false
 		}
-		dShell, sShell := *d, *s
-		dShell.Body, sShell.Body = nil, nil
-		return sameIgnoringLayout(&dShell, &sShell)
+	default:
+		return false
 	}
-	return false
+	return sameIgnoringLayout(loopShell(declared), loopShell(stored))
 }
 
 // loopBody diffs a stored loop declared again with a change inside its body
@@ -1420,19 +1606,25 @@ func (pd *patchDiff) loopBody(declared, stored ast.MicroflowStatement) error {
 	if err := pd.movedNode(declared, stored); err != nil {
 		return err
 	}
-	return pd.inLoopBody(c, loop, stored, loopStatements(declared), loopStatements(stored))
+	// Its notes are set in place: the loop, its body and their flows keep
+	// their $IDs (ako/mxcli#2907).
+	if err := pd.nodeNotes(c, declared, stored); err != nil {
+		return err
+	}
+	return pd.inLoopBody(c, loop, declared, stored, loopStatements(declared), loopStatements(stored))
 }
 
-// loopShell is a copy of a loop or while statement without its body.
+// loopShell is a copy of a loop or while statement without its body or its
+// notes (which loopBody sets in place).
 func loopShell(st ast.MicroflowStatement) ast.MicroflowStatement {
 	switch l := st.(type) {
 	case *ast.LoopStmt:
 		c := *l
-		c.Body = nil
+		c.Body, c.Annotations = nil, withoutNotes(l.Annotations)
 		return &c
 	case *ast.WhileStmt:
 		c := *l
-		c.Body = nil
+		c.Body, c.Annotations = nil, withoutNotes(l.Annotations)
 		return &c
 	}
 	return st
@@ -1479,11 +1671,11 @@ func casePair(ins, del []ast.MicroflowStatement) (int, int, bool) {
 // `replace body of` the loop. A stored body that is empty has no activity to
 // insert next to: the declared one is put in it by replace body, which loses
 // nothing there.
-func (pd *patchDiff) inLoopBody(lc mfmutator.Candidate, loop *microflows.LoopedActivity, at ast.MicroflowStatement,
+func (pd *patchDiff) inLoopBody(lc mfmutator.Candidate, loop *microflows.LoopedActivity, declaredLoop, at ast.MicroflowStatement,
 	declared, stored []ast.MicroflowStatement) error {
-	outer := pd.loc
-	pd.loc = outer.within(loop)
-	defer func() { pd.loc = outer }()
+	outer, outerLoop := pd.loc, pd.declaredLoop
+	pd.loc, pd.declaredLoop = outer.within(loop), declaredLoop
+	defer func() { pd.loc, pd.declaredLoop = outer, outerLoop }()
 	pd.pinBody(lc.ID, declared)
 	if len(stored) == 0 {
 		if len(declared) > 0 {
@@ -1505,10 +1697,13 @@ func (pd *patchDiff) inLoopBody(lc mfmutator.Candidate, loop *microflows.LoopedA
 			d, st := declared[pairs[p][0]], stored[pairs[p][1]]
 			if !declaredMatches(d, st) {
 				if sameExceptPositions(d, st) {
-					return bodyRefusal(lc, at, fmt.Sprintf("the %s in it is drawn elsewhere, and the splice moves no node "+
-						"inside a loop body", describeAt(st)))
-				}
-				if err := pd.bodyGap(lc, at, []ast.MicroflowStatement{d}, stored, pairs[p][1], pairs[p][1]+1); err != nil {
+					// Drawn elsewhere in the box (ako/mxcli#2564): moved, and
+					// the box fitted to the moved body.
+					if err := pd.moved(d, st); err != nil {
+						return err
+					}
+					pd.fitLoop(lc.ID, declaredLoop, at)
+				} else if err := pd.bodyGap(lc, at, []ast.MicroflowStatement{d}, stored, pairs[p][1], pairs[p][1]+1); err != nil {
 					return err
 				}
 			}
@@ -1541,7 +1736,14 @@ func (pd *patchDiff) bodyGap(lc mfmutator.Candidate, at ast.MicroflowStatement, 
 				return bodyRefusal(lc, at, fmt.Sprintf("the %s in it is drawn elsewhere or its connectors are redrawn, and "+
 					"the splice moves no node inside a loop body", describeAt(del[0])))
 			}
-			return pd.inLoopBody(c, inner, del[0], loopStatements(ins[0]), loopStatements(del[0]))
+			// Its shell is compared without its notes (sameLoopShell), and a
+			// node inside a body has none set in place: a reworded note there
+			// would otherwise be dropped unsaid (ako/mxcli#2907).
+			if nodeNotesChanged(ins[0], del[0]) {
+				return bodyRefusal(lc, at, fmt.Sprintf("the notes on the %s in it change, and the splice sets the notes "+
+					"of a node in place outside a loop body only", describeAt(del[0])))
+			}
+			return pd.inLoopBody(c, inner, ins[0], del[0], loopStatements(ins[0]), loopStatements(del[0]))
 		}
 		if replaceableInPlace(ins[0], del[0]) {
 			// One activity changed: replaced in place, drawn where it is
@@ -1605,12 +1807,39 @@ func (pd *patchDiff) bodyGap(lc mfmutator.Candidate, at ast.MicroflowStatement, 
 	}
 	rest, restStmts := cands, del
 	if len(ins) > 0 {
-		body, replaceNotes, err := keepStoredNotes(del[0], ins)
+		body, replaceNotes, rewords, err := keepStoredNotesRewording(del[0], ins)
 		if err != nil {
 			return err
 		}
 		pd.add(ast.AlterFlowReplace, cands[0], body)
 		pd.ops[len(pd.ops)-1].ReplaceNotes = replaceNotes
+		pd.ops[len(pd.ops)-1].RewordNotes = rewords
+		// An activity replaced by one of its kind keeps its place in the body
+		// and is drawn where it was; one the script draws elsewhere is then
+		// moved there, and the box fitted (ako/mxcli#2564). Replaced by another
+		// kind, its fragment is drawn where the script states, and the move
+		// finds nothing left to move.
+		if len(ins) == 1 && len(del) == 1 && statementKind(ins[0]) == statementKind(del[0]) {
+			if da, sa := statementAnnotations(ins[0]), statementAnnotations(del[0]); da != nil && da.Position != nil &&
+				(sa == nil || sa.Position == nil || *sa.Position != *da.Position) {
+				pd.moves = append(pd.moves, flowMove{id: cands[0].ID, to: model.Point{X: da.Position.X, Y: da.Position.Y},
+					what: describeAt(del[0]), optional: true})
+				pd.fitLoop(lc.ID, pd.declaredLoop, at)
+			}
+		}
+		// An activity replaced by one of its kind keeps its place in the body
+		// and is drawn where it was; one the script draws elsewhere is then
+		// moved there, and the box fitted (ako/mxcli#2564). Replaced by another
+		// kind, its fragment is drawn where the script states, and the move
+		// finds nothing left to move.
+		if len(ins) == 1 && len(del) == 1 && statementKind(ins[0]) == statementKind(del[0]) {
+			if da, sa := statementAnnotations(ins[0]), statementAnnotations(del[0]); da != nil && da.Position != nil &&
+				(sa == nil || sa.Position == nil || *sa.Position != *da.Position) {
+				pd.moves = append(pd.moves, flowMove{id: cands[0].ID, to: model.Point{X: da.Position.X, Y: da.Position.Y},
+					what: describeAt(del[0]), optional: true})
+				pd.fitLoop(lc.ID, pd.declaredLoop, at)
+			}
+		}
 		rest, restStmts = cands[1:], del[1:]
 	}
 	for i, c := range rest {
@@ -1792,6 +2021,97 @@ func describeAt(st ast.MicroflowStatement) string {
 // shares with another activity (describe gives it an id) is refused: changing
 // it here would change it there too.
 func keepStoredNotes(stored ast.MicroflowStatement, declared []ast.MicroflowStatement) (out []ast.MicroflowStatement, replaceNotes bool, err error) {
+	out, replaceNotes, rewords, err := keepStoredNotesRewording(stored, declared)
+	if err == nil && len(rewords) > 0 {
+		// A caller that cannot set a note's text in place refuses the change,
+		// as it did before ako/mxcli#3313.
+		return nil, false, cannotSplice("the annotations on the replaced %s change, and one of them is shared "+
+			"with another activity; the splice changes the notes of one activity only", statementKind(stored))
+	}
+	return out, replaceNotes, err
+}
+
+// keepStoredNotesRewording is keepStoredNotes for a caller that also sets a
+// note's text in place (ako/mxcli#3313). A note shared with another activity
+// stays as stored when the declared statement restates it — then only the
+// notes it adds are drawn — or restates it with another text, which is set on
+// the stored note (rewords) and so reads the same on every activity it is
+// attached to. Taking a shared note off, or changing anything else about it,
+// is still refused.
+func keepStoredNotesRewording(stored ast.MicroflowStatement, declared []ast.MicroflowStatement) (out []ast.MicroflowStatement, replaceNotes bool, rewords []ast.NoteReword, err error) {
+	if out, rewords, ok := keepSharedNotes(stored, declared); ok {
+		return out, false, rewords, nil
+	}
+	out, replaceNotes, err = keepStoredNotesOnly(stored, declared)
+	return out, replaceNotes, nil, err
+}
+
+// keepSharedNotes handles a stored activity with a shared note (one describe
+// gives an id) whose every note the declared statement restates — unchanged,
+// or a shared one with only its text changed — and to which it adds at most
+// notes of the activity's own. The restated notes are taken off the declared
+// statement, for the splice to keep the stored ones; ok is false for any other
+// change, which keepStoredNotesOnly judges.
+func keepSharedNotes(stored ast.MicroflowStatement, declared []ast.MicroflowStatement) (out []ast.MicroflowStatement, rewords []ast.NoteReword, ok bool) {
+	storedNotes, declaredNotes := statementNotes(stored), statementNotes(declared[0])
+	shared := false
+	for _, n := range storedNotes {
+		shared = shared || n.Label != ""
+	}
+	if !shared || declaredMatches(declaredNotes, storedNotes) {
+		return nil, nil, false
+	}
+	used := make([]bool, len(declaredNotes))
+	claim := func(match func(ast.MicroflowAnnotation) bool) int {
+		for i, d := range declaredNotes {
+			if !used[i] && match(d) {
+				used[i] = true
+				return i
+			}
+		}
+		return -1
+	}
+	for _, s := range storedNotes {
+		if claim(func(d ast.MicroflowAnnotation) bool { return declaredMatches(d, s) }) >= 0 {
+			continue
+		}
+		// The same shared note with another text: a pure reference
+		// (`@annotation(id: n1)`) has none, and so is no reword.
+		i := claim(func(d ast.MicroflowAnnotation) bool {
+			if s.Label == "" || s.Text == "" || d.Label != s.Label || d.Text == "" {
+				return false
+			}
+			dt := d
+			dt.Text = s.Text
+			return declaredMatches(dt, s)
+		})
+		if i < 0 {
+			return nil, nil, false
+		}
+		rewords = append(rewords, ast.NoteReword{From: s.Text, To: declaredNotes[i].Text})
+	}
+	var added []ast.MicroflowAnnotation
+	for i, d := range declaredNotes {
+		if used[i] {
+			continue
+		}
+		if d.Label != "" || d.Existing != "" {
+			// A new shared note, or a stored one attached: the fragment
+			// alone cannot draw either.
+			return nil, nil, false
+		}
+		added = append(added, d)
+	}
+	out = append([]ast.MicroflowStatement(nil), declared...)
+	out[0] = withAnnotations(declared[0], func(a *ast.ActivityAnnotations) {
+		a.Notes, a.NotesAfter = added, len(storedNotes)
+	})
+	return out, rewords, true
+}
+
+// keepStoredNotesOnly is keepStoredNotes for a change keepSharedNotes does
+// not take.
+func keepStoredNotesOnly(stored ast.MicroflowStatement, declared []ast.MicroflowStatement) (out []ast.MicroflowStatement, replaceNotes bool, err error) {
 	var storedNotes []ast.MicroflowAnnotation
 	if ann := statementAnnotations(stored); ann != nil {
 		storedNotes = ann.Notes
@@ -1850,8 +2170,8 @@ func freeNoteChange(declared, stored []ast.MicroflowAnnotation) string {
 // rebuild may still need them), and the free annotations in order.
 // misplacedNote explains a free note the script adds that is a note the
 // stored flow attaches to an activity: an @annotation written before a
-// statement's @position (or @caption, @color, @anchor, @excluded) is a free
-// note, attached to nothing, because that is where describe prints one — so a
+// statement's @position or @anchor (or, for a note with its own position:,
+// @caption, @color, @excluded) is a free note, attached to nothing, because that is where describe prints one — so a
 // note restated above its activity's @position reads as a new note on the
 // canvas and the activity's own note as taken off (mendixlabs/mxcli#1517).
 // stored is the stored body with its free notes still on it; "" when no added
@@ -1888,9 +2208,14 @@ func misplacedNote(declared, stored []ast.MicroflowAnnotation, storedBody []ast.
 			continue
 		}
 		if st, ok := attached[n.Text]; ok {
-			return fmt.Sprintf("note %s is written before @position on its statement, which makes it a free note on the "+
+			// Name the annotation that actually made it free (ako/mxcli#3094).
+			before := n.FreeBefore
+			if before == "" {
+				before = "@position"
+			}
+			return fmt.Sprintf("note %s is written before %s on its statement, which makes it a free note on the "+
 				"canvas, attached to nothing (where describe prints one); the stored note is attached to the %s — to keep "+
-				"it attached, write it after @position", strconv.Quote(n.Text), describeAt(st))
+				"it attached, write it after %s", strconv.Quote(n.Text), before, describeAt(st), before)
 		}
 	}
 	return ""
@@ -1938,7 +2263,22 @@ func withAnnotations(st ast.MicroflowStatement, edit func(*ast.ActivityAnnotatio
 // before the stored statement after it. gapStart is the index of the first
 // stored statement after the run's predecessor; next is the index of the
 // matched statement after the run.
+//
+// An activity with a custom error handler is not anchored after: its handler
+// rejoins the flow at a merge on that activity's outgoing flow, which the
+// stored statements do not show (describe prints the merge only once a join
+// names it), so a statement spliced after it lands between the activity and
+// the merge, and the error path skips it. The next exec then cannot address
+// the join it made (MDL-V1-REBUILD, ako/mxcli#2489). Before the stored
+// statement after the gap is after the merge, where the source puts it.
 func insertAnchor(loc *storedLocator, stored []ast.MicroflowStatement, gapStart, next int) (ast.AlterFlowOpKind, mfmutator.Candidate, error) {
+	if gapStart > 0 && next < len(stored) && customErrorHandler(stored[gapStart-1]) {
+		c, err := loc.locate(stored[next])
+		if err != nil {
+			return "", mfmutator.Candidate{}, err
+		}
+		return ast.AlterFlowInsertBefore, c, nil
+	}
 	if gapStart > 0 {
 		if c, err := loc.locate(stored[gapStart-1]); err == nil {
 			if _, ok := c.Object.(*microflows.ActionActivity); ok {
@@ -2142,11 +2482,25 @@ func patchSummary(ops []*ast.AlterFlowOperation, edited map[*ast.AlterFlowOperat
 			drop++
 		}
 	}
+	// A loop box fitted to its moved body is reported as what it is, not as
+	// another node moved (ako/mxcli#2564).
+	var moved, fitted, resized int
+	for _, mv := range moves {
+		switch {
+		case mv.fit != nil:
+			fitted++
+		case mv.resize != nil:
+			resized++
+		default:
+			moved++
+		}
+	}
 	var parts []string
 	for _, p := range []struct {
 		n    int
 		verb string
-	}{{ins, "inserted"}, {edit, "edited in place"}, {rep, "replaced with new element IDs"}, {drop, "dropped"}, {len(moves), "moved"}} {
+	}{{ins, "inserted"}, {edit, "edited in place"}, {rep, "replaced with new element IDs"}, {drop, "dropped"}, {moved, "moved"},
+		{fitted, "loop box fitted"}, {resized, "resized"}} {
 		if p.n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", p.n, p.verb))
 		}
@@ -2179,4 +2533,87 @@ func (pd *patchDiff) statedCurves(op *ast.AlterFlowOperation, ins []ast.Microflo
 	if ann := statementAnnotations(ins[len(ins)-1]); ann != nil {
 		op.OutCurve = ann.Curve
 	}
+}
+
+// unwrap is a stored decision the script takes out, keeping one of its paths.
+type unwrap struct {
+	at         int                      // the decision's index in the stored run
+	declaredAt int                      // where the kept path starts in the declared run
+	keep       string                   // "true" or "false": the path kept
+	path       []ast.MicroflowStatement // the kept path, as stored
+}
+
+// unwrappedDecision finds a stored decision that the script no longer states
+// and whose two paths both end on their own, declared as one of those paths:
+// "this check is no longer needed" (ako/mxcli#3173). The canonical spelling of
+// such a decision is a guard — `if c then …return; end if` — with the false
+// path following it to the end of the run, so the run must end on its own
+// too. Keeping one path and dropping the other changes no other path, since
+// nothing follows the decision. The path kept is the one sharing more
+// statements with what the script declares after the statements it keeps
+// before the decision; a tie, or nothing shared, is not an unwrap.
+func unwrappedDecision(declared, stored []ast.MicroflowStatement, pairs [][2]int) (unwrap, bool) {
+	if !endsOnItsOwn(stored) {
+		return unwrap{}, false
+	}
+	for k, st := range stored {
+		g, ok := st.(*ast.IfStmt)
+		if !ok || len(g.ElseBody) > 0 || !endsOnItsOwn(g.ThenBody) || k+1 == len(stored) {
+			continue
+		}
+		dk, paired := 0, false
+		for _, p := range pairs {
+			if p[1] == k {
+				paired = true
+			}
+			if p[1] < k {
+				dk = p[0] + 1
+			}
+		}
+		if paired || dk == len(declared) {
+			return unwrap{}, false
+		}
+		rest, falsePath := declared[dk:], stored[k+1:]
+		// The script still states this decision, spelled another way — the
+		// true path followed out of it (ako/mxcli#2958): not an unwrap.
+		for _, d := range rest {
+			if di, ok := d.(*ast.IfStmt); ok && declaredMatches(di.Condition, g.Condition) {
+				return unwrap{}, false
+			}
+		}
+		t, f := sharedStatements(rest, g.ThenBody), sharedStatements(rest, falsePath)
+		switch {
+		case t > f:
+			return unwrap{at: k, declaredAt: dk, keep: "true", path: g.ThenBody}, true
+		case f > t:
+			return unwrap{at: k, declaredAt: dk, keep: "false", path: falsePath}, true
+		}
+		return unwrap{}, false
+	}
+	return unwrap{}, false
+}
+
+// sharedStatements counts the statements other than returns that the declared
+// run shares with a stored path.
+func sharedStatements(declared, path []ast.MicroflowStatement) int {
+	n := 0
+	for _, p := range lcsStatements(declared, path) {
+		if _, ret := path[p[1]].(*ast.ReturnStmt); !ret {
+			n++
+		}
+	}
+	return n
+}
+
+// endsOnItsOwn reports whether a branch ends its path: its last statement is
+// a return or a raise error.
+func endsOnItsOwn(body []ast.MicroflowStatement) bool {
+	if len(body) == 0 {
+		return false
+	}
+	switch body[len(body)-1].(type) {
+	case *ast.ReturnStmt, *ast.RaiseErrorStmt:
+		return true
+	}
+	return false
 }

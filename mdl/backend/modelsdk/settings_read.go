@@ -96,6 +96,7 @@ func projectSettingsFromGen(g *genSet.ProjectSettings) *model.ProjectSettings {
 				EnableMicroflowReachabilityAnalysis: p.EnableMicroflowReachabilityAnalysis(),
 				UseOptimizedClient:                  p.UseOptimizedClient(),
 				UrlPrefix:                           p.UrlPrefix(),
+				EnableNewStringBehavior:             p.EnableNewStringBehavior(),
 			}
 			for _, item := range p.ThemeModuleOrderItems() {
 				if e, ok := item.(*genSet.ThemeModuleEntry); ok && e.ModuleName() != "" {
@@ -242,6 +243,15 @@ func configurationSettingsFromGen(p *genSet.ConfigurationSettings) *model.Config
 			}
 			setBase(&mcv.BaseElement, cv, "Settings$ConstantValue")
 			sc.ConstantValues = append(sc.ConstantValues, mcv)
+		}
+		for _, csEl := range cfg.CustomSettingsItems() {
+			c, ok := csEl.(*genSet.CustomSetting)
+			if !ok {
+				continue
+			}
+			mcs := &model.CustomSetting{Name: c.Name(), Value: c.Value()}
+			setBase(&mcs.BaseElement, c, "Settings$CustomSetting")
+			sc.CustomSettings = append(sc.CustomSettings, mcs)
 		}
 		cs.Configurations = append(cs.Configurations, sc)
 	}

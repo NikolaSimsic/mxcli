@@ -315,6 +315,8 @@ func loopRefVars(stmt ast.MicroflowStatement) []string {
 		addArgs(s.Arguments)
 	case *ast.CallJavaScriptActionStmt:
 		addArgs(s.Arguments)
+	case *ast.CallMLModelStmt:
+		add(s.InputVariable)
 	case *ast.ExecuteDatabaseQueryStmt:
 		addArgs(s.Arguments)
 		addArgs(s.ConnectionArguments)
@@ -347,6 +349,12 @@ func loopRefVars(stmt ast.MicroflowStatement) []string {
 		add(s.FileDocument)
 	case *ast.SynchronizeStmt:
 		add(s.Variables...)
+	case *ast.AssertStmt:
+		addExpr(s.Expressions()...)
+	case *ast.IncrementCounterStmt:
+		addExpr(s.Expressions()...)
+	case *ast.SetGaugeStmt:
+		addExpr(s.Expressions()...)
 	case *ast.SendEmailStmt:
 		addExpr(s.Expressions()...)
 		if s.Attachment != "" {

@@ -59,6 +59,20 @@ type annotationEmitter struct {
 	// ctx is the describe's context, for the language its text is quoted in
 	// (mdlQuote). nil quotes in the frozen language.
 	ctx *ExecContext
+
+	// links is the flow's note-to-start and note-to-note wiring, stated with
+	// `link:` (ako/mxcli#2670). Built over the whole flow, loop bodies
+	// included, so an overlay keeps the parent's: its labels are fixed before
+	// the walk and the free-note prefix derives the same ones.
+	links *noteLinkGraph
+}
+
+// describeCtx is the describe's context, nil-safe.
+func (e *annotationEmitter) describeCtx() *ExecContext {
+	if e == nil {
+		return nil
+	}
+	return e.ctx
 }
 
 // quote writes a note's or caption's text as a string literal (mdlQuote).
@@ -85,15 +99,22 @@ func buildAnnotationsByTarget(oc *microflows.MicroflowObjectCollection) *annotat
 
 	notes := make(map[model.ID]*microflows.Annotation)
 	collectAnnotationObjects(oc, notes)
+	e.links = buildNoteLinkGraph(oc)
+	*e.nextLabel = len(e.links.labels)
 
+	// A line to the start event or to another note is stated with `link:`,
+	// not by printing the note at its end: it neither attaches the note nor
+	// makes it shared (the stray `id: n1` of ako/mxcli#2670).
 	targetCount := make(map[model.ID]int)
 	for _, af := range oc.AnnotationFlows {
-		targetCount[af.OriginID]++
+		if !e.links.isLink(af) {
+			targetCount[af.OriginID]++
+		}
 	}
 
 	for _, af := range oc.AnnotationFlows {
 		note, ok := notes[af.OriginID]
-		if !ok || note.Caption == "" {
+		if !ok || note.Caption == "" || e.links.isLink(af) {
 			continue
 		}
 		e.byTarget[af.DestinationID] = append(e.byTarget[af.DestinationID], describedAnnotation{
@@ -137,7 +158,7 @@ func (e *annotationEmitter) withOverlay(overlay *annotationEmitter) *annotationE
 	if overlay == nil || len(overlay.byTarget) == 0 {
 		return e
 	}
-	out := &annotationEmitter{labels: e.labels, nextLabel: e.nextLabel, layout: e.layout, ctx: e.ctx}
+	out := &annotationEmitter{labels: e.labels, nextLabel: e.nextLabel, layout: e.layout, ctx: e.ctx, links: e.links}
 	if len(e.byTarget) == 0 {
 		out.byTarget = overlay.byTarget
 		return out
@@ -162,6 +183,12 @@ func (e *annotationEmitter) labelFor(id model.ID) (label string, first bool) {
 	// byTarget) cannot panic on a shared note.
 	if e.labels == nil {
 		e.labels = map[model.ID]string{}
+	}
+	// A note a `link:` points at has its label fixed before the walk, so the
+	// line naming it can be printed before or after the note itself.
+	if fixed := e.links.labelOf(id); fixed != "" {
+		e.labels[id] = fixed
+		return fixed, true
 	}
 	if e.nextLabel == nil {
 		e.nextLabel = new(int)
@@ -194,25 +221,33 @@ func (e *annotationEmitter) lines(target model.ID, activityPos model.Point, targ
 			// A shared note's geometry is always spelled out. Its default
 			// depends on which mention created it, and pinning that down would
 			// couple the two sides far more tightly than it is worth.
-			out = append(out, indentStr+fmt.Sprintf("@annotation(id: %s, text: %s, position: (%d, %d), size: (%d, %d))",
-				label, e.quote(note.Caption), note.Position.X, note.Position.Y, note.Size.Width, note.Size.Height))
+			out = append(out, indentStr+fmt.Sprintf("@annotation(id: %s, text: %s, position: (%d, %d), size: (%d, %d)%s)",
+				label, e.quote(note.Caption), note.Position.X, note.Position.Y, note.Size.Width, note.Size.Height,
+				e.links.params(note.ID)))
 			continue
 		}
 
 		defPos, defSize := defaultAnnotationGeometry(activityPos, i, targetHeight)
 		var params []string
+		if e.links.labelOf(note.ID) != "" {
+			label, _ := e.labelFor(note.ID)
+			params = append(params, "id: "+label, "text: "+e.quote(note.Caption))
+		}
 		if note.Position != defPos {
 			params = append(params, fmt.Sprintf("position: (%d, %d)", note.Position.X, note.Position.Y))
 		}
 		if note.Size != defSize && note.Size != (model.Size{}) {
 			params = append(params, fmt.Sprintf("size: (%d, %d)", note.Size.Width, note.Size.Height))
 		}
-		if len(params) == 0 {
+		linkParams := e.links.params(note.ID)
+		if len(params) == 0 && linkParams == "" {
 			out = append(out, indentStr+fmt.Sprintf("@annotation %s", e.quote(note.Caption)))
 			continue
 		}
-		out = append(out, indentStr+fmt.Sprintf("@annotation(text: %s, %s)",
-			e.quote(note.Caption), strings.Join(params, ", ")))
+		if e.links.labelOf(note.ID) == "" {
+			params = append([]string{"text: " + e.quote(note.Caption)}, params...)
+		}
+		out = append(out, indentStr+"@annotation("+strings.Join(params, ", ")+linkParams+")")
 	}
 	return out
 }
@@ -249,10 +284,15 @@ func collectFreeAnnotations(oc *microflows.MicroflowObjectCollection) []describe
 	}
 	collect(oc)
 
+	links := buildNoteLinkGraph(oc)
 	attached := make(map[model.ID]bool)
 	unstated := make(map[model.ID][]string)
 	for _, af := range oc.AnnotationFlows {
 		if af == nil {
+			continue
+		}
+		if links.isLink(af) {
+			// Stated with `link:` on the note (ako/mxcli#2670).
 			continue
 		}
 		if kind := unstatableNoteEnd(objects[af.DestinationID]); kind == "" {
@@ -303,6 +343,7 @@ func prependFreeAnnotationLines(ctx *ExecContext, oc *microflows.MicroflowObject
 	if len(freeAnnots) == 0 || len(activityLines) == 0 {
 		return activityLines
 	}
+	links := buildNoteLinkGraph(oc)
 
 	prefix := make([]string, 0, len(freeAnnots))
 	for _, note := range freeAnnots {
@@ -317,11 +358,17 @@ func prependFreeAnnotationLines(ctx *ExecContext, oc *microflows.MicroflowObject
 		// A free note is attached to nothing, so there is no activity position
 		// to derive its default from — the writer places it from wherever the
 		// cursor happens to be. Its geometry is therefore always spelled out.
-		line := fmt.Sprintf("@annotation(text: %s, position: (%d, %d)", mdlQuote(ctx, note.Caption), note.Position.X, note.Position.Y)
+		line := "@annotation("
+		if label := links.labelOf(note.ID); label != "" {
+			line += "id: " + label + ", "
+		}
+		line += fmt.Sprintf("text: %s, position: (%d, %d)", mdlQuote(ctx, note.Caption), note.Position.X, note.Position.Y)
 		if note.Size != (model.Size{}) {
 			line += fmt.Sprintf(", size: (%d, %d)", note.Size.Width, note.Size.Height)
 		}
-		prefix = append(prefix, line+")")
+		// `free: true` says what the note is; without it, whether it comes
+		// back free hangs on a layout line following it (ako/mxcli#2826).
+		prefix = append(prefix, line+links.params(note.ID)+", free: true)")
 	}
 	return append(prefix, activityLines...)
 }
@@ -376,7 +423,7 @@ func emitAnchorAnnotation(
 	lines *[]string,
 	indentStr string,
 ) {
-	emitAnchorAnnotationWithActivityMap(obj, flowsByOrigin, flowsByDest, nil, lines, indentStr)
+	emitAnchorAnnotationWithActivityMap(obj, flowsByOrigin, flowsByDest, nil, nil, nil, lines, indentStr)
 }
 
 func emitAnchorAnnotationWithActivityMap(
@@ -384,18 +431,22 @@ func emitAnchorAnnotationWithActivityMap(
 	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
 	flowsByDest map[model.ID][]*microflows.SequenceFlow,
 	activityMap map[model.ID]microflows.MicroflowObject,
+	layout *flowLayoutKeep,
+	ctx *ExecContext,
 	lines *[]string,
 	indentStr string,
 ) {
 	id := obj.GetID()
 
 	if _, isSplit := obj.(*microflows.ExclusiveSplit); isSplit {
-		emitSplitAnchorAnnotation(id, flowsByOrigin, flowsByDest, lines, indentStr, false,
-			mergeExitAnchor(id, flowsByOrigin, activityMap), enumCaseAnchorFragments(id, flowsByOrigin, activityMap)...)
+		entries := branchMergeEntries(id, flowsByOrigin, activityMap, layout)
+		emitSplitAnchorAnnotation(id, flowsByOrigin, flowsByDest, lines, indentStr, false, layout.statesDefaults(),
+			mergeExitAnchor(id, flowsByOrigin, activityMap, layout.statesDefaults()), entries,
+			enumCaseAnchorFragments(ctx, id, flowsByOrigin, activityMap, entries)...)
 		return
 	}
 	if _, isSplit := obj.(*microflows.InheritanceSplit); isSplit {
-		emitSplitAnchorAnnotation(id, flowsByOrigin, flowsByDest, lines, indentStr, true, "")
+		emitSplitAnchorAnnotation(id, flowsByOrigin, flowsByDest, lines, indentStr, true, layout.statesDefaults(), "", nil)
 		return
 	}
 	if loop, isLoop := obj.(*microflows.LoopedActivity); isLoop {
@@ -429,11 +480,13 @@ func emitAnchorAnnotationWithActivityMap(
 		return
 	}
 	defaultFrom := anchorSideKeyword(AnchorRight)
+	// `with layout` states both sides, defaults included (ako/mxcli#2591).
+	explicit := layout.statesDefaults()
 	var parts []string
-	if from != "" && from != defaultFrom {
+	if from != "" && (explicit || from != defaultFrom) {
 		parts = append(parts, "from: "+from)
 	}
-	if to != "" && to != defaultTo {
+	if to != "" && (explicit || to != defaultTo) {
 		parts = append(parts, "to: "+to)
 	}
 	if len(parts) == 0 {
@@ -458,6 +511,14 @@ func emitCurveAnnotation(
 	indentStr string,
 ) {
 	outgoing := flowsByOrigin[obj.GetID()]
+	if _, isSplit := obj.(*microflows.ExclusiveSplit); isSplit {
+		if line, ok := outcomeCurveAnnotation(outgoing); ok {
+			if line != "" {
+				*lines = append(*lines, indentStr+line)
+			}
+			return
+		}
+	}
 	var flow *microflows.SequenceFlow
 	for _, f := range outgoing {
 		if isNonWritableLoopBodyTailFlow(obj.GetID(), f, activityMap) {
@@ -469,17 +530,73 @@ func emitCurveAnnotation(
 	if flow == nil {
 		return
 	}
-	var parts []string
-	if p, ok := controlVectorPair(flow.OriginControlVector); ok {
-		parts = append(parts, "from: "+p)
-	}
-	if p, ok := controlVectorPair(flow.DestinationControlVector); ok {
-		parts = append(parts, "to: "+p)
-	}
+	parts := curveParts(flow)
 	if len(parts) == 0 {
 		return
 	}
 	*lines = append(*lines, indentStr+fmt.Sprintf("@curve(%s)", strings.Join(parts, ", ")))
+}
+
+// curveParts is a flow's stored vectors as `from: (x, y), to: (x, y)`, either
+// left out when straight — or, for a line Studio Pro draws with right angles,
+// `orthogonal` with its segment offsets, `orthogonal: (525, 281)`. Left out, a
+// rebuild drew every orthogonal line as a curve (ako/mxcli#3310).
+func curveParts(f *microflows.SequenceFlow) []string {
+	if f.Orthogonal {
+		if len(f.SegmentPositions) == 0 {
+			return []string{"orthogonal"}
+		}
+		segs := make([]string, len(f.SegmentPositions))
+		for i, s := range f.SegmentPositions {
+			segs[i] = strconv.Itoa(s)
+		}
+		return []string{"orthogonal: (" + strings.Join(segs, ", ") + ")"}
+	}
+	var parts []string
+	if p, ok := controlVectorPair(f.OriginControlVector); ok {
+		parts = append(parts, "from: "+p)
+	}
+	if p, ok := controlVectorPair(f.DestinationControlVector); ok {
+		parts = append(parts, "to: "+p)
+	}
+	return parts
+}
+
+// outcomeCurveAnnotation is a decision's @curve when its true and false flows
+// are shaped differently: `@curve(true: (…), false: (…))`, a straight outcome
+// left out (ako/mxcli#2592). The flat form, which the builder stamps on every
+// outgoing flow, bent a straight vertical false edge when only the true one was
+// curved. ok is false for a decision that is not a true/false pair or whose two
+// flows are shaped alike, which the flat form describes exactly; a "" line
+// with ok means both are straight.
+func outcomeCurveAnnotation(outgoing []*microflows.SequenceFlow) (string, bool) {
+	var trueFlow, falseFlow *microflows.SequenceFlow
+	for _, f := range outgoing {
+		if f.IsErrorHandler {
+			continue
+		}
+		switch flowBranchKey(f) {
+		case "'true'":
+			trueFlow = f
+		case "'false'":
+			falseFlow = f
+		}
+	}
+	if trueFlow == nil || falseFlow == nil {
+		return "", false
+	}
+	t, f := curveParts(trueFlow), curveParts(falseFlow)
+	if strings.Join(t, ", ") == strings.Join(f, ", ") {
+		return "", false
+	}
+	var outcomes []string
+	if len(t) > 0 {
+		outcomes = append(outcomes, "true: ("+strings.Join(t, ", ")+")")
+	}
+	if len(f) > 0 {
+		outcomes = append(outcomes, "false: ("+strings.Join(f, ", ")+")")
+	}
+	return "@curve(" + strings.Join(outcomes, ", ") + ")", true
 }
 
 // emitMergeAnnotation emits @merge(x, y) for the implicit merge node that closes
@@ -522,6 +639,13 @@ func emitMergeAnnotation(
 		return
 	}
 	merge := commonMergeAfter(obj.GetID(), flowsByOrigin, activityMap)
+	if merge == nil && buildsMergeForContinuingBranches(obj, flowsByOrigin) {
+		// A type or enum split with a returning case still gets a merge from
+		// the builder, joining the cases that go on — so its stored position
+		// and size are owed too, or the rebuild drops it onto the first
+		// branch (ako/mxcli#2369).
+		merge = mergeAfterContinuingBranches(obj.GetID(), flowsByOrigin, activityMap)
+	}
 	if merge == nil {
 		return
 	}
@@ -533,6 +657,13 @@ func emitMergeAnnotation(
 		return
 	}
 	p := merge.GetPosition()
+	// The merge's own box when it is not the builder's 40x40: Studio Pro
+	// draws 90x60 and other sizes, which a re-created merge lost and, from
+	// its centre, its position too (ako/mxcli#2369).
+	if sz := objectSize(merge); sz.Width > 0 && sz.Height > 0 && (sz.Width != MergeSize || sz.Height != MergeSize) {
+		*lines = append(*lines, indentStr+fmt.Sprintf("@merge(%d, %d, %d, %d)", p.X, p.Y, sz.Width, sz.Height))
+		return
+	}
 	*lines = append(*lines, indentStr+fmt.Sprintf("@merge(%d, %d)", p.X, p.Y))
 }
 
@@ -562,6 +693,40 @@ func commonMergeAfter(
 	splitID model.ID,
 	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
 	activityMap map[model.ID]microflows.MicroflowObject,
+) microflows.MicroflowObject {
+	return mergeAfterBranches(splitID, flowsByOrigin, activityMap, false)
+}
+
+// buildsMergeForContinuingBranches reports whether the builder closes this
+// split with a merge as soon as any of its cases goes on — a type split, or a
+// split on an enumeration — rather than only when every case does, as for a
+// boolean `if`.
+func buildsMergeForContinuingBranches(obj microflows.MicroflowObject, flowsByOrigin map[model.ID][]*microflows.SequenceFlow) bool {
+	switch obj.(type) {
+	case *microflows.InheritanceSplit:
+		return true
+	case *microflows.ExclusiveSplit:
+		return hasEnumCaseFlows(flowsByOrigin[obj.GetID()])
+	}
+	return false
+}
+
+// mergeAfterContinuingBranches is commonMergeAfter over only the branches that
+// reach a merge at all — a case that returns is left out. At least two must
+// remain: one path alone does not say which downstream merge closes the split.
+func mergeAfterContinuingBranches(
+	splitID model.ID,
+	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
+	activityMap map[model.ID]microflows.MicroflowObject,
+) microflows.MicroflowObject {
+	return mergeAfterBranches(splitID, flowsByOrigin, activityMap, true)
+}
+
+func mergeAfterBranches(
+	splitID model.ID,
+	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
+	activityMap map[model.ID]microflows.MicroflowObject,
+	skipTerminal bool,
 ) microflows.MicroflowObject {
 	const maxNodes = 500
 
@@ -594,7 +759,18 @@ func commonMergeAfter(
 		return order
 	}
 
-	first := reachable(branches[0].DestinationID)
+	var perBranch [][]model.ID
+	for _, b := range branches {
+		r := reachable(b.DestinationID)
+		if skipTerminal && len(r) == 0 {
+			continue
+		}
+		perBranch = append(perBranch, r)
+	}
+	if len(perBranch) < 2 {
+		return nil
+	}
+	first := perBranch[0]
 	if len(first) == 0 {
 		return nil
 	}
@@ -602,8 +778,8 @@ func commonMergeAfter(
 	for _, id := range first {
 		inAll[id] = 1
 	}
-	for _, b := range branches[1:] {
-		for _, id := range reachable(b.DestinationID) {
+	for _, r := range perBranch[1:] {
+		for _, id := range r {
 			if inAll[id] > 0 {
 				inAll[id]++
 			}
@@ -611,7 +787,7 @@ func commonMergeAfter(
 	}
 	// Preserve the first branch's breadth-first order, so "nearest" wins.
 	for _, id := range first {
-		if inAll[id] == len(branches) {
+		if inAll[id] == len(perBranch) {
 			return activityMap[id]
 		}
 	}
@@ -671,7 +847,9 @@ func emitSplitAnchorAnnotation(
 	lines *[]string,
 	indentStr string,
 	preserveDefaultIncoming bool,
+	explicit bool, // `with layout`: state every side, defaults included (ako/mxcli#2591)
 	mergeExitFrom string,
+	mergeEntries map[model.ID]string,
 	caseParts ...string,
 ) {
 	// Incoming flow anchor (where the previous activity's flow lands on the split).
@@ -682,14 +860,16 @@ func emitSplitAnchorAnnotation(
 
 	trueFlow, falseFlow := findBranchFlows(flowsByOrigin[id])
 
-	var trueFrom, trueTo, falseFrom, falseTo string
+	var trueFrom, trueTo, falseFrom, falseTo, trueMerge, falseMerge string
 	if trueFlow != nil {
 		trueFrom = anchorSideKeyword(trueFlow.OriginConnectionIndex)
 		trueTo = anchorSideKeyword(trueFlow.DestinationConnectionIndex)
+		trueMerge = mergeEntries[trueFlow.ID]
 	}
 	if falseFlow != nil {
 		falseFrom = anchorSideKeyword(falseFlow.OriginConnectionIndex)
 		falseTo = anchorSideKeyword(falseFlow.DestinationConnectionIndex)
+		falseMerge = mergeEntries[falseFlow.ID]
 	}
 
 	if inTo == "" && trueFrom == "" && trueTo == "" && falseFrom == "" && falseTo == "" && mergeExitFrom == "" && len(caseParts) == 0 {
@@ -707,13 +887,29 @@ func emitSplitAnchorAnnotation(
 	falseDefaultFroms := []string{anchorSideKeyword(AnchorBottom), anchorSideKeyword(AnchorRight)}
 	falseDefaultTos := []string{anchorSideKeyword(AnchorTop), anchorSideKeyword(AnchorLeft)}
 	splitDefaultIn := anchorSideKeyword(AnchorLeft)
-	if inTo != "" && (preserveDefaultIncoming || inTo != splitDefaultIn) {
+	if inTo != "" && (preserveDefaultIncoming || explicit || inTo != splitDefaultIn) {
 		parts = append(parts, "to: "+inTo)
 	}
-	if p := branchAnchorFragmentWithDefaultSides("true", trueFrom, trueTo, trueDefaultFroms, trueDefaultTos); p != "" {
+	// A boolean outcome the case fragments already name carries its own
+	// `merge:` there; a second `true:` entry would contradict it.
+	for _, cp := range caseParts {
+		switch {
+		case strings.HasPrefix(cp, "true:"):
+			trueMerge = ""
+		case strings.HasPrefix(cp, "false:"):
+			falseMerge = ""
+		}
+	}
+	branchFragment := func(label, from, to string, defaultFroms, defaultTos []string) string {
+		if explicit {
+			return branchAnchorFragment(label, from, to)
+		}
+		return branchAnchorFragmentWithDefaultSides(label, from, to, defaultFroms, defaultTos)
+	}
+	if p := withMergeSide(branchFragment("true", trueFrom, trueTo, trueDefaultFroms, trueDefaultTos), "true", trueMerge); p != "" {
 		parts = append(parts, p)
 	}
-	if p := branchAnchorFragmentWithDefaultSides("false", falseFrom, falseTo, falseDefaultFroms, falseDefaultTos); p != "" {
+	if p := withMergeSide(branchFragment("false", falseFrom, falseTo, falseDefaultFroms, falseDefaultTos), "false", falseMerge); p != "" {
 		parts = append(parts, p)
 	}
 	parts = append(parts, caseParts...)
@@ -734,10 +930,14 @@ func emitSplitAnchorAnnotation(
 //
 // Only an if (a split with true/false branches) has this slot; the merge is
 // found the way @merge finds it, so the two annotations name the same node.
+//
+// keepDefault (`with layout`, ako/mxcli#2591) returns the default right side
+// too.
 func mergeExitAnchor(
 	splitID model.ID,
 	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
 	activityMap map[model.ID]microflows.MicroflowObject,
+	keepDefault bool,
 ) string {
 	if activityMap == nil {
 		return ""
@@ -753,7 +953,7 @@ func mergeExitAnchor(
 		if flow.IsErrorHandler {
 			continue
 		}
-		if flow.OriginConnectionIndex == AnchorRight {
+		if flow.OriginConnectionIndex == AnchorRight && !keepDefault {
 			return ""
 		}
 		return anchorSideKeyword(flow.OriginConnectionIndex)
@@ -782,10 +982,17 @@ func hasEnumCaseFlow(flows []*microflows.SequenceFlow) bool {
 // place in describe order, the branch count, where split and target stand — so
 // an ordinary CASE gets no entries. `to:` is only written for a flow into a
 // merge: one into an activity is carried by that activity's own `@anchor(to:)`.
+//
+// The defaults are the layout style's (ako/mxcli#3122): under
+// `case-split: first-right-rest-columns` the first outcome leaves the right
+// corner and every other one the bottom, so a side the script wrote that only
+// the lane layout draws by itself still has to be stated.
 func enumCaseAnchorFragments(
+	ctx *ExecContext,
 	splitID model.ID,
 	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
 	activityMap map[model.ID]microflows.MicroflowObject,
+	mergeEntries map[model.ID]string,
 ) []string {
 	split := activityMap[splitID]
 	if split == nil {
@@ -797,7 +1004,7 @@ func enumCaseAnchorFragments(
 	}
 	var branches []branch
 	byDest := map[model.ID]int{}
-	for _, f := range orderedEnumSplitFlows(findNormalFlows(flowsByOrigin[splitID]), activityMap) {
+	for _, f := range orderedEnumSplitFlowsFor(ctx, findNormalFlows(flowsByOrigin[splitID]), activityMap) {
 		if _, ok := enumCaseValue(f); !ok {
 			continue
 		}
@@ -819,6 +1026,8 @@ func enumCaseAnchorFragments(
 		ys[i] = targetOf(b.dest).Y
 	}
 	origins := enumSplitOriginAnchors(ys, split.GetPosition().Y)
+	columns := describesCaseColumns(ctx) && len(branches) > 1
+	closing := closingMergeID(split, flowsByOrigin, activityMap)
 
 	var out []string
 	for i, b := range branches {
@@ -827,15 +1036,32 @@ func enumCaseAnchorFragments(
 			slot.origin = origins[i]
 		}
 		_, intoMerge := activityMap[b.dest].(*microflows.ExclusiveMerge)
-		for _, f := range b.flows {
+		for k, f := range b.flows {
 			def := &microflows.SequenceFlow{}
 			slot.apply(def, split.GetPosition(), targetOf(b.dest))
+			if columns {
+				// As addEnumSplit draws them: the first outcome along the
+				// line, the others down into their columns; an empty column
+				// straight into the closing merge's bottom.
+				def.OriginConnectionIndex, def.DestinationConnectionIndex = AnchorRight, AnchorLeft
+				if i > 0 {
+					def.OriginConnectionIndex, def.DestinationConnectionIndex = AnchorBottom, AnchorTop
+					if b.dest == closing {
+						def.DestinationConnectionIndex = AnchorBottom
+					}
+				}
+			}
 			var inner []string
 			if f.OriginConnectionIndex != def.OriginConnectionIndex {
 				inner = append(inner, "from: "+anchorSideKeyword(f.OriginConnectionIndex))
 			}
 			if intoMerge && f.DestinationConnectionIndex != def.DestinationConnectionIndex {
 				inner = append(inner, "to: "+anchorSideKeyword(f.DestinationConnectionIndex))
+			}
+			// The outcome's body shares one tail into the merge, so its side
+			// is written once, on the first of the outcome's values.
+			if k == 0 && mergeEntries[f.ID] != "" {
+				inner = append(inner, "merge: "+mergeEntries[f.ID])
 			}
 			if len(inner) > 0 {
 				value, _ := enumCaseValue(f)
@@ -844,6 +1070,92 @@ func enumCaseAnchorFragments(
 		}
 	}
 	return out
+}
+
+// withMergeSide adds `merge: side` to a branch's `label: (…)` fragment, making
+// one when the branch's own sides are all default (ako/mxcli#2851).
+func withMergeSide(fragment, label, side string) string {
+	if side == "" {
+		return fragment
+	}
+	if fragment == "" {
+		return fmt.Sprintf("%s: (merge: %s)", label, side)
+	}
+	return strings.TrimSuffix(fragment, ")") + ", merge: " + side + ")"
+}
+
+// branchMergeEntries returns, keyed by the ID of the flow that leaves the split
+// for a branch, the side that branch's last flow enters the closing merge by —
+// for every branch whose side a description must state (ako/mxcli#2851). The
+// edge has no statement of its own: the merge is not written, and the branch's
+// last statement owns only the side its flow leaves by.
+//
+// Only a canonical description can tell: it states the side when the rebuild
+// would draw it elsewhere (flowLayoutKeep.mergeEntry). The builder's default
+// depends on the split's layout — a CASE stack, columns, a row — which no
+// geometry rule here reproduces, and a guess printed a `merge:` on every CASE,
+// so a description with no keep set states none. A branch that goes straight
+// into the merge has no such edge: its `to:` is that side.
+func branchMergeEntries(
+	splitID model.ID,
+	flowsByOrigin map[model.ID][]*microflows.SequenceFlow,
+	activityMap map[model.ID]microflows.MicroflowObject,
+	layout *flowLayoutKeep,
+) map[model.ID]string {
+	if activityMap == nil || layout == nil {
+		return nil
+	}
+	merge := commonMergeAfter(splitID, flowsByOrigin, activityMap)
+	if merge == nil {
+		merge = mergeAfterContinuingBranches(splitID, flowsByOrigin, activityMap)
+	}
+	if merge == nil {
+		return nil
+	}
+	mergeID := merge.GetID()
+	var out map[model.ID]string
+	for _, first := range findNormalFlows(flowsByOrigin[splitID]) {
+		if first.DestinationID == mergeID {
+			continue
+		}
+		entry := branchEntryInto(first.DestinationID, splitID, mergeID, flowsByOrigin)
+		if entry == nil {
+			continue
+		}
+		if layout.statesMergeEntry(entry.ID) {
+			if out == nil {
+				out = map[model.ID]string{}
+			}
+			out[first.ID] = anchorSideKeyword(entry.DestinationConnectionIndex)
+		}
+	}
+	return out
+}
+
+// branchEntryInto returns the flow by which the branch starting at start
+// reaches mergeID, or nil when it does not (it returns, or joins elsewhere).
+// The walk stays inside the branch: it does not pass the split or the merge.
+func branchEntryInto(start, splitID, mergeID model.ID, flowsByOrigin map[model.ID][]*microflows.SequenceFlow) *microflows.SequenceFlow {
+	const maxNodes = 500
+	seen := map[model.ID]bool{splitID: true, mergeID: true, start: true}
+	queue := []model.ID{start}
+	for len(queue) > 0 && len(seen) < maxNodes {
+		id := queue[0]
+		queue = queue[1:]
+		for _, f := range flowsByOrigin[id] {
+			if f.IsErrorHandler {
+				continue
+			}
+			if f.DestinationID == mergeID {
+				return f
+			}
+			if !seen[f.DestinationID] {
+				seen[f.DestinationID] = true
+				queue = append(queue, f.DestinationID)
+			}
+		}
+	}
+	return nil
 }
 
 // branchAnchorFragment builds a `key: (from: X, to: Y)` fragment for a branch
@@ -1027,6 +1339,28 @@ func captionIsCondition(split *microflows.ExclusiveSplit) bool {
 	return ok && split.Caption == cond.Expression
 }
 
+// resizedBox returns an activity's or a split's box when it is not the size
+// the builder draws it — 120x60 for an activity and a `split type`, 90x60 for
+// a decision, which are Studio Pro's activity and decision defaults — and
+// false for every other object or a default box.
+func resizedBox(obj microflows.MicroflowObject) (model.Size, bool) {
+	var def model.Size
+	switch obj.(type) {
+	case *microflows.ActionActivity, *microflows.InheritanceSplit:
+		// The builder draws a `split type` at an activity's size.
+		def = model.Size{Width: ActivityWidth, Height: ActivityHeight}
+	case *microflows.ExclusiveSplit:
+		def = model.Size{Width: SplitWidth, Height: SplitHeight}
+	default:
+		return model.Size{}, false
+	}
+	sz := objectSize(obj)
+	if sz.Width <= 0 || sz.Height <= 0 || sz == def {
+		return model.Size{}, false
+	}
+	return sz, true
+}
+
 // emitObjectAnnotations emits @position, @caption, @color, @annotation, and
 // @anchor lines for a microflow object before its statement.
 //
@@ -1048,6 +1382,17 @@ func emitObjectAnnotations(
 	layout := annotationsByTarget.layoutKeep()
 	if layout.keepsPosition(currentID) {
 		*lines = append(*lines, indentStr+fmt.Sprintf("@position(%d, %d)", pos.X, pos.Y))
+		// A loop's box, which the builder would otherwise fit to its body
+		// and grow into its neighbours (ako/mxcli#2369).
+		if loop, ok := obj.(*microflows.LoopedActivity); ok && loop.Size.Width > 0 && loop.Size.Height > 0 {
+			*lines = append(*lines, indentStr+fmt.Sprintf("@size(%d, %d)", loop.Size.Width, loop.Size.Height))
+		}
+	}
+	// A resized activity or decision (ako/mxcli#2589). Only a box that is not
+	// the builder's default is authored, and only that one is printed — a size
+	// is no position, so it is kept whether or not the position is derived.
+	if sz, ok := resizedBox(obj); ok {
+		*lines = append(*lines, indentStr+fmt.Sprintf("@size(%d, %d)", sz.Width, sz.Height))
 	}
 
 	if flowsByOrigin != nil && flowsByDest != nil {
@@ -1057,7 +1402,7 @@ func emitObjectAnnotations(
 		// An if's anchor also carries the flow out of its closing merge, which
 		// has no statement of its own — so a pinned merge keeps the if's anchor.
 		if layout.keepsAnchor(currentID) || layout.keepsAnchor(closingMergeID(obj, flowsByOrigin, activityMap)) {
-			emitAnchorAnnotationWithActivityMap(obj, flowsByOrigin, flowsByDest, activityMap, lines, indentStr)
+			emitAnchorAnnotationWithActivityMap(obj, flowsByOrigin, flowsByDest, activityMap, layout, annotationsByTarget.describeCtx(), lines, indentStr)
 		}
 		if layout.keepsCurve(currentID) {
 			emitCurveAnnotation(obj, flowsByOrigin, activityMap, lines, indentStr)
@@ -1088,6 +1433,11 @@ func emitObjectAnnotations(
 	// No @caption for a LoopedActivity: the metamodel declares none on it, so a
 	// stored loop never carries one and this only ever emitted MDL that check
 	// would then report as MDL042 (mendixlabs/mxcli#1187).
+
+	// @documentation, on the four kinds that store it (ako/mxcli#2328).
+	if doc := activityDocumentation(obj); doc != "" {
+		*lines = append(*lines, indentStr+"@documentation "+annotationsByTarget.quote(doc))
+	}
 
 	// @annotation (attached Annotation objects)
 	*lines = append(*lines, annotationsByTarget.lines(currentID, pos, objectHeight(obj), indentStr)...)
@@ -1330,6 +1680,7 @@ func traverseFlow(
 		}
 		if mergeHasLoopBackEdge(currentID, flowsByOrigin) {
 			visited[currentID] = true
+			*lines = append(*lines, whileHeaderAnnotations(obj, annotationsByTarget, strings.Repeat("  ", indent))...)
 			*lines = append(*lines, strings.Repeat("  ", indent)+"while true")
 			*lines = append(*lines, strings.Repeat("  ", indent)+"begin")
 			for _, flow := range findNormalFlows(flowsByOrigin[currentID]) {
@@ -1479,6 +1830,11 @@ func traverseFlow(
 		return
 	}
 
+	// The end the body falls through to, left implicit (flowLayoutKeep.implicitEnd).
+	if annotationsByTarget.layoutKeep().leavesImplicit(currentID) {
+		return
+	}
+
 	// Regular activity
 	startLine := len(*lines) + headerLineCount
 	normalFlows := findNormalFlows(flowsByOrigin[currentID])
@@ -1558,6 +1914,7 @@ func traverseFlowUntilMerge(
 		// cycle too, but it is that loop's back-edge, not a loop of its own.
 		if !visited[currentID] && mergeIsUndescribedLoopHeader(currentID, mergeID, flowsByOrigin, visited) {
 			visited[currentID] = true
+			*lines = append(*lines, whileHeaderAnnotations(activityMap[currentID], annotationsByTarget, strings.Repeat("  ", indent))...)
 			*lines = append(*lines, strings.Repeat("  ", indent)+"while true")
 			*lines = append(*lines, strings.Repeat("  ", indent)+"begin")
 			for _, flow := range findNormalFlows(flowsByOrigin[currentID]) {
@@ -1692,6 +2049,11 @@ func traverseFlowUntilMerge(
 		for _, flow := range flows {
 			traverseFlowUntilMerge(ctx, flow.DestinationID, mergeID, activityMap, flowsByOrigin, flowsByDest, splitMergeMap, visited, entityNames, microflowNames, lines, indent, sourceMap, headerLineCount, annotationsByTarget, labels)
 		}
+		return
+	}
+
+	// The end the body falls through to, left implicit (flowLayoutKeep.implicitEnd).
+	if annotationsByTarget.layoutKeep().leavesImplicit(currentID) {
 		return
 	}
 
@@ -1910,6 +2272,7 @@ func emitJoinAsLoopHeader(
 		return false
 	}
 	visited[joinID] = true
+	*lines = append(*lines, whileHeaderAnnotations(activityMap[joinID], annotationsByTarget, strings.Repeat("  ", indent))...)
 	*lines = append(*lines, strings.Repeat("  ", indent)+"while true")
 	*lines = append(*lines, strings.Repeat("  ", indent)+"begin")
 	for _, flow := range findNormalFlows(flowsByOrigin[joinID]) {
@@ -2106,12 +2469,104 @@ func emitLoopBody(
 	}
 
 	// Traverse the loop body
+	bodyStart := len(*lines)
 	if firstID != "" {
 		loopVisited := make(map[model.ID]bool)
 		// Build split→merge map for ExclusiveSplit handling inside the loop
 		loopSplitMergeMap := findSplitMergePoints(ctx, loop.ObjectCollection, loopActivityMap)
 		traverseLoopBody(ctx, firstID, loopActivityMap, loopFlowsByOrigin, loopFlowsByDest, loopSplitMergeMap, loopVisited, entityNames, microflowNames, lines, indent+1, sourceMap, headerLineCount, loopAnnotationsByTarget, mergeLabels{})
 	}
+	insertLoopFreeNoteLines(ctx, loop.ObjectCollection, loopAnnotationsByTarget, lines, bodyStart, indent+1)
+}
+
+// insertLoopFreeNoteLines describes the notes on a loop body's canvas that are
+// attached to nothing (upstream mendixlabs/mxcli#2248). The top-level free-note
+// prefix only reads the microflow's own collection, and the body traversal
+// only prints notes attached to an activity, so such a note was dropped from
+// DESCRIBE without a word. It is printed as `free: true` ahead of the body's
+// first statement, which the builder places on the loop's own canvas.
+//
+// A body with no statement has nothing to carry an annotation, so the note is
+// named in a warning instead.
+func insertLoopFreeNoteLines(
+	ctx *ExecContext,
+	oc *microflows.MicroflowObjectCollection,
+	notes *annotationEmitter,
+	lines *[]string,
+	bodyStart, indent int,
+) {
+	free := loopFreeNotes(oc, notes)
+	if len(free) == 0 {
+		return
+	}
+	var links *noteLinkGraph
+	if notes != nil {
+		links = notes.links
+	}
+	indentStr := strings.Repeat("  ", indent)
+	var add []string
+	if len(*lines) == bodyStart {
+		for _, n := range free {
+			add = append(add, indentStr+fmt.Sprintf(
+				"-- WARNING: the note %s sits in this loop body, which has no statement to carry it. "+
+					"Re-executing this description drops the note",
+				commentLine(mdlQuote(ctx, n.Caption))))
+		}
+	} else {
+		for _, n := range free {
+			line := "@annotation("
+			if label := links.labelOf(n.ID); label != "" {
+				line += "id: " + label + ", "
+			}
+			line += fmt.Sprintf("text: %s, position: (%d, %d)", mdlQuote(ctx, n.Caption), n.Position.X, n.Position.Y)
+			if n.Size != (model.Size{}) {
+				line += fmt.Sprintf(", size: (%d, %d)", n.Size.Width, n.Size.Height)
+			}
+			add = append(add, indentStr+line+links.params(n.ID)+", free: true)")
+		}
+	}
+	rest := append([]string(nil), (*lines)[bodyStart:]...)
+	*lines = append(append((*lines)[:bodyStart], add...), rest...)
+}
+
+// loopFreeNotes returns the captioned notes held directly by a loop body's
+// collection that no annotation flow attaches to an activity: not the ones
+// the emitter files under a target (parent and loop flows alike), nor ones a
+// flow in a nested loop's collection attaches.
+func loopFreeNotes(oc *microflows.MicroflowObjectCollection, notes *annotationEmitter) []*microflows.Annotation {
+	if oc == nil {
+		return nil
+	}
+	attached := map[model.ID]bool{}
+	if notes != nil {
+		for _, ds := range notes.byTarget {
+			for _, d := range ds {
+				attached[d.ID] = true
+			}
+		}
+	}
+	var nested func(c *microflows.MicroflowObjectCollection)
+	nested = func(c *microflows.MicroflowObjectCollection) {
+		for _, o := range c.Objects {
+			if l, ok := o.(*microflows.LoopedActivity); ok && l.ObjectCollection != nil {
+				for _, af := range l.ObjectCollection.AnnotationFlows {
+					if af != nil && (notes == nil || !notes.links.isLink(af)) {
+						attached[af.OriginID] = true
+					}
+				}
+				nested(l.ObjectCollection)
+			}
+		}
+	}
+	nested(oc)
+
+	var out []*microflows.Annotation
+	for _, o := range oc.Objects {
+		if a, ok := o.(*microflows.Annotation); ok && a.Caption != "" && !attached[a.ID] {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func collectLoopObjectIDs(oc *microflows.MicroflowObjectCollection) map[model.ID]bool {
@@ -2290,17 +2745,17 @@ func emitEnumSplitStatement(
 	branchByDestination := map[model.ID]int{}
 	var elseFlow *microflows.SequenceFlow
 	for _, flow := range orderedEnumSplitFlowsFor(ctx, findNormalFlows(flowsByOrigin[currentID]), activityMap) {
-		caseValue, ok := enumCaseValue(flow)
-		if !ok {
+		values := enumCaseValues(flow)
+		if len(values) == 0 {
 			elseFlow = flow
 			continue
 		}
 		if idx, ok := branchByDestination[flow.DestinationID]; ok {
-			branches[idx].values = append(branches[idx].values, caseValue)
+			branches[idx].values = append(branches[idx].values, values...)
 			continue
 		}
 		branchByDestination[flow.DestinationID] = len(branches)
-		branches = append(branches, enumBranch{values: []string{caseValue}, flow: flow})
+		branches = append(branches, enumBranch{values: values, flow: flow})
 	}
 
 	// Bodies traverse at indent+2, one level in from their `when` at indent+1.
@@ -2445,6 +2900,24 @@ func enumCaseValue(flow *microflows.SequenceFlow) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// enumCaseValues is every enumeration value a flow carries: the first, and
+// the further ones of a flow Studio Pro drew with several selected
+// (ako/mxcli#3009). describe printed only the first, so a rebuild from its
+// output lost the others.
+func enumCaseValues(flow *microflows.SequenceFlow) []string {
+	first, ok := enumCaseValue(flow)
+	if !ok {
+		return nil
+	}
+	out := []string{first}
+	for _, cv := range flow.ExtraCaseValues {
+		if v, ok := enumCaseValue(&microflows.SequenceFlow{CaseValue: cv}); ok {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func inheritanceCaseName(flow *microflows.SequenceFlow, entityNames map[model.ID]string) (string, bool) {
@@ -2703,8 +3176,16 @@ func flowLooksLikeGuardContinuation(
 	if dest == nil {
 		return false
 	}
-	switch dest.(type) {
-	case *microflows.EndEvent, *microflows.ErrorEvent:
+	// A false flow straight into an error event is an if/else. One straight
+	// into an end event is either: `if c then return a; end if; return b;`
+	// and `if c then return a; else return b; end if;` build the same split,
+	// and only the layout tells which was written. The builder draws a
+	// guard's final end straight on from the split and an else's below it,
+	// the same as any other guard continuation, so the end is judged by the
+	// layout below. Read as an if/else, a guard before the final return
+	// described with both ends and an anchor pinned, and `layout flows`
+	// moved them; the diff reads either spelling as the guard (canonicalFlow).
+	if _, ok := dest.(*microflows.ErrorEvent); ok {
 		return false
 	}
 	// Builder-generated guard continuations sit on the split's horizontal
@@ -2882,13 +3363,6 @@ func hasCustomErrorHandler(errType microflows.ErrorHandlingType) bool {
 // deletes the handler from the model (mendixlabs/mxcli#1078).
 func getActionErrorHandlingType(activity *microflows.ActionActivity) microflows.ErrorHandlingType {
 	if activity == nil || activity.Action == nil {
-		return ""
-	}
-
-	// The one deliberate exclusion: the field is stored, but Mendix refuses a
-	// custom handler on this action (CE6035), so reporting it would render a
-	// block that cannot be executed back.
-	if _, ok := activity.Action.(*microflows.RestOperationCallAction); ok {
 		return ""
 	}
 
@@ -3076,7 +3550,7 @@ func collectErrorHandlerStatementSpans(
 		} else if stmt := formatActivity(ctx, obj, entityNames, microflowNames); stmt != "" {
 			start := len(statements)
 			notes(obj, indentStr)
-			statements = append(statements, indentStr+stmt)
+			statements = append(statements, indentStr+withHandlerBodyErrorSuffix(obj, stmt))
 			spans = append(spans, errorHandlerSpan{id: id, start: start, end: len(statements) - 1})
 		}
 		for _, flow := range findNormalFlows(flowsByOrigin[id]) {
@@ -3086,6 +3560,23 @@ func collectErrorHandlerStatementSpans(
 
 	traverse(startID, stopID, 0)
 	return statements, spans
+}
+
+// withHandlerBodyErrorSuffix adds an activity's own `on error continue` to a
+// statement printed inside an error handler. The main describer adds it in
+// emitActivityStatement; this smaller one printed the bare statement, so a
+// rebuild from DESCRIBE stored the default Rollback (ako/mxcli#3144). A custom
+// handler nested in a handler is not described here: its suffix needs a block.
+func withHandlerBodyErrorSuffix(obj microflows.MicroflowObject, stmt string) string {
+	errType := getActionErrorHandlingType(activity(obj))
+	if hasCustomErrorHandler(errType) {
+		return stmt
+	}
+	suffix := formatErrorHandlingSuffix(errType)
+	if suffix == "" {
+		return stmt
+	}
+	return strings.TrimSuffix(strings.TrimSpace(stmt), ";") + suffix + ";"
 }
 
 func findErrorHandlerSplitMergePoints(
@@ -3222,4 +3713,139 @@ func joinCrossedMerge(id model.ID, labels mergeLabels, lines *[]string, indent i
 func isLabelledMerge(id model.ID, labels mergeLabels) bool {
 	_, ok := labels.of(id)
 	return ok
+}
+
+// activityDocumentation is the documentation an activity, decision or loop
+// stores, or "".
+func activityDocumentation(obj microflows.MicroflowObject) string {
+	switch a := obj.(type) {
+	case *microflows.ActionActivity:
+		return a.Documentation
+	case *microflows.ExclusiveSplit:
+		return a.Documentation
+	case *microflows.InheritanceSplit:
+		return a.Documentation
+	case *microflows.LoopedActivity:
+		return a.Documentation
+	}
+	return ""
+}
+
+// whileHeaderAnnotations places a `while true`'s loop-head merge: its
+// @position, and its @size when it is not the builder's 40x40. Neither was
+// written, so a re-created manual loop's merge was put where the builder
+// computed and drawn 40x40 (ako/mxcli#2369).
+func whileHeaderAnnotations(merge microflows.MicroflowObject, annotationsByTarget *annotationEmitter, indentStr string) []string {
+	if merge == nil || !annotationsByTarget.layoutKeep().keepsPosition(merge.GetID()) {
+		return nil
+	}
+	p := merge.GetPosition()
+	out := []string{indentStr + fmt.Sprintf("@position(%d, %d)", p.X, p.Y)}
+	if sz := objectSize(merge); sz.Width > 0 && sz.Height > 0 && (sz.Width != MergeSize || sz.Height != MergeSize) {
+		out = append(out, indentStr+fmt.Sprintf("@size(%d, %d)", sz.Width, sz.Height))
+	}
+	return out
+}
+
+// noteLinkGraph is the part of a flow's note wiring MDL states with `link:`: a
+// line from a note to the start event or to another note (ako/mxcli#2670).
+// Neither end prints an `@annotation` of the line's own, so describe used to
+// drop the one (with a warning) and the other (without).
+//
+// Built over the whole flow, loop bodies included, so both describe paths —
+// the free-note prefix and the activity walk — derive the same labels.
+type noteLinkGraph struct {
+	// links lists, per origin note, the far ends of its lines, in stored order.
+	links map[model.ID][]model.ID
+	// start is the start event's ID.
+	start map[model.ID]bool
+	// labels names each note a line ends on, n1… in stored order. They come
+	// before any label the walk assigns, which numbers on from them.
+	labels map[model.ID]string
+	// flows are the AnnotationFlows the graph states.
+	flows map[*microflows.AnnotationFlow]bool
+}
+
+func buildNoteLinkGraph(oc *microflows.MicroflowObjectCollection) *noteLinkGraph {
+	g := &noteLinkGraph{
+		links:  map[model.ID][]model.ID{},
+		start:  map[model.ID]bool{},
+		labels: map[model.ID]string{},
+		flows:  map[*microflows.AnnotationFlow]bool{},
+	}
+	objects := map[model.ID]microflows.MicroflowObject{}
+	var flows []*microflows.AnnotationFlow
+	var collect func(c *microflows.MicroflowObjectCollection)
+	collect = func(c *microflows.MicroflowObjectCollection) {
+		if c == nil {
+			return
+		}
+		flows = append(flows, c.AnnotationFlows...)
+		for _, o := range c.Objects {
+			if o == nil {
+				continue
+			}
+			objects[o.GetID()] = o
+			if loop, ok := o.(*microflows.LoopedActivity); ok {
+				collect(loop.ObjectCollection)
+			}
+		}
+	}
+	collect(oc)
+	for _, af := range flows {
+		if af == nil {
+			continue
+		}
+		origin, ok := objects[af.OriginID].(*microflows.Annotation)
+		if !ok || origin.Caption == "" {
+			continue
+		}
+		switch dest := objects[af.DestinationID].(type) {
+		case *microflows.StartEvent:
+			g.start[dest.ID] = true
+		case *microflows.Annotation:
+			// A note with no text is never described, so a line to it has
+			// no label to name: left to the warning it had.
+			if dest.Caption == "" || dest.ID == origin.ID {
+				continue
+			}
+			if g.labels[dest.ID] == "" {
+				g.labels[dest.ID] = fmt.Sprintf("n%d", len(g.labels)+1)
+			}
+		default:
+			continue
+		}
+		g.links[origin.ID] = append(g.links[origin.ID], af.DestinationID)
+		g.flows[af] = true
+	}
+	return g
+}
+
+// isLink reports whether af is a line the graph states with `link:`.
+func (g *noteLinkGraph) isLink(af *microflows.AnnotationFlow) bool {
+	return g != nil && g.flows[af]
+}
+
+// labelOf is the label a `link:` names id by, or "".
+func (g *noteLinkGraph) labelOf(id model.ID) string {
+	if g == nil {
+		return ""
+	}
+	return g.labels[id]
+}
+
+// params renders the `, link: …` parameters of the note id, or "".
+func (g *noteLinkGraph) params(id model.ID) string {
+	if g == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, dest := range g.links[id] {
+		if g.start[dest] {
+			b.WriteString(", link: " + noteLinkStart)
+			continue
+		}
+		b.WriteString(", link: " + g.labels[dest])
+	}
+	return b.String()
 }

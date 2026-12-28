@@ -10,6 +10,7 @@ package mpr
 import (
 	"fmt"
 	"github.com/mendixlabs/mxcli/modelsdk/bsoncompat"
+	"github.com/mendixlabs/mxcli/modelsdk/canon"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"strings"
 
@@ -27,6 +28,9 @@ func (r *Reader) GetRawUnit(id model.ID) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The raw-map consumers walk workflow boundary events in the 11.16 shape;
+	// an 11.17 unit stores them in containers (ako/mxcli#2616).
+	contents = canon.LowerBoundaryEventContainers(contents)
 	var raw map[string]any
 	if err := bsoncompat.UnmarshalDocMap(contents, &raw); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal BSON: %w", err)
@@ -156,6 +160,10 @@ func rawUnitBSONType(objectType string) string {
 		return "Forms$Snippet"
 	case "layout":
 		return "Forms$Layout"
+	case "buildingblock", "building-block":
+		return "Forms$BuildingBlock"
+	case "pagetemplate", "page-template":
+		return "Forms$PageTemplate"
 	case "constant":
 		return "Constants$Constant"
 	case "workflow":
@@ -166,6 +174,8 @@ func rawUnitBSONType(objectType string) string {
 		return "JavaActions$JavaAction"
 	case "javascriptaction":
 		return "JavaScriptActions$JavaScriptAction"
+	case "mlmapping":
+		return "MLMappings$MLMappingDocument"
 	case "":
 		return ""
 	default:

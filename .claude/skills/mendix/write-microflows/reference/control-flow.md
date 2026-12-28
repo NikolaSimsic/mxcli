@@ -33,6 +33,27 @@ end if;
 
 **Important**: Always close with `end if` (not just `end`).
 
+**Caption a decision with a phrase, not its condition.** Studio Pro draws a
+decision's caption inside the diamond, and an `if` with no `@caption` is
+captioned with its whole condition, so `$Stints != empty and
+length($Stints/json) >= 2` wraps mid-token in a box sized for a few words, and
+repeats what the decision's Expression field already shows (ako/mxcli#2685).
+Write a short question or condition in plain words:
+
+```mdl
+@caption 'Has stints?'
+if $Stints != empty and length($Stints/json) >= 2 then
+  set $N = $N + 1;
+end if;
+```
+
+`check` reports an `if` whose condition uses `and`/`or` or is longer than 40
+characters and has no `@caption` (MDL-CAPTION01, info), and `mxcli lint`
+reports a stored decision captioned with such a condition (CONV012). A short
+single test (`$Count > 0`, `$Order/Status = Shop.Status.Open`) reads well as
+its own caption and needs none. `@caption ''` stores an empty caption on
+purpose and is not reported.
+
 ### Enumeration Comparisons
 
 **CRITICAL**: When comparing enumeration values, use the fully qualified enumeration value, NOT a string literal.
@@ -70,8 +91,8 @@ one microflow per row, `mx check` read per construct):
 |---------|-----------|------|
 | Comparison in a decision — `if $O/Status = 'Draft'` | ❌ **CE0117** | The one that bites |
 | Concatenation — `'x' + $O/Status` | ❌ **CE0117** | Use `getCaption()` / `toString()` |
-| `change $O (Status = 'Draft')` | ✅ accepted | Slot is already enum-typed |
-| `create M.E (Status = 'Draft')` | ✅ accepted | Same |
+| `change $O (Status = 'Draft')` | ✅ accepted | exec writes the bare literal as `M.OrderStatus.Draft` |
+| `create M.E (Status = 'Draft')` | ✅ accepted | Same — but only the bare literal, and only a value **name** of the enumeration: `'Drafft'` is stored as `M.OrderStatus.Drafft`, **CE1613** (11.14.0), which `mxcli check -p` refuses as E001 naming the values |
 | Attribute `DEFAULT 'Draft'` | ✅ accepted | Documented as the legacy form |
 | XPath constraint `[Status = 'Draft']` | ✅ accepted | Enums are strings at DB level |
 
@@ -331,7 +352,7 @@ commit $Product;
 - `@position` always appears in DESCRIBE output; `@caption` only when custom; `@color` only when not Default
 - DESCRIBE MICROFLOW shows `@` annotations before their activities
 - `@anchor(from: X, to: Y)` names two different flows: `from:` is the side the flow **leaving** the statement starts from, `to:` the side the flow **arriving** at it enters by. An annotation never reaches the far end of its own outgoing flow — that end is the next statement's `to:`. A straight vertical edge from A down to B is `@anchor(from: bottom)` on A **and** `@anchor(to: top)` on B; `@anchor(from: bottom, to: top)` on A alone bends both of A's edges and leaves B entered on the left (ako/mxcli#1279). A `return`'s `from:` does nothing (an end event has no outgoing flow).
-- On a `case`, `@anchor(Open: (from: right), (empty): (from: bottom, to: top))` names each outcome's edge by its `when` value; an unnamed outcome keeps its default (up to three outcomes: top, right, bottom in `when` order). `true:`/`false:` on a `case`, or a value key on anything else, is refused (MDL092) (ako/mxcli#1492).
+- On a `case`, `@anchor(Open: (from: right), (empty): (from: bottom, to: top))` names each outcome's edge by its `when` value; an unnamed outcome keeps its default (up to three outcomes: top, right, bottom in `when` order). `true:`/`false:` on a `case`, or a value key on anything else, is refused (MDL092) (ako/mxcli#1492). An `if` branch or `case` outcome entry also takes `merge: <side>`, the side its **last** flow enters the closing merge by (ako/mxcli#2851); a loop's `iterator:`/`tail:` does not.
 - `@anchor(from: X)` is the side the flow **leaving** a statement starts from. On an `if` that is the flow out of its closing merge (the merge has no statement of its own, just as its position rides on the if as `@merge`); the if's `to:` is its incoming flow and `true:` / `false:` its branches. `@anchor(from: bottom, to: top, …)` on an if is how DESCRIBE writes a decision whose merge drops onto the next row (#767)
 - `@start(x, y)` positions the **start event** and goes on the first statement, because the start has no statement of its own. Omit it and the start is derived — one spacing unit (160) left of the first activity, on its centre line — and a rewrite re-derives it so the start follows the activities when they move. A start that is not at the derived spot was placed by hand (in Studio Pro or with `@start`): it survives a rewrite that does not mention it, and DESCRIBE emits `@start` for it. An explicit `@start` overrides both (#951)
 - `@position(x, y)` on a **parameter** goes inside the parameter list, ahead of the parameter it places — a parameter is a stored node with its own coordinates, and this is the only annotation it takes. Omit it and the parameters form a row along the top of the canvas (200;53, 300;53, …). The `@start` rule above applies unchanged: a parameter on that derived row is re-derived on a rewrite, one anywhere else was placed by hand, survives, and is emitted by DESCRIBE (#993). Before this, a hand-aligned parameter block was moved back onto the row by any rewrite — including a describe → exec of mxcli's own output:

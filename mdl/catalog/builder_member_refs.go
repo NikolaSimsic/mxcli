@@ -4,6 +4,7 @@ package catalog
 
 import (
 	"database/sql"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -33,7 +34,11 @@ import (
 //
 // What this cannot see: an attribute named only by its bare name through a
 // variable in an expression (`$Order/Total`), because resolving `$Order` needs
-// the variable's type. XPath is different — its context entity is known — and
+// the variable's type. The variables whose entity the document itself states are
+// the exception — an object-typed parameter, a database retrieve's result, a
+// created object and a loop item, so `$Param/Total` resolves (ako/mxcli#2468);
+// a data view's object, a retrieve over an association and a variable the flow
+// receives some other way do not. XPath is different — its context entity is known — and
 // is handled by xpathRefs below.
 
 // memberRefSourceTypes maps the unit types whose documents are walked to the
@@ -47,6 +52,7 @@ var memberRefSourceTypes = map[string]string{
 	"Microflows$Microflow":         RefObjectMicroflow,
 	"Microflows$Nanoflow":          RefObjectNanoflow,
 	"Microflows$Rule":              RefObjectRule,
+	"Microflows$Testflow":          RefObjectTestflow,
 	"Forms$Page":                   RefObjectPage,
 	"Forms$Snippet":                RefObjectSnippet,
 	"Workflows$Workflow":           RefObjectWorkflow,
@@ -58,6 +64,24 @@ var memberRefSourceTypes = map[string]string{
 	"MessageDefinitions$MessageDefinitionCollection": RefObjectMessageDefinitionCollection,
 	"MessageDefinitions$MessageDefinition2":          RefObjectMessageDefinition,
 }
+
+// constantReadSourceTypes are the further unit types walked for one kind of
+// edge only: the constants they read (ako/mxcli#2799). Each stores a constant
+// either by qualified name (a REST client's Rest$ConstantValue, a database
+// connection's connection string) or as `@Mod.Const` in an expression (a task
+// queue's thread count, a consumed OData service's URL). Their other strings are
+// not matched: a service document naming an attribute is not a use of it.
+var constantReadSourceTypes = map[string]string{
+	"Queues$Queue":                         RefObjectTaskQueue,
+	"Rest$ConsumedODataService":            RefObjectConsumedODataService,
+	"Rest$ConsumedRestService":             RefObjectConsumedRestService,
+	"Rest$PublishedRestService":            RefObjectPublishedRestService,
+	"DatabaseConnector$DatabaseConnection": RefObjectDatabaseConnection,
+}
+
+// constantRefPattern finds the constant reads in an expression: `@` and a
+// qualified name. Only a name the model declares as a constant makes an edge.
+var constantRefPattern = regexp.MustCompile(`@([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)`)
 
 // memberRefSkipKeys are string properties that hold prose or a document's own
 // name, never a reference. XPath constraints are skipped too: xpathRefs reads
@@ -120,6 +144,12 @@ type memberRefIndex struct {
 	enumValues     map[string]bool // "Mod.Enum.Value"
 	entities       map[string]bool
 	generalization map[string]string // entity -> the entity it specializes
+	microflows     map[string]bool   // a mapping's find-by microflow and value converter (ako/mxcli#2799)
+	constants      map[string]bool   // what `@Mod.Const` and a by-name constant value read (ako/mxcli#2799)
+
+	// vars is the entity of each object-typed parameter of the document being
+	// walked, by parameter name: what resolves `$Param/Attr`. Set per document.
+	vars map[string]string
 
 	// probe, when set, is told every name looked up, found or not: the
 	// document being walked depends on it (builder_coverage.go).
@@ -143,6 +173,8 @@ func (b *Builder) loadMemberRefIndex() *memberRefIndex {
 		enumValues:     map[string]bool{},
 		entities:       map[string]bool{},
 		generalization: map[string]string{},
+		microflows:     map[string]bool{},
+		constants:      map[string]bool{},
 	}
 	scan := func(query string, fn func(a, b string)) {
 		rows, err := b.tx.Query(query)
@@ -172,6 +204,10 @@ func (b *Builder) loadMemberRefIndex() *memberRefIndex {
 				idx.generalization[qn] = gen
 			}
 		})
+	scan(`SELECT QualifiedName, '' FROM microflows_data WHERE MicroflowType = 'MICROFLOW'`,
+		func(qn, _ string) { idx.microflows[qn] = true })
+	scan(`SELECT QualifiedName, '' FROM constants_data`,
+		func(qn, _ string) { idx.constants[qn] = true })
 	return idx
 }
 
@@ -251,8 +287,31 @@ func memberRefsInUnit(contents []byte, sourceType string, idx *memberRefIndex) [
 	isMapping := sourceType == RefObjectImportMapping || sourceType == RefObjectExportMapping ||
 		sourceType == RefObjectMessageDefinitionCollection || sourceType == RefObjectMessageDefinition
 	var set edgeSet
+	// A service or queue document is walked for the constants it reads, and
+	// for nothing else (constantReadSourceTypes).
+	constantsOnly := isConstantReadOnlySource(sourceType)
+	idx.vars = documentParameterEntities(doc)
+	defer func() { idx.vars = nil }()
 	walkBSONStringsTyped(doc, "", "", "", func(owner, parent, key, v string) {
 		if memberRefSkipKeys[key] || memberRefProse[[2]string{owner, key}] || v == "" {
+			return
+		}
+		// A constant, named whole (Rest$ConstantValue, a connection string) or
+		// read in an expression as `@Mod.Const`.
+		if idx.constants[v] {
+			idx.read(v)
+			set.add(RefObjectConstant, v, RefKindRead)
+			return
+		}
+		if strings.Contains(v, "@") {
+			for _, m := range constantRefPattern.FindAllStringSubmatch(v, -1) {
+				idx.read(m[1])
+				if idx.constants[m[1]] {
+					set.add(RefObjectConstant, m[1], RefKindRead)
+				}
+			}
+		}
+		if constantsOnly {
 			return
 		}
 		if kind := entityTypeRefKind(owner, parent, key); kind != "" {
@@ -282,6 +341,13 @@ func memberRefsInUnit(contents []byte, sourceType string, idx *memberRefIndex) [
 		case isMapping && idx.entities[v]:
 			set.add(RefObjectEntity, v, RefKindMapping)
 			return
+		// A mapping's find-by microflow (MappingMicroflowCall.Microflow) and a
+		// value element's converter: the mapping calls them, and no typed pass
+		// reads either (ako/mxcli#2799). Mappings only — in a flow or a page a
+		// microflow name is an action the typed passes already emit.
+		case isMapping && idx.microflows[v]:
+			set.add(RefObjectMicroflow, v, RefKindCall)
+			return
 		}
 		// Otherwise it may be an expression: enumeration values are always
 		// written qualified, and an association path names its members.
@@ -296,6 +362,22 @@ func memberRefsInUnit(contents []byte, sourceType string, idx *memberRefIndex) [
 		}
 	})
 	return set.sorted()
+}
+
+// isConstantReadOnlySource reports whether sourceType comes from
+// constantReadSourceTypes and not from memberRefSourceTypes.
+func isConstantReadOnlySource(sourceType string) bool {
+	for _, st := range memberRefSourceTypes {
+		if st == sourceType {
+			return false
+		}
+	}
+	for _, st := range constantReadSourceTypes {
+		if st == sourceType {
+			return true
+		}
+	}
+	return false
 }
 
 func hasKey(m map[string]string, k string) bool {
@@ -464,9 +546,16 @@ func resolvePath(chunk, context string, idx *memberRefIndex, emit func(targetTyp
 		case seg == "":
 			cur = ""
 		case strings.HasPrefix(seg, "$"):
-			// A variable: its type is not known here, so what hangs off it
-			// directly cannot be resolved. Qualified segments after it still can.
+			// A variable. When the document states its entity (a parameter, a
+			// database retrieve's result, a created object, a loop item) the bare
+			// attribute after it resolves (ako/mxcli#2468). Any other variable — a
+			// data view's object, a retrieve over an association — has no type
+			// here, so what hangs off it directly stays unresolved; qualified
+			// segments after it still resolve.
 			cur = ""
+			if n == 0 {
+				cur = idx.vars[strings.TrimPrefix(seg, "$")]
+			}
 		case idx.associations[seg]:
 			emit(RefObjectAssociation, seg)
 			cur = ""
@@ -510,15 +599,22 @@ func resolvePath(chunk, context string, idx *memberRefIndex, emit func(targetTyp
 func (b *Builder) extractMemberRefs(stmt *Stmt, idx *memberRefIndex, projectID, snapshotID string) int {
 	idx.probe = b.probe(siteMemberRefs)
 	defer func() { idx.probe = nil }()
-	unitTypes := make([]string, 0, len(memberRefSourceTypes))
-	for t := range memberRefSourceTypes {
+	sourceTypes := map[string]string{}
+	for t, st := range memberRefSourceTypes {
+		sourceTypes[t] = st
+	}
+	for t, st := range constantReadSourceTypes {
+		sourceTypes[t] = st
+	}
+	unitTypes := make([]string, 0, len(sourceTypes))
+	for t := range sourceTypes {
 		unitTypes = append(unitTypes, t)
 	}
 	sort.Strings(unitTypes)
 
 	count := 0
 	for _, unitType := range unitTypes {
-		sourceType := memberRefSourceTypes[unitType]
+		sourceType := sourceTypes[unitType]
 		units, err := b.lister().ListRawUnitsByType(unitType)
 		if err != nil {
 			continue
@@ -581,6 +677,9 @@ var xpathSourceTypes = map[string]string{
 	"DOMAIN_MODEL": RefObjectEntity,
 }
 
+// userRoleTokenRe matches a user role token and captures the role's name.
+var userRoleTokenRe = regexp.MustCompile(`\[%UserRole_([^%\]]+)%\]`)
+
 // extractXPathRefs emits `xpath` edges for the attributes, associations and
 // enumeration values each recorded XPath constraint names, resolved against the
 // constraint's target entity. buildXPathExpressions runs before buildReferences
@@ -601,6 +700,15 @@ func (b *Builder) extractXPathRefs(stmt *Stmt, idx *memberRefIndex, projectID, s
 	}
 	rows.Close()
 
+	// User roles, for the `[%UserRole_X%]` tokens (ako/mxcli#2529): an edge
+	// only to a role that exists, matched case-sensitively as mxbuild does.
+	userRoles := map[string]bool{}
+	if ps, err := b.reader.GetProjectSecurity(); err == nil && ps != nil {
+		for _, ur := range ps.UserRoles {
+			userRoles[ur.Name] = true
+		}
+	}
+
 	count := 0
 	written := map[string]bool{}
 	for _, r := range all {
@@ -616,6 +724,11 @@ func (b *Builder) extractXPathRefs(stmt *Stmt, idx *memberRefIndex, projectID, s
 		scanPaths(r.xpath, r.target, idx, func(targetType, name string) {
 			set.add(targetType, name, RefKindXPath)
 		})
+		for _, m := range userRoleTokenRe.FindAllStringSubmatch(r.xpath, -1) {
+			if userRoles[m[1]] {
+				set.add(RefObjectUserRole, m[1], RefKindXPath)
+			}
+		}
 		for _, e := range set.sorted() {
 			key := sourceType + "\x00" + r.docQN + "\x00" + e.TargetType + "\x00" + e.TargetName
 			if written[key] {
@@ -630,4 +743,107 @@ func (b *Builder) extractXPathRefs(stmt *Stmt, idx *memberRefIndex, projectID, s
 		}
 	}
 	return count
+}
+
+// parameterTypeKeys are the $Types that declare a document parameter, with the
+// property that holds its type: a page's and a snippet's `ParameterType`, a
+// microflow's and nanoflow's `VariableType`.
+var parameterTypeKeys = map[string]string{
+	"Forms$PageParameter":           "ParameterType",
+	"Forms$SnippetParameter":        "ParameterType",
+	"Microflows$MicroflowParameter": "VariableType",
+}
+
+// variableScope collects the entity of each object variable a document declares.
+// A name given two different entities is dropped for good: a guess there would be
+// a reference to the wrong attribute, which is worse than none.
+type variableScope struct {
+	entity    map[string]string
+	ambiguous map[string]bool
+}
+
+func (v *variableScope) declare(name, entity string) {
+	if name == "" || entity == "" || v.ambiguous[name] {
+		return
+	}
+	if prev, ok := v.entity[name]; ok && prev != entity {
+		delete(v.entity, name)
+		v.ambiguous[name] = true
+		return
+	}
+	v.entity[name] = entity
+}
+
+// documentParameterEntities returns the entity of each object variable the
+// document declares, by name: its object-typed parameters, a database retrieve's
+// result, a created object, and a loop's item (the entity of the list it walks).
+// A list, an enumeration, a primitive and a retrieve over an association have no
+// entity known here and are left out.
+func documentParameterEntities(doc bson.D) map[string]string {
+	scope := &variableScope{entity: map[string]string{}, ambiguous: map[string]bool{}}
+	type loop struct{ list, item string }
+	var loops []loop
+	str := func(d bson.D, key string) string {
+		for _, e := range d {
+			if e.Key == key {
+				s, _ := e.Value.(string)
+				return s
+			}
+		}
+		return ""
+	}
+	sub := func(d bson.D, key string) bson.D {
+		for _, e := range d {
+			if e.Key == key {
+				s, _ := e.Value.(bson.D)
+				return s
+			}
+		}
+		return nil
+	}
+	var walk func(v any)
+	walk = func(v any) {
+		switch t := v.(type) {
+		case bson.D:
+			typ := str(t, "$Type")
+			if typeKey, ok := parameterTypeKeys[typ]; ok {
+				if ot := sub(t, typeKey); str(ot, "$Type") == "DataTypes$ObjectType" {
+					scope.declare(str(t, "Name"), str(ot, "Entity"))
+				}
+			}
+			switch typ {
+			case "Microflows$RetrieveAction":
+				if src := sub(t, "RetrieveSource"); str(src, "$Type") == "Microflows$DatabaseRetrieveSource" {
+					scope.declare(str(t, "ResultVariableName"), str(src, "Entity"))
+				}
+			case "Microflows$CreateChangeAction":
+				scope.declare(str(t, "VariableName"), str(t, "Entity"))
+			case "Microflows$IterableList":
+				loops = append(loops, loop{list: str(t, "ListVariableName"), item: str(t, "VariableName")})
+			}
+			for _, e := range t {
+				walk(e.Value)
+			}
+		case bson.A:
+			for _, x := range t {
+				walk(x)
+			}
+		case []any:
+			for _, x := range t {
+				walk(x)
+			}
+		}
+	}
+	walk(doc)
+	// A loop item takes the entity of its list; resolved after every declaration
+	// is known so the order the flow was walked in does not matter, and repeated
+	// until a loop over a loop's own item settles.
+	for range loops {
+		for _, l := range loops {
+			if e, ok := scope.entity[l.list]; ok {
+				scope.declare(l.item, e)
+			}
+		}
+	}
+	return scope.entity
 }

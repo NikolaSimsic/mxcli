@@ -91,6 +91,13 @@ func describeJavaAction(ctx *ExecContext, name ast.QualifiedName) error {
 		sb.WriteString(" */\n")
 	}
 
+	// @excluded, which the statement reads back (the Java half of
+	// ako/mxcli#3160). It used to be a trailing `-- EXCLUDED: true` comment,
+	// which re-executing dropped.
+	if ja.Excluded {
+		sb.WriteString("@excluded\n")
+	}
+
 	// Build CREATE JAVA ACTION statement
 	sb.WriteString("create or modify java action ")
 	sb.WriteString(qualifiedName)
@@ -102,12 +109,12 @@ func describeJavaAction(ctx *ExecContext, name ast.QualifiedName) error {
 	writeCodeActionParams(&sb, ja.Parameters, formatJavaActionType)
 	sb.WriteString(")")
 
-	// Return type, and the return value's name
-	if ja.ReturnType != nil {
-		sb.WriteString(" returns ")
-		sb.WriteString(formatJavaActionReturnType(ja.ReturnType))
-	}
-	sb.WriteString(describeCodeActionReturnName(ja.ActionDefaultReturnName, ja.ReturnType != nil))
+	// Return type, and the return value's name. Void is stated: a missing
+	// `returns` is Boolean on create, so leaving it out turned a rewrite from
+	// DESCRIBE into a Boolean action (ako/mxcli#3145).
+	sb.WriteString(" returns ")
+	sb.WriteString(formatJavaActionReturnType(ja.ReturnType))
+	sb.WriteString(describeCodeActionReturnName(ja.ActionDefaultReturnName, true))
 
 	// EXPOSED AS clause
 	if ja.MicroflowActionInfo != nil && ja.MicroflowActionInfo.Caption != "" {
@@ -161,11 +168,8 @@ func describeJavaAction(ctx *ExecContext, name ast.QualifiedName) error {
 	fmt.Fprintln(ctx.Output, stmt)
 
 	// Additional info as comments
-	if line := javaActionExportLevelComment(ja.ExportLevel); line != "" {
+	if line := javaActionExportLevelComment(ja.ExportLevel); line != "" && !moduleStoresOnlyAPI(ctx, ja.ContainerID) {
 		fmt.Fprintln(ctx.Output, line)
-	}
-	if ja.Excluded {
-		fmt.Fprintln(ctx.Output, "-- EXCLUDED: true")
 	}
 
 	return nil
@@ -568,7 +572,9 @@ func execCreateJavaAction(ctx *ExecContext, s *ast.CreateJavaActionStmt) error {
 			ID:       newID,
 			TypeName: "JavaActions$JavaAction",
 		},
-		Excluded:                existingExcluded,
+		// An absent @excluded keeps the stored exclusion (#914); a present one
+		// excludes (ako/mxcli#3160).
+		Excluded:                s.Excluded || existingExcluded,
 		ContainerID:             containerID,
 		Name:                    s.Name.Name,
 		Documentation:           s.Documentation,

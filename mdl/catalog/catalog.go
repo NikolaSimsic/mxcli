@@ -10,11 +10,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // Catalog provides SQL querying over Mendix project metadata.
 type Catalog struct {
+	closed        atomic.Bool
 	db            CatalogDB
 	projectID     string
 	projectName   string
@@ -73,10 +75,11 @@ func NewFromDB(db CatalogDB) (*Catalog, error) {
 		projectID: "default",
 		snapshots: make(map[string]*Snapshot),
 	}
+	openCatalogs.Add(1)
 
 	// Create tables
 	if err := c.createTables(); err != nil {
-		db.Close()
+		c.Close()
 		return nil, fmt.Errorf("failed to create tables: %w", err)
 	}
 
@@ -112,6 +115,7 @@ func (c *Catalog) Tables() []string {
 		"CATALOG.MICROFLOWS",
 		"CATALOG.NANOFLOWS",
 		"CATALOG.RULES",
+		"CATALOG.TESTFLOWS",
 		"CATALOG.PAGES",
 		"CATALOG.PAGE_TEMPLATES",
 		"CATALOG.SNIPPETS",
@@ -129,6 +133,7 @@ func (c *Catalog) Tables() []string {
 		"CATALOG.SCHEDULED_EVENTS",
 		"CATALOG.TASK_QUEUES",
 		"CATALOG.REGULAR_EXPRESSIONS",
+		"CATALOG.AUTHENTICATIONS",
 		"CATALOG.DATA_TRANSFORMERS",
 		"CATALOG.MESSAGE_DEFINITION_COLLECTIONS",
 		"CATALOG.MESSAGE_DEFINITIONS",
@@ -144,8 +149,11 @@ func (c *Catalog) Tables() []string {
 		"CATALOG.OFFLINE_ENTITY_CONFIGS",
 		"CATALOG.ENTITY_EVENT_HANDLERS",
 		"CATALOG.ACTIVITIES",
+		"CATALOG.FLOW_EXPRESSIONS",
 		"CATALOG.FLOWS",
 		"CATALOG.WIDGETS",
+		"CATALOG.WIDGET_OBJECTS",
+		"CATALOG.WIDGET_ACTIONS",
 		"CATALOG.WIDGET_DEFINITIONS",
 		"CATALOG.WIDGET_DEFINITION_PROPERTIES",
 		"CATALOG.XPATH_EXPRESSIONS",
@@ -161,6 +169,8 @@ func (c *Catalog) Tables() []string {
 		"CATALOG.CONSUMED_ODATA_SERVICES",
 		"CATALOG.PUBLISHED_ODATA_SERVICES",
 		"CATALOG.BUSINESS_EVENT_SERVICES",
+		"CATALOG.CHANGE_DATA_CAPTURE_SERVICES",
+		"CATALOG.CHANGE_DATA_CAPTURE_SOURCES",
 		"CATALOG.DATABASE_CONNECTIONS",
 		"CATALOG.JAR_DEPENDENCIES",
 		"CATALOG.CONSTANTS",
@@ -169,6 +179,8 @@ func (c *Catalog) Tables() []string {
 		"CATALOG.CONSUMED_REST_OPERATIONS",
 		"CATALOG.PUBLISHED_REST_SERVICES",
 		"CATALOG.PUBLISHED_REST_OPERATIONS",
+		"CATALOG.PUBLISHED_WEB_SERVICES",
+		"CATALOG.PUBLISHED_WEB_SERVICE_OPERATIONS",
 		"CATALOG.EXTERNAL_ENTITIES",
 		"CATALOG.EXTERNAL_ACTIONS",
 		"CATALOG.BUSINESS_EVENTS",
@@ -258,13 +270,26 @@ func (c *Catalog) ProjectName() string {
 	return c.projectName
 }
 
-// Close releases catalog resources.
+// Close releases catalog resources. Closing a catalog twice is harmless.
 func (c *Catalog) Close() error {
+	if c.closed.Swap(true) {
+		return nil
+	}
+	openCatalogs.Add(-1)
 	if c.db != nil {
 		return c.db.Close()
 	}
 	return nil
 }
+
+// openCatalogs counts the catalogs made and not yet closed.
+var openCatalogs atomic.Int64
+
+// OpenCatalogs reports how many catalogs were made and not yet closed. Tests
+// use it to show a code path closes what it opens: a handle left open is
+// invisible on Linux, where an open file can still be removed
+// (ako/mxcli#2861).
+func OpenCatalogs() int64 { return openCatalogs.Load() }
 
 // GetActiveSnapshot returns the active snapshot.
 func (c *Catalog) GetActiveSnapshot() *Snapshot {
@@ -355,6 +380,7 @@ func NewFromFile(path string) (*Catalog, error) {
 		snapshots: make(map[string]*Snapshot),
 		built:     true, // Assume built if loading from file
 	}
+	openCatalogs.Add(1)
 
 	if err := c.migrateIfSchemaMismatch(); err != nil {
 		c.Close()

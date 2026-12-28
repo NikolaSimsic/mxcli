@@ -376,6 +376,7 @@ func flowsFromGen(items []element.Element) []*microflows.SequenceFlow {
 			DestinationConnectionIndex: int(g.DestinationConnectionIndex()),
 			IsErrorHandler:             g.IsErrorHandler(),
 			CaseValue:                  caseValueFromGen(g),
+			ExtraCaseValues:            extraCaseValuesFromGen(g),
 		}
 		// The line's bezier control vectors — the edge's hand-drawn shape. Read
 		// them, or DESCRIBE cannot emit @curve and the next exec straightens the
@@ -383,6 +384,12 @@ func flowsFromGen(items []element.Element) []*microflows.SequenceFlow {
 		if line, ok := g.Line().(*genMf.BezierCurve); ok && line != nil {
 			f.OriginControlVector = line.OriginControlVector()
 			f.DestinationControlVector = line.DestinationControlVector()
+		} else if line, ok := g.Line().(*genMf.OrthogonalPath); ok && line != nil {
+			// A line Studio Pro draws with right angles. Read as one, or
+			// describe prints nothing and a rebuild draws it as a curve
+			// (ako/mxcli#3310).
+			f.Orthogonal = true
+			f.SegmentPositions = orthogonalSegmentPositions(line.Raw())
 		} else {
 			// Before 10.16 the same two vectors are the flow's own
 			// Origin/DestinationBezierVector (mendixlabs/mxcli#1410).
@@ -393,6 +400,31 @@ func flowsFromGen(items []element.Element) []*microflows.SequenceFlow {
 		flows = append(flows, f)
 	}
 	return flows
+}
+
+// orthogonalSegmentPositions reads a Microflows$OrthogonalPath's
+// SegmentPositions from its stored bytes: a typed array, the int32 list marker
+// first and then one integer per bent segment. modelsdk/gen binds the property
+// as a string, so its getter reads nothing. Empty for an auto-routed line.
+func orthogonalSegmentPositions(raw bson.Raw) []int {
+	if raw == nil {
+		return nil
+	}
+	arr, ok := raw.Lookup("SegmentPositions").ArrayOK()
+	if !ok {
+		return nil
+	}
+	vals, err := arr.Values()
+	if err != nil || len(vals) < 2 {
+		return nil
+	}
+	out := make([]int, 0, len(vals)-1)
+	for _, v := range vals[1:] {
+		if n, ok := v.AsInt64OK(); ok {
+			out = append(out, int(n))
+		}
+	}
+	return out
 }
 
 // annotationFlowsFromGen reconstructs the annotation→activity connections. They
@@ -496,6 +528,27 @@ func caseValueFromGen(g *genMf.SequenceFlow) microflows.CaseValue {
 	return nil
 }
 
+// extraCaseValuesFromGen is every case value of the flow's CaseValues list
+// after the one caseValueFromGen returns: the further values of an
+// enumeration split's flow drawn in Studio Pro with several selected
+// (ako/mxcli#3009). Reading only the first made describe print one value per
+// flow, and a rebuild dropped the rest.
+func extraCaseValuesFromGen(g *genMf.SequenceFlow) []microflows.CaseValue {
+	var all []microflows.CaseValue
+	if cv := mapGenCaseValue(g.CaseValue()); cv != nil {
+		all = append(all, cv)
+	}
+	for _, el := range g.CaseValuesItems() {
+		if cv := mapGenCaseValue(el); cv != nil {
+			all = append(all, cv)
+		}
+	}
+	if len(all) < 2 {
+		return nil
+	}
+	return all[1:]
+}
+
 // mapGenCaseValue converts a single gen case element to its model form, or nil
 // when the element is absent or a NoCase (no branch label).
 func mapGenCaseValue(el element.Element) microflows.CaseValue {
@@ -521,7 +574,8 @@ func splitFlowObjects(coll element.Element) ([]*microflows.MicroflowParameter, [
 	var objs []microflows.MicroflowObject
 	for _, el := range mc.ObjectsItems() {
 		if po, ok := el.(*genMf.MicroflowParameter); ok {
-			p := &microflows.MicroflowParameter{Name: po.Name(), Type: dataTypeFromGen(po.ParameterType())}
+			p := &microflows.MicroflowParameter{Name: po.Name(), Type: dataTypeFromGen(po.ParameterType()),
+				Optional: parameterIsOptional(po), DefaultValue: po.DefaultValue()}
 			p.ID = model.ID(el.ID())
 			// Carry the parameter's canvas position, but only when it is not the
 			// one the layout would derive for this index — a parameter sitting on
@@ -760,4 +814,16 @@ func dataTypeFromGen(el element.Element) microflows.DataType {
 	default:
 		return nil
 	}
+}
+
+// parameterIsOptional reports a stored IsRequired = false (ako/mxcli#3046).
+// Before 10.17 the property does not exist, and an absent key is required,
+// not the false a decode of it gives.
+func parameterIsOptional(po *genMf.MicroflowParameter) bool {
+	if raw := po.Raw(); raw != nil {
+		if _, err := raw.LookupErr("IsRequired"); err != nil {
+			return false
+		}
+	}
+	return !po.IsRequired()
 }

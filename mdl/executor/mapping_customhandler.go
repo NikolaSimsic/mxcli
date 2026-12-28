@@ -178,6 +178,23 @@ func customHandlerText(call *model.MappingMicroflowCall, elementPath string) str
 	return fmt.Sprintf(" by %s(%s)", call.Microflow, strings.Join(parts, ", "))
 }
 
+// entityBeforeBy quotes an entity's last segment when a `by` clause follows and
+// the two would lex as one keyword: `MyModule.Order by` is the ORDER_BY token,
+// and so are GROUP_BY, SORT_BY and SEARCH_BY — DESCRIBE printed it bare and its
+// own output did not parse (ako/mxcli#3147).
+func entityBeforeBy(entity, by string) string {
+	if by == "" {
+		return entity
+	}
+	i := strings.LastIndex(entity, ".")
+	last := entity[i+1:]
+	switch strings.ToLower(last) {
+	case "order", "group", "sort", "search":
+		return entity[:i+1] + `"` + last + `"`
+	}
+	return entity
+}
+
 // sourceFromStored recovers a parameter's source from the stored path marker and
 // level — the document distinguishes the four shapes that way rather than with a
 // kind field.
@@ -310,10 +327,10 @@ func resolveSchemaRoot(idx *jsonSchemaIndex, path string) (*types.JsonElement, e
 		if next == nil {
 			known := idx.memberNames(current.Path)
 			if len(known) == 0 {
-				return nil, fmt.Errorf("root %q: %q is not a member of the schema at %s, "+
+				return nil, schemaPathErrorf("root %q: %q is not a member of the schema at %s, "+
 					"which has no members there", path, seg, current.Path)
 			}
-			return nil, fmt.Errorf("root %q: %q is not a member of the schema at %s; available: %s",
+			return nil, schemaPathErrorf("root %q: %q is not a member of the schema at %s; available: %s",
 				path, seg, current.Path, strings.Join(known, ", "))
 		}
 		current = next

@@ -174,6 +174,25 @@ var flowActionGates = []typeGate{
 		},
 	},
 	{
+		versionGate: versionGate{"microflows", "ml_model_call", "call ml model",
+			"this version has no Call ML model through an ML model mapping (Microflows$MLModelCallAction.MlMappingDocument): upgrade the project"},
+		types:      []string{"Microflows$MLModelCallAction"},
+		properties: []string{"Microflows$MLModelCallAction.MlMappingDocument"},
+		match:      func(st ast.MicroflowStatement) bool { _, ok := st.(*ast.CallMLModelStmt); return ok },
+	},
+	{
+		versionGate: versionGate{"microflows", "metrics_activities", "increment counter / set gauge",
+			"this version has no metrics activities (Microflows$*MeterAction): report the metric from a Java action, or upgrade the project"},
+		types: []string{"Microflows$IncrementCounterMeterAction", "Microflows$CounterMeterAction", "Microflows$GaugeMeterAction", "Microflows$MeterTagMapping"},
+		match: func(st ast.MicroflowStatement) bool {
+			switch st.(type) {
+			case *ast.IncrementCounterStmt, *ast.SetGaugeStmt:
+				return true
+			}
+			return false
+		},
+	},
+	{
 		versionGate: versionGate{"microflows", "list_find_filter_by_expression", "find / filter by expression (a list operation)",
 			"this version has no Microflows$FindByExpression or FilterByExpression: find or filter by a member " +
 				"(`find($List, Member = value)`), or upgrade the project"},
@@ -217,6 +236,15 @@ func writesListExpressionOperation(st ast.MicroflowStatement) bool {
 func flowGates(params []ast.MicroflowParam, body []ast.MicroflowStatement) []versionGate {
 	stringVars := stringVariables(params, body)
 	var gates []versionGate
+	// An optional parameter is IsRequired = false, a 10.17 property; below it
+	// every parameter is required (ako/mxcli#3046).
+	for _, p := range params {
+		if p.Optional {
+			gates = append(gates, versionGate{"microflows", "parameter_optional", "an optional parameter ($" + p.Name + ": … optional)",
+				"declare the parameter without optional, or upgrade the project to 10.17+"})
+			break
+		}
+	}
 	for _, g := range flowActionGates {
 		match := g.match
 		if g.name == "list_find_filter_by_expression" {

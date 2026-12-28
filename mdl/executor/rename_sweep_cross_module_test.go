@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/mendixlabs/mxcli/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
@@ -121,9 +122,16 @@ func TestRenameAssociation_CrossModule(t *testing.T) {
 // openTestAppCopy opens a private copy of the TestApp submodule fixture.
 func openTestAppCopy(t *testing.T) (*Executor, *bytes.Buffer) {
 	t.Helper()
+	return openTestAppCopyPrepared(t, nil)
+}
+
+// openTestAppCopyPrepared is openTestAppCopy with prepare run on the copy's
+// directory before it is opened, to change what is stored.
+func openTestAppCopyPrepared(t *testing.T, prepare func(t *testing.T, dir string)) (*Executor, *bytes.Buffer) {
+	t.Helper()
 	src := filepath.Join("..", "..", "testdata", "testapp", "TestApp")
 	if _, err := os.Stat(filepath.Join(src, "TestApp.mpr")); err != nil {
-		t.Skipf("TestApp submodule not initialised (git submodule update --init testdata/testapp): %v", err)
+		testutil.SubmoduleMissing(t, "testdata/testapp", err)
 	}
 	dir := t.TempDir()
 	if err := copyPedAppFile(filepath.Join(src, "TestApp.mpr"), filepath.Join(dir, "TestApp.mpr")); err != nil {
@@ -131,6 +139,9 @@ func openTestAppCopy(t *testing.T) (*Executor, *bytes.Buffer) {
 	}
 	if err := copyPedAppTree(filepath.Join(src, "mprcontents"), filepath.Join(dir, "mprcontents")); err != nil {
 		t.Fatal(err)
+	}
+	if prepare != nil {
+		prepare(t, dir)
 	}
 	out := &bytes.Buffer{}
 	exec := New(out)

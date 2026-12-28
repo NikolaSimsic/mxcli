@@ -311,6 +311,35 @@ layoutgrid mainGrid {
 }
 ```
 
+### TABLE Widget
+
+The classic layout table (`Forms$Table`): a grid of cells with one width per
+column. It is a layout widget, not a data grid. Rows and cells have no name;
+a cell lands in the next free slot of its row, skipping slots a row span from
+above already covers (as in HTML), and every slot must be covered exactly once.
+
+```sql
+table table1 (ColumnWidths: [20, 30, 50]) {
+  row {
+    cell (Header: true) { label l1 (Content: 'Name') }
+    cell { textbox tbName (Attribute: Name) }
+    cell (RowSpan: 2) { textarea taNotes (Attribute: Notes) }
+  }
+  row (Visible: roles (Shop.Admin)) {
+    cell (ColSpan: 2) { dynamictext t1 (Content: 'Admins only') }
+  }
+}
+```
+
+| Element | Properties |
+|---------|------------|
+| `table` | `ColumnWidths` (one whole number per column; default: equal shares of 100), `WidthUnit` (`Weight` default, `Pixels`), `Class`, `Style`, `DesignProperties`, `Visible` |
+| `row` | `Class`, `Style`, `DynamicClasses`, `DesignProperties`, `Visible` |
+| `cell` | `Header` (`true` for a header cell), `RowSpan`, `ColSpan`, `Class`, `Style`, `DynamicClasses`, `DesignProperties` |
+
+`describe` prints each cell's ALTER PAGE address, `cell(row, column)`, as a
+trailing comment.
+
 ### DATAGRID Widget
 
 Display list of objects using DataGrid widget:
@@ -630,6 +659,15 @@ the scanned value; `onDetect:` runs once a code is detected.
 ```sql
 barcodescanner bsCode (attribute: Code, onDetect: call microflow MyModule.ACT_Scanned)
 ```
+To read only some formats, set `useAllFormats: false` and list each format as a
+`barcodeformat` block — the `barcodeFormats` object list, which is required once
+`useAllFormats` is off (CE0642). Never as a property value (MDL-WIDGET27):
+```sql
+barcodescanner bsCode (attribute: Code, useAllFormats: false) {
+  barcodeformat f1 (barcodeFormat: 'QR_CODE')
+  barcodeformat f2 (barcodeFormat: 'EAN_13')
+}
+```
 
 ### DataView with Form Layout
 
@@ -775,6 +813,18 @@ numberfilter priceFilter (attributes: [Module.Entity.Price])
 ```sql
 datefilter datefilter (attributes: [Module.Entity.CreateDate])
 ```
+
+Any filter's attribute can be read **over associations** from the grid's entity, one
+or more hops, as a column's can — Studio Pro's "Filter attributes → Custom → path":
+
+```sql
+controlbar {
+  textfilter tfCustomer (attrChoice: linked, Attributes: [Booking_Customer/Name])
+  textfilter tfRegion (attrChoice: linked, Attributes: [Booking_Customer/Customer_Region/Name])
+}
+```
+
+A path that does not resolve from the grid's entity is refused by `check` and `exec`.
 
 **DROPDOWNFILTER** - Dropdown selection filter:
 ```sql

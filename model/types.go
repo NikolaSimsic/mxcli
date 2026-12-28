@@ -5,10 +5,10 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"strings"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // ID represents a unique identifier for model elements.
@@ -217,6 +217,14 @@ type Enumeration struct {
 	// a Protected (add-on) module (CE5400). The writer writes a set level and,
 	// for "", keeps the stored one (mendixlabs/mxcli#1498).
 	ExportLevel string `json:"exportLevel,omitempty"`
+	// RemoteService and RemoteName are an enumeration generated from an OData
+	// contract's EnumType: the consumed OData service (qualified name) and the
+	// type's qualified remote name (Rest$ODataRemoteEnumerationSource). An
+	// external entity's enum attribute must use such an enumeration (CE4597);
+	// a rebuild that drops them breaks every attribute that does
+	// (ako/mxcli#2477). Both "" for an ordinary enumeration.
+	RemoteService string `json:"remoteService,omitempty"`
+	RemoteName    string `json:"remoteName,omitempty"`
 }
 
 // GetName returns the enumeration's name.
@@ -235,6 +243,9 @@ type EnumerationValue struct {
 	Name    string `json:"name"`
 	Caption *Text  `json:"caption,omitempty"`
 	Image   *Image `json:"image,omitempty"`
+	// RemoteName is the contract member a remote enumeration's value stands
+	// for (Rest$ODataRemoteEnumerationValue); "" otherwise (ako/mxcli#2477).
+	RemoteName string `json:"remoteName,omitempty"`
 }
 
 // GetName returns the enumeration value's name.
@@ -269,6 +280,65 @@ func (r *RegularExpression) GetName() string {
 // GetContainerID returns the ID of the containing element.
 func (r *RegularExpression) GetContainerID() ID {
 	return r.ContainerID
+}
+
+// AuthenticationKind is the detail type of an authentication document.
+type AuthenticationKind string
+
+const (
+	// AuthenticationBasic is Authentication$BasicAuthenticationDetails.
+	AuthenticationBasic AuthenticationKind = "Basic"
+	// AuthenticationOAuthClientCredentials is
+	// Authentication$OAuth20ClientCredentialsDetails.
+	AuthenticationOAuthClientCredentials AuthenticationKind = "OAuthClientCredentials"
+	// AuthenticationUnsupported is any other detail type (the OAuth 2.0
+	// authorization-code details are not measured). DetailsType names it, and
+	// the document is read-only.
+	AuthenticationUnsupported AuthenticationKind = "Unsupported"
+)
+
+// Authentication is an Authentication$Authentication document (Mendix 11.18,
+// beta): one set of outbound credentials whose values all come from constants.
+//
+// Every reference field holds a constant's qualified name, or "" when unset.
+type Authentication struct {
+	BaseElement
+	ContainerID   ID     `json:"containerId"`
+	Name          string `json:"name"`
+	Documentation string `json:"documentation,omitempty"`
+	ExportLevel   string `json:"exportLevel,omitempty"`
+	Excluded      bool   `json:"excluded,omitempty"`
+
+	Kind AuthenticationKind `json:"kind"`
+	// DetailsType is the stored $Type of the details part.
+	DetailsType string `json:"detailsType"`
+	// DetailsID is the stored $ID of the details part, carried on a rewrite.
+	DetailsID ID `json:"detailsId,omitempty"`
+
+	// Basic.
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+
+	// OAuth 2.0 client credentials.
+	ClientID          string   `json:"clientId,omitempty"`
+	ClientSecret      string   `json:"clientSecret,omitempty"`
+	TenantID          string   `json:"tenantId,omitempty"`
+	TokenEndPoint     string   `json:"tokenEndPoint,omitempty"`
+	Scopes            []string `json:"scopes,omitempty"`
+	Audience          string   `json:"audience,omitempty"`
+	ProviderName      string   `json:"providerName,omitempty"`
+	WellKnownEndPoint string   `json:"wellKnownEndPoint,omitempty"`
+	GrantType         string   `json:"grantType,omitempty"`
+}
+
+// GetName returns the authentication document's name.
+func (a *Authentication) GetName() string {
+	return a.Name
+}
+
+// GetContainerID returns the ID of the containing element.
+func (a *Authentication) GetContainerID() ID {
+	return a.ContainerID
 }
 
 // ScheduleKind identifies which ScheduledEvents$*Schedule variant a schedule is.
@@ -775,6 +845,11 @@ type BusinessEventAttribute struct {
 	AttributeName string `json:"attributeName"`
 	AttributeType string `json:"attributeType"` // "Long", "String", "Integer", "Boolean", "DateTime", "Decimal"
 	Description   string `json:"description,omitempty"`
+	// Length is a String attribute's stored length, 0 for unlimited, when
+	// LengthSet; a string stored with no length is the build's 200
+	// (ako/mxcli#2490).
+	Length    int  `json:"length,omitempty"`
+	LengthSet bool `json:"lengthSet,omitempty"`
 }
 
 // ServiceOperation represents BusinessEvents$ServiceOperation.
@@ -834,8 +909,12 @@ func (s *PublishedRestService) GetContainerID() ID {
 // PublishedRestResource represents a Rest$PublishedRestServiceResource.
 type PublishedRestResource struct {
 	BaseElement
-	Name       string                    `json:"name"`
-	Operations []*PublishedRestOperation `json:"operations,omitempty"`
+	Name string `json:"name"`
+	// Documentation is the resource's description, shown on the generated
+	// OpenAPI page. MDL has no spelling for it, so a rewrite carries the
+	// stored value (ako/mxcli#2963).
+	Documentation string                    `json:"documentation,omitempty"`
+	Operations    []*PublishedRestOperation `json:"operations,omitempty"`
 }
 
 // PublishedRestOperation represents a Rest$PublishedRestServiceOperation.
@@ -891,8 +970,8 @@ func (op *PublishedRestOperation) PathParameterNames() []string {
 // PublishedRestOperationParameter is one Rest$RestOperationParameter of a
 // published REST operation.
 type PublishedRestOperationParameter struct {
-	// ID is the element's stored $ID, set for a service-level parameter so a
-	// rewrite keeps it ("" mints a fresh one).
+	// ID is the element's stored $ID, so a rewrite keeps it ("" mints a
+	// fresh one).
 	ID   ID     `json:"id,omitempty"`
 	Name string `json:"name"`
 	// ParameterType is "Path", "Query", "Body", "Header" or "Form".
@@ -915,11 +994,19 @@ type PublishedRestOperationParameter struct {
 // ConsumedRestService represents a Rest$ConsumedRestService document.
 type ConsumedRestService struct {
 	BaseElement
-	ContainerID    ID                     `json:"containerId"`
-	Name           string                 `json:"name"`
-	Documentation  string                 `json:"documentation,omitempty"`
-	Excluded       bool                   `json:"excluded,omitempty"`
-	BaseUrl        string                 `json:"baseUrl"`
+	ContainerID   ID     `json:"containerId"`
+	Name          string `json:"name"`
+	Documentation string `json:"documentation,omitempty"`
+	Excluded      bool   `json:"excluded,omitempty"`
+	BaseUrl       string `json:"baseUrl"`
+	// BaseUrlConstant is the constant the base URL is read from, when the
+	// service takes it from one instead of a literal (Rest$ConstantValue);
+	// BaseUrl is then empty.
+	BaseUrlConstant string `json:"baseUrlConstant,omitempty"`
+	// BaseUrlDynamic: Studio Pro's Base URL dialog has Dynamic on, so the
+	// service has a BaseUrlParameter and each Send REST request activity sets
+	// the base URL; BaseUrl is then only the design-time value.
+	BaseUrlDynamic bool                   `json:"baseUrlDynamic,omitempty"`
 	Authentication *RestAuthentication    `json:"authentication,omitempty"`
 	Operations     []*RestClientOperation `json:"operations,omitempty"`
 	OpenApiContent string                 `json:"openApiContent,omitempty"` // raw spec text (stored in OpenApiFile.Content BSON field)
@@ -1051,6 +1138,10 @@ type WebUISettings struct {
 	// whose themesource the theme compiles, in that order (a module listed
 	// later wins). Empty means Mendix's default order (ako/mxcli#1286).
 	ThemeModuleOrder []string `json:"themeModuleOrder,omitempty"`
+	// EnableNewStringBehavior is Runtime > "Use new string behavior" (Mendix
+	// 11.6+). Off, `mx check -d` reports CW0700, which Mendix 12 makes a
+	// blocker; a project converted from 10.x stores it off (ako/mxcli#2942).
+	EnableNewStringBehavior bool `json:"enableNewStringBehavior"`
 }
 
 // IntegrationSettings represents Settings$IntegrationProjectSettingsPart.
@@ -1082,6 +1173,24 @@ type ServerConfiguration struct {
 	OpenAdminPort                 bool             `json:"openAdminPort"`
 	OpenHttpPort                  bool             `json:"openHttpPort"`
 	ConstantValues                []*ConstantValue `json:"constantValues,omitempty"`
+	// CustomSettings are the configuration's custom runtime settings
+	// (Settings$CustomSetting): Studio Pro's Configuration ▸ Custom tab, a
+	// Name/Value pair passed to the runtime verbatim, e.g.
+	// Kafka.BootstrapServers for entity change data capture (ako/mxcli#2947).
+	//
+	// nil means "not modelled": the write leaves the stored list as it is, so a
+	// configuration built without reading them cannot wipe them. A non-nil empty
+	// slice means "none" and clears the stored list.
+	CustomSettings []*CustomSetting `json:"customSettings,omitempty"`
+}
+
+// CustomSetting represents Settings$CustomSetting, one custom runtime setting of
+// a configuration. The name is its identity: Studio Pro refuses two settings
+// with the same name in one configuration.
+type CustomSetting struct {
+	BaseElement
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
 // ConstantValue represents Settings$ConstantValue (constant override per configuration).
@@ -1598,3 +1707,174 @@ func (u *UnknownElement) GetCaption() string { return u.Caption }
 
 // ActivityType returns the type name (satisfies workflows.WorkflowActivity).
 func (u *UnknownElement) ActivityType() string { return u.TypeName }
+
+// ── Change data capture (ChangeDataCapture$*) ──────────────────────────────
+//
+// A CDC service is two-sided: Sources is the live model, Baseline the frozen
+// copy Studio Pro's "accept changes" writes, and the two are cross-linked by
+// VersionedSourceID / VersionedPropertyID. The baseline identifies what it
+// tracks by **GUID**, which is the identity the runtime keys the database on
+// (CLAUDE.md), not by $ID and not by name — so a reader must surface the GUIDs
+// rather than resolve them away.
+
+// ChangeDataCaptureService represents ChangeDataCapture$EntityChangeDataCaptureService.
+type ChangeDataCaptureService struct {
+	BaseElement
+	ContainerID   ID     `json:"containerId"`
+	Name          string `json:"name"`
+	Documentation string `json:"documentation,omitempty"`
+	Excluded      bool   `json:"excluded,omitempty"`
+	ExportLevel   string `json:"exportLevel,omitempty"`
+	// ServiceName is the document's service name; AppName is the second segment
+	// of every topic it publishes to (cdc.<AppName>.<ExposedName>.<Major>.<space>).
+	ServiceName string `json:"serviceName,omitempty"`
+	AppName     string `json:"appName,omitempty"`
+	// Sources is the live side: what the model says is tracked today.
+	Sources []*ChangeSource `json:"sources,omitempty"`
+	// Baseline is the accepted side, against which mxbuild raises CE1585.
+	Baseline *ChangeBaseline `json:"baseline,omitempty"`
+}
+
+// GetName returns the service's name.
+func (s *ChangeDataCaptureService) GetName() string { return s.Name }
+
+// GetContainerID returns the ID of the containing module.
+func (s *ChangeDataCaptureService) GetContainerID() ID { return s.ContainerID }
+
+// ChangeSource is one tracked entity on the live side
+// (ChangeDataCapture$EntityChangeSource).
+type ChangeSource struct {
+	BaseElement
+	Entity      string `json:"entity"`      // qualified name of the tracked entity
+	ExposedName string `json:"exposedName"` // the topic's third segment
+	// VersionedSourceID points at the matching baseline source in the same unit.
+	VersionedSourceID ID                `json:"versionedSourceId,omitempty"`
+	Properties        []*ChangeProperty `json:"properties,omitempty"`
+}
+
+// ChangeProperty is one tracked member on the live side: an
+// AttributeProperty or an AssociationProperty. Exactly one of Attribute and
+// Association is set, and which it is says what the member is.
+type ChangeProperty struct {
+	BaseElement
+	ExposedName string `json:"exposedName"`
+	Attribute   string `json:"attribute,omitempty"`   // qualified name
+	Association string `json:"association,omitempty"` // qualified name
+	// VersionedPropertyID points at the matching baseline property.
+	VersionedPropertyID ID `json:"versionedPropertyId,omitempty"`
+}
+
+// IsAssociation is true for an AssociationProperty.
+func (p *ChangeProperty) IsAssociation() bool { return p.Association != "" }
+
+// Member is the qualified name of whichever member this property tracks.
+func (p *ChangeProperty) Member() string {
+	if p.Association != "" {
+		return p.Association
+	}
+	return p.Attribute
+}
+
+// ChangeBaseline is the frozen side
+// (ChangeDataCapture$VersionedEntityChangeDataCaptureService).
+type ChangeBaseline struct {
+	BaseElement
+	Version *ChangeVersion           `json:"version,omitempty"`
+	Sources []*VersionedChangeSource `json:"sources,omitempty"`
+	// DecimalScale is the project decimal scale the baseline recorded (Mendix
+	// 11.17+), nil when it records none (ako/mxcli#2612).
+	DecimalScale *int `json:"decimalScale,omitempty"`
+}
+
+// VersionedChangeSource is one tracked entity as the baseline froze it. It
+// names the entity by GUID, so a renamed entity still resolves.
+type VersionedChangeSource struct {
+	BaseElement
+	EntityGUID  string                     `json:"entityGuid"`
+	ExposedName string                     `json:"exposedName"`
+	Version     *ChangeVersion             `json:"version,omitempty"`
+	Properties  []*VersionedChangeProperty `json:"properties,omitempty"`
+}
+
+// VersionedChangeProperty is one tracked member as the baseline froze it.
+// AssociatedEntityGUID is the TO entity's GUID for an association and the
+// all-zero GUID for an attribute.
+type VersionedChangeProperty struct {
+	BaseElement
+	ExposedName          string `json:"exposedName"`
+	PropertyGUID         string `json:"propertyGuid"`
+	AssociatedEntityGUID string `json:"associatedEntityGuid,omitempty"`
+	Type                 string `json:"type,omitempty"`
+	// Facts are the member facts the baseline recorded (Mendix 11.17+), nil
+	// when it records none (ako/mxcli#2612).
+	Facts *ChangePropertyFacts `json:"facts,omitempty"`
+}
+
+// ChangePropertyFacts are what Mendix 11.17 records about a tracked member so
+// its editor can tell a domain-model change from the baseline.
+type ChangePropertyFacts struct {
+	AssociationMultiplicity string `json:"associationMultiplicity,omitempty"`
+	IsNullable              bool   `json:"isNullable"`
+	MaxLength               int    `json:"maxLength"`
+}
+
+// ChangeVersion is ChangeDataCapture$Version. The major is a topic component,
+// so a major bump starts a new topic — and downstream, a new table with no
+// history.
+type ChangeVersion struct {
+	BaseElement
+	Major int `json:"major"`
+	Minor int `json:"minor"`
+}
+
+// String renders the version the way Studio Pro's editor shows it.
+func (v *ChangeVersion) String() string {
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d", v.Major, v.Minor)
+}
+
+// SourceVersion is the version the baseline froze for a live source, found
+// through the source's pointer into the baseline, or by exposed name when the
+// pointer is absent. mxbuild does not validate those pointers, so a document
+// with none still has to describe. nil when there is no baseline, or no
+// matching source in it.
+func (s *ChangeDataCaptureService) SourceVersion(src *ChangeSource) *ChangeVersion {
+	if s == nil || src == nil || s.Baseline == nil {
+		return nil
+	}
+	for _, b := range s.Baseline.Sources {
+		if src.VersionedSourceID != "" && b.ID == src.VersionedSourceID {
+			return b.Version
+		}
+	}
+	for _, b := range s.Baseline.Sources {
+		if b.ExposedName == src.ExposedName {
+			return b.Version
+		}
+	}
+	return nil
+}
+
+// Topic is the Kafka topic a source publishes to. Studio Pro's editor shows it
+// beside the revision, and every segment but the last is a model value: the
+// AppName, the source's ExposedName and the *major* version. So a major bump,
+// an AppName change or a rename starts a NEW topic — downstream, a new table
+// with no history — which is why describe prints it, and the catalog stores it,
+// rather than leaving a reader to assemble it from three properties that live
+// in two different halves of the document.
+//
+// "" when the service has no AppName, the source no ExposedName, or the
+// baseline no version for it: a topic missing a segment would be a topic no
+// producer writes to, and printing one is worse than printing none.
+func (s *ChangeDataCaptureService) Topic(src *ChangeSource) string {
+	if s == nil || src == nil || s.AppName == "" || src.ExposedName == "" {
+		return ""
+	}
+	v := s.SourceVersion(src)
+	if v == nil {
+		return ""
+	}
+	return fmt.Sprintf("cdc.%s.%s.%d.{space}", s.AppName, src.ExposedName, v.Major)
+}

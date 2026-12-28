@@ -8,7 +8,11 @@
 #
 # Checks:
 #   - Microflows, nanoflows and rules nothing references (except entry-point
-#     prefixes such as ACT_)
+#     prefixes such as ACT_); a testflow is never reported, the test runner
+#     starts it
+#   - Java actions nothing references (same entry-point prefixes as
+#     microflows): the catalog sees calls from the model, not from other Java
+#     code in javasource/ (ako/mxcli#3256)
 #   - Pages nothing references (except likely entry pages)
 #
 # "Referenced" means what `mxcli refs` and CATALOG.GRAPH_DEAD_ASSETS mean: any
@@ -17,7 +21,8 @@
 # This rule requires REFRESH CATALOG FULL to populate the refs table.
 #
 # Options (lint-config.yaml, rules.QUAL004.options):
-#   entry_point_prefixes - microflow name prefixes that mark an entry point,
+#   entry_point_prefixes - microflow and Java action name prefixes that mark
+#                          an entry point,
 #                          as a YAML list or comma-separated text. Replaces
 #                          the built-in list below; unset keeps it.
 #
@@ -79,6 +84,11 @@ def check():
 
     # Check microflows
     for mf in microflows():
+        # A testflow (Mendix 11.18) is started by the test runner: nothing in
+        # the model references it, and it is never dead (ako/mxcli#3225).
+        if mf.microflow_type == "TESTFLOW":
+            continue
+
         # Skip entry point microflows
         if is_entry_point_microflow(mf.name, entry_prefixes):
             continue
@@ -100,6 +110,27 @@ def check():
                 message="{} '{}' is not called from anywhere.".format(mf.document_noun_title, mf.name),
                 location=loc,
                 suggestion="Remove if unused, rename with {} prefix if it's an entry point, or add its prefix to rules.QUAL004.options.entry_point_prefixes in lint-config.yaml.".format(rename_hint)
+            )
+            violations.append(v)
+
+    # Check Java actions. Their inbound edges come from the model (a microflow's
+    # `call java action`), so "no edge" is as reliable as for a microflow.
+    # What the catalog cannot see is a call from other Java code, or one
+    # registered at startup — hence the suggestion names both ways out
+    # (ako/mxcli#3256).
+    for ja in java_actions():
+        if is_entry_point_microflow(ja.name, entry_prefixes):
+            continue
+        if not is_referenced(ja.qualified_name):
+            loc = location(
+                module=ja.module_name,
+                document_type="Java action",
+                document_name=ja.qualified_name
+            )
+            v = violation(
+                message="Java action '{}' is not called from anywhere in the model.".format(ja.name),
+                location=loc,
+                suggestion="Remove if unused. If Java code calls it, rename it with {} prefix or add its prefix to rules.QUAL004.options.entry_point_prefixes in lint-config.yaml.".format(rename_hint)
             )
             violations.append(v)
 

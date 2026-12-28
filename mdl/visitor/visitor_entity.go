@@ -1119,6 +1119,14 @@ func (b *Builder) ExitDropStatement(ctx *parser.DropStatementContext) {
 		b.statements = append(b.statements, &ast.DropRuleStmt{
 			Name: buildQualifiedName(names[0]),
 		})
+	} else if ctx.TESTFLOW() != nil {
+		b.statements = append(b.statements, &ast.DropTestflowStmt{
+			Name: buildQualifiedName(names[0]),
+		})
+	} else if ctx.PAGE() != nil && ctx.TEMPLATE() != nil {
+		b.statements = append(b.statements, &ast.DropPageTemplateStmt{
+			Name: buildQualifiedName(names[0]),
+		})
 	} else if ctx.PAGE() != nil {
 		b.statements = append(b.statements, &ast.DropPageStmt{
 			Name: buildQualifiedName(names[0]),
@@ -1129,6 +1137,10 @@ func (b *Builder) ExitDropStatement(ctx *parser.DropStatementContext) {
 		})
 	} else if ctx.SNIPPET() != nil {
 		b.statements = append(b.statements, &ast.DropSnippetStmt{
+			Name: buildQualifiedName(names[0]),
+		})
+	} else if ctx.BUILDING() != nil && ctx.BLOCK() != nil {
+		b.statements = append(b.statements, &ast.DropBuildingBlockStmt{
 			Name: buildQualifiedName(names[0]),
 		})
 	} else if ctx.MENU_KW() != nil {
@@ -1149,6 +1161,10 @@ func (b *Builder) ExitDropStatement(ctx *parser.DropStatementContext) {
 		})
 	} else if ctx.PublishedODataServiceKw() != nil {
 		b.statements = append(b.statements, &ast.DropODataServiceStmt{
+			Name: buildQualifiedName(names[0]),
+		})
+	} else if ctx.CHANGE() != nil && ctx.DATA() != nil && ctx.CAPTURE() != nil && ctx.SERVICE() != nil {
+		b.statements = append(b.statements, &ast.DropChangeDataCaptureServiceStmt{
 			Name: buildQualifiedName(names[0]),
 		})
 	} else if ctx.BUSINESS() != nil && ctx.EVENT() != nil && ctx.SERVICE() != nil {
@@ -1173,6 +1189,10 @@ func (b *Builder) ExitDropStatement(ctx *parser.DropStatementContext) {
 		})
 	} else if ctx.REGULAR() != nil && ctx.EXPRESSION() != nil {
 		b.statements = append(b.statements, &ast.DropRegularExpressionStmt{
+			Name: buildQualifiedName(names[0]),
+		})
+	} else if ctx.AUTHENTICATION() != nil {
+		b.statements = append(b.statements, &ast.DropAuthenticationStmt{
 			Name: buildQualifiedName(names[0]),
 		})
 	} else if ctx.AiModelKw() != nil {

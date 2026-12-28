@@ -26,7 +26,7 @@ const (
 	RefKindAction      = "action"       // Widget calls microflow/nanoflow
 	RefKindHomePage    = "home_page"    // Navigation home page reference
 	RefKindLoginPage   = "login_page"   // Navigation login page reference
-	RefKindMenuItem    = "menu_item"    // Navigation menu item page reference
+	RefKindMenuItem    = "menu_item"    // A navigation profile's or menu document's item shows a page or calls a microflow or nanoflow
 	RefKindChange      = "change"       // Microflow changes an entity object
 	RefKindDelete      = "delete"       // Microflow deletes an entity object
 	RefKindCommit      = "commit"       // Microflow commits an entity object (commit action, or create/change with commit)
@@ -40,7 +40,7 @@ const (
 	RefKindPublish     = "publish"      // A published service runs a microflow (REST operation, OData resource or action, authentication)
 	RefKindEvent       = "event"        // An event handler runs a microflow (entity event, or a business event a service subscribes to)
 	RefKindMember      = "member"       // A document binds, reads or writes an attribute, navigates an association, or reaches the entity an association step arrives at
-	RefKindXPath       = "xpath"        // An XPath constraint names an attribute, association or enumeration value
+	RefKindXPath       = "xpath"        // An XPath constraint names an attribute, association or enumeration value, or a user role by its token
 	RefKindType        = "type"         // An attribute, parameter or variable is typed as an enumeration, or a result variable, created list or entity-type argument as an entity
 	RefKindValue       = "value"        // An expression names an enumeration value (an ENUMERATION target when that value does not exist)
 	RefKindMapping     = "mapping"      // An import or export mapping maps an entity, or a message definition exposes one
@@ -51,9 +51,24 @@ const (
 	RefKindModel       = "model"        // An agent runs on an AI model
 	RefKindKey         = "key"          // An AI model or knowledge base reads its key from a constant
 	RefKindEndpoint    = "endpoint"     // A consumed MCP service reads its server URL from a constant
-	RefKindByName      = "by_name"      // A constant's value (default or a configuration's) is a flow's qualified name: the flow is called by name
+	RefKindByName      = "by_name"      // A constant's value (default or a configuration's), or a string literal in a flow's expression, is a flow's qualified name: the flow is called by name
 	RefKindQueue       = "queue"        // A task queue runs a microflow or Java action a call places in it
+	RefKindEnqueue     = "enqueue"      // A microflow places a call in a task queue: the caller uses the queue (ako/mxcli#2503)
+	RefKindRead        = "read"         // A document reads a constant: `@Module.Constant` in an expression, or a setting that names it (ako/mxcli#2799); a flow reads an authentication document (ako/mxcli#3230)
+	// A change data capture service publishes an entity's changes, and names
+	// the attributes and associations it publishes. The service is an EXIT from
+	// the model — nothing in the app calls it — so without these edges an
+	// entity tracked only by CDC read as unused, and dropping or renaming it
+	// silently ended or moved a Kafka topic (ako/mxcli#2384 A2).
+	RefKindExpose = "expose"
 )
+
+// RefKindsNotModuleUse are kinds whose edge does not mean the source's module
+// uses the target's: a queue does not depend on the flows queued on it (the
+// caller does, through `enqueue`), and a constant naming a flow is
+// configuration. Module dependencies and module cycles leave them out;
+// reachability (dead assets, callers) still counts them (ako/mxcli#2503).
+var RefKindsNotModuleUse = []string{RefKindQueue, RefKindByName}
 
 // RefKinds is every value that reaches refs.RefKind. It is the vocabulary a
 // consumer of the reference graph iterates when it must decide something per
@@ -72,6 +87,7 @@ var RefKinds = []string{
 	RefKindValue, RefKindMapping, RefKindSplit, RefKindSnippetCall,
 	RefKindMappingCall, RefKindStructure, RefKindTool, RefKindModel,
 	RefKindKey, RefKindEndpoint, RefKindByName, RefKindQueue,
+	RefKindEnqueue, RefKindExpose, RefKindRead,
 }
 
 // Object types recorded in refs.SourceType and refs.TargetType — the catalog's
@@ -84,34 +100,42 @@ var RefKinds = []string{
 // there was nothing for the documentation to be checked against, and it drifted
 // into lower-case examples that match nothing (mendixlabs/mxcli#1027).
 const (
-	RefObjectEntity                 = "ENTITY"
-	RefObjectAssociation            = "ASSOCIATION"
-	RefObjectMicroflow              = "MICROFLOW"
-	RefObjectNanoflow               = "NANOFLOW"
-	RefObjectRule                   = "RULE"
+	RefObjectEntity      = "ENTITY"
+	RefObjectAssociation = "ASSOCIATION"
+	RefObjectMicroflow   = "MICROFLOW"
+	RefObjectNanoflow    = "NANOFLOW"
+	RefObjectRule        = "RULE"
+	// A testflow (Mendix 11.18) only ever points: the test runner starts one,
+	// nothing calls it (ako/mxcli#3225).
+	RefObjectTestflow               = "TESTFLOW"
 	RefObjectPage                   = "PAGE"
 	RefObjectSnippet                = "SNIPPET"
 	RefObjectLayout                 = "LAYOUT"
 	RefObjectWorkflow               = "WORKFLOW"
 	RefObjectNavigation             = "NAVIGATION"
+	RefObjectMenu                   = "MENU"
 	RefObjectWidget                 = "WIDGET"
 	RefObjectJavaAction             = "JAVA_ACTION"
 	RefObjectJavaScriptAction       = "JAVASCRIPT_ACTION"
 	RefObjectRestOperation          = "REST_OPERATION"
 	RefObjectPublishedRestOperation = "PUBLISHED_REST_OPERATION"
 	RefObjectPublishedRestService   = "PUBLISHED_REST_SERVICE"
-	RefObjectPublishedODataService  = "PUBLISHED_ODATA_SERVICE"
-	RefObjectConsumedODataService   = "CONSUMED_ODATA_SERVICE"
-	RefObjectBusinessEventService   = "BUSINESS_EVENT_SERVICE"
-	RefObjectRegularExpression      = "REGULAR_EXPRESSION"
-	RefObjectScheduledEvent         = "SCHEDULED_EVENT"
-	RefObjectProjectSettings        = "PROJECT_SETTINGS"
-	RefObjectAttribute              = "ATTRIBUTE"
-	RefObjectEnumeration            = "ENUMERATION"
-	RefObjectEnumerationValue       = "ENUMERATION_VALUE"
-	RefObjectImportMapping          = "IMPORT_MAPPING"
-	RefObjectExportMapping          = "EXPORT_MAPPING"
-	RefObjectJsonStructure          = "JSON_STRUCTURE"
+	// A published SOAP web service and one of its operations (ako/mxcli#1295).
+	RefObjectPublishedWebService          = "PUBLISHED_WEB_SERVICE"
+	RefObjectPublishedWebServiceOperation = "PUBLISHED_WEB_SERVICE_OPERATION"
+	RefObjectPublishedODataService        = "PUBLISHED_ODATA_SERVICE"
+	RefObjectConsumedODataService         = "CONSUMED_ODATA_SERVICE"
+	RefObjectBusinessEventService         = "BUSINESS_EVENT_SERVICE"
+	RefObjectRegularExpression            = "REGULAR_EXPRESSION"
+	RefObjectAuthentication               = "AUTHENTICATION" // Mendix 11.18 (ako/mxcli#3230)
+	RefObjectScheduledEvent               = "SCHEDULED_EVENT"
+	RefObjectProjectSettings              = "PROJECT_SETTINGS"
+	RefObjectAttribute                    = "ATTRIBUTE"
+	RefObjectEnumeration                  = "ENUMERATION"
+	RefObjectEnumerationValue             = "ENUMERATION_VALUE"
+	RefObjectImportMapping                = "IMPORT_MAPPING"
+	RefObjectExportMapping                = "EXPORT_MAPPING"
+	RefObjectJsonStructure                = "JSON_STRUCTURE"
 	// Message definitions: the pre-11.15 collection and the 11.15+ document.
 	RefObjectMessageDefinitionCollection = "MESSAGE_DEFINITION_COLLECTION"
 	RefObjectMessageDefinition           = "MESSAGE_DEFINITION"
@@ -124,6 +148,14 @@ const (
 	RefObjectPublishedMCPService = "PUBLISHED_MCP_SERVICE"
 	RefObjectConstant            = "CONSTANT"
 	RefObjectTaskQueue           = "TASK_QUEUE"
+	// Documents that read a constant (ako/mxcli#2799): a REST client and an
+	// external database connection.
+	RefObjectConsumedRestService = "CONSUMED_REST_SERVICE"
+	RefObjectDatabaseConnection  = "DATABASE_CONNECTION"
+	// A user role, named in an XPath by its token `[%UserRole_X%]` (ako/mxcli#2529).
+	RefObjectUserRole = "USER_ROLE"
+	// A change data capture service, the source of every `expose` edge.
+	RefObjectChangeDataCaptureService = "CHANGE_DATA_CAPTURE_SERVICE"
 )
 
 // RefSourceObjectTypes is every value that reaches refs.SourceType, and
@@ -139,17 +171,23 @@ var (
 		RefObjectMicroflow,
 		RefObjectNanoflow,
 		RefObjectRule,
+		RefObjectTestflow,
 		RefObjectPage,
 		RefObjectSnippet,
 		RefObjectLayout,
 		RefObjectWorkflow,
 		RefObjectNavigation,
+		RefObjectMenu,
 		RefObjectScheduledEvent,
+		RefObjectAuthentication,
 		RefObjectPublishedRestOperation,
 		RefObjectPublishedRestService,
+		RefObjectPublishedWebService,
+		RefObjectPublishedWebServiceOperation,
 		RefObjectPublishedODataService,
 		RefObjectConsumedODataService,
 		RefObjectBusinessEventService,
+		RefObjectChangeDataCaptureService,
 		RefObjectProjectSettings,
 		RefObjectImportMapping,
 		RefObjectExportMapping,
@@ -161,6 +199,8 @@ var (
 		RefObjectPublishedMCPService,
 		RefObjectConstant,
 		RefObjectTaskQueue,
+		RefObjectConsumedRestService,
+		RefObjectDatabaseConnection,
 	}
 
 	RefTargetObjectTypes = []string{
@@ -178,6 +218,7 @@ var (
 		RefObjectJavaScriptAction,
 		RefObjectRestOperation,
 		RefObjectRegularExpression,
+		RefObjectAuthentication,
 		RefObjectAttribute,
 		RefObjectEnumeration,
 		RefObjectEnumerationValue,
@@ -189,6 +230,7 @@ var (
 		RefObjectKnowledgeBase,
 		RefObjectConsumedMCPService,
 		RefObjectConstant,
+		RefObjectUserRole, // an XPath token '[%UserRole_X%]' (ako/mxcli#2529)
 	}
 )
 
@@ -316,6 +358,12 @@ func microflowActionRef(action microflows.MicroflowAction) (targetType, targetNa
 	case *microflows.CreateObjectAction:
 		if a.EntityQualifiedName != "" {
 			return RefObjectEntity, a.EntityQualifiedName, RefKindCreate, true
+		}
+	case *microflows.GetAuthenticationDataAction:
+		// The microflow reads the authentication document (ako/mxcli#3230):
+		// without the edge, dropping a document a flow reads looked safe.
+		if a.Authentication != "" {
+			return RefObjectAuthentication, a.Authentication, RefKindRead, true
 		}
 	case *microflows.ShowPageAction:
 		if a.PageName != "" {
@@ -667,6 +715,18 @@ func (b *Builder) buildReferences() error {
 			continue
 		}
 		emitActionRefs(RefObjectMicroflow, string(mf.ID), mf.ContainerID, mf.Name, mf.Parameters, mf.ReturnType, mf.ObjectCollection)
+		// Disallow concurrent execution's error microflow runs when a second
+		// call arrives while the first is still running: a call no activity
+		// makes, so it had no row and the error microflow read as unused
+		// (ako/mxcli#2799).
+		if mf.ConcurrencyErrorMicroflow != "" {
+			moduleName := b.hierarchy.getModuleName(b.hierarchy.findModuleID(mf.ContainerID))
+			if _, err := stmt.Exec(RefObjectMicroflow, string(mf.ID), moduleName+"."+mf.Name,
+				RefObjectMicroflow, "", mf.ConcurrencyErrorMicroflow,
+				RefKindCall, moduleName, projectID, snapshotID); err == nil {
+				refCount++
+			}
+		}
 	}
 	b.disown()
 
@@ -723,6 +783,19 @@ func (b *Builder) buildReferences() error {
 				continue
 			}
 			emitActionRefs(RefObjectRule, string(rule.ID), rule.ContainerID, rule.Name, rule.Parameters, rule.ReturnType, rule.ObjectCollection)
+		}
+		b.disown()
+	}
+
+	// Extract testflow references (Mendix 11.18, ako/mxcli#3225). A testflow
+	// calls the microflows it tests, and without this walk a microflow that only
+	// a testflow calls has no caller at all.
+	if testflows, err := b.cachedTestflows(); err == nil {
+		for _, tf := range testflows {
+			if !b.own(string(tf.ID)) {
+				continue
+			}
+			emitActionRefs(RefObjectTestflow, string(tf.ID), tf.ContainerID, tf.Name, nil, nil, tf.ObjectCollection)
 		}
 		b.disown()
 	}
@@ -953,7 +1026,7 @@ func (b *Builder) buildReferences() error {
 			}
 
 			// Menu items (recursive)
-			refCount += b.extractMenuItemRefs(stmt, profile.MenuItems, sourceName, projectID, snapshotID)
+			refCount += b.extractMenuItemRefs(stmt, profile.MenuItems, RefObjectNavigation, "", sourceName, "", projectID, snapshotID)
 
 			// Offline synchronization. Without this edge "which profiles sync
 			// this entity?" is unanswerable, while the same question about a
@@ -978,6 +1051,25 @@ func (b *Builder) buildReferences() error {
 					refCount++
 				}
 			}
+		}
+	}
+
+	// Menu documents: the reusable menus a menu widget shows. Their items show
+	// pages and call flows like a navigation profile's, and without these rows a
+	// page opened only from a menu document read as unused (ako/mxcli#2799).
+	if ml, ok := b.lister().(interface {
+		ListMenuDocuments() ([]*types.MenuDocument, error)
+	}); ok {
+		if menus, err := ml.ListMenuDocuments(); err == nil {
+			for _, md := range menus {
+				if !b.own(string(md.ID)) {
+					continue
+				}
+				moduleName := b.hierarchy.getModuleName(b.hierarchy.findModuleID(md.ContainerID))
+				refCount += b.extractMenuItemRefs(stmt, md.Items, RefObjectMenu, string(md.ID),
+					moduleName+"."+md.Name, moduleName, projectID, snapshotID)
+			}
+			b.disown()
 		}
 	}
 
@@ -1020,6 +1112,9 @@ func (b *Builder) buildReferences() error {
 	// pattern.
 	refCount += b.extractRegexRuleRefs(stmt, projectID, snapshotID)
 
+	// An authentication document reads its credentials from constants.
+	refCount += b.extractAuthenticationRefs(stmt, projectID, snapshotID)
+
 	// Entity event handlers run a microflow on every create/commit/delete of
 	// the entity. Same class as the scheduled-event edge above, and worse in
 	// degree: a handler runs on every commit, so the false "dead" verdict lands
@@ -1041,6 +1136,7 @@ func (b *Builder) buildReferences() error {
 	// runs from the queue, which only activities.QueueRef recorded
 	// (ako/mxcli#2297).
 	refCount += b.extractByNameRefs(stmt, projectID, snapshotID)
+	refCount += b.extractLiteralByNameRefs(stmt, projectID, snapshotID)
 	refCount += b.extractQueueRefs(stmt, projectID, snapshotID)
 
 	// A published REST operation runs a microflow the same way a scheduled event
@@ -1128,8 +1224,8 @@ func (b *Builder) extractPublishedRestRefs(stmt *Stmt, projectID, snapshotID str
 		b.as(r.owner)
 		if _, err := stmt.Exec(
 			RefObjectPublishedRestOperation, r.sourceID, r.qualifiedName,
-			RefObjectMicroflow, "", r.microflow,
-			RefKindPublish, r.moduleName, projectID, snapshotID,
+			r.targetType, "", r.target,
+			r.kind, r.moduleName, projectID, snapshotID,
 		); err == nil {
 			count++
 		}
@@ -1165,31 +1261,45 @@ func (b *Builder) extractEventHandlerRefs(stmt *Stmt, projectID, snapshotID stri
 	return count
 }
 
-// extractMenuItemRefs extracts page and microflow references from menu items recursively.
-func (b *Builder) extractMenuItemRefs(stmt *Stmt, items []*types.NavMenuItem, sourceName, projectID, snapshotID string) int {
+// extractMenuItemRefs extracts page, microflow and nanoflow references from
+// menu items recursively — a navigation profile's (source NAVIGATION) or a menu
+// document's (source MENU, ako/mxcli#2799).
+func (b *Builder) extractMenuItemRefs(stmt *Stmt, items []*types.NavMenuItem, sourceType, sourceID, sourceName, moduleName, projectID, snapshotID string) int {
 	refCount := 0
+	emit := func(targetType, target string) {
+		if target == "" {
+			return
+		}
+		if _, err := stmt.Exec(sourceType, sourceID, sourceName,
+			targetType, "", target,
+			RefKindMenuItem, moduleName, projectID, snapshotID); err == nil {
+			refCount++
+		}
+	}
 	for _, item := range items {
-		if item.Page != "" {
-			_, err := stmt.Exec(RefObjectNavigation, "", sourceName,
-				RefObjectPage, "", item.Page,
-				RefKindMenuItem, "", projectID, snapshotID)
-			if err == nil {
-				refCount++
-			}
-		}
-		if item.Microflow != "" {
-			_, err := stmt.Exec(RefObjectNavigation, "", sourceName,
-				RefObjectMicroflow, "", item.Microflow,
-				RefKindMenuItem, "", projectID, snapshotID)
-			if err == nil {
-				refCount++
-			}
-		}
+		emit(RefObjectPage, item.Page)
+		emit(RefObjectMicroflow, item.Microflow)
+		emit(RefObjectNanoflow, menuItemNanoflow(item))
 		if len(item.Items) > 0 {
-			refCount += b.extractMenuItemRefs(stmt, item.Items, sourceName, projectID, snapshotID)
+			refCount += b.extractMenuItemRefs(stmt, item.Items, sourceType, sourceID, sourceName, moduleName, projectID, snapshotID)
 		}
 	}
 	return refCount
+}
+
+// menuItemNanoflow is the nanoflow a menu item calls. The reader keeps a
+// call-nanoflow action only as its stored document (ActionDoc), so the target
+// is read from there; without it the nanoflow had no inbound reference and
+// read as unused (ako/mxcli#2799; #1579 covered the microflow case).
+func menuItemNanoflow(item *types.NavMenuItem) string {
+	if item.ActionDoc == nil {
+		return ""
+	}
+	if t, _ := item.ActionDoc["$Type"].(string); t != "Forms$CallNanoflowClientAction" {
+		return ""
+	}
+	nf, _ := item.ActionDoc["Nanoflow"].(string)
+	return nf
 }
 
 // extractWidgetRefs extracts entity and microflow references from a widget and its children.
@@ -1504,9 +1614,140 @@ func (b *Builder) extractByNameRefs(stmt *Stmt, projectID, snapshotID string) in
 	return count
 }
 
+// extractLiteralByNameRefs emits one `by_name` edge from a flow to each flow
+// a string literal in one of its expressions names: the shape a Java action
+// is given to invoke a microflow dynamically (`call java action
+// M.JA_Invoke(FlowName = 'M.SUB_Target')`). Without it the target read as
+// dead to QUAL004 and graph-report and `refs` found nothing, while the same
+// name in a constant was an edge (ako/mxcli#3259).
+//
+// The rule is MPR018's, so the two cannot disagree: the literal is exactly a
+// qualified name, compared case-insensitively, and only one that resolves to
+// a flow is an edge — `'M.SUB_' + $Suffix`, prose mentioning a name and an
+// XPath comparison are not calls. It reads flow_expressions, written per flow
+// earlier in the build, and is project-wide (disowned) as extractByNameRefs
+// is, so a target added later gets its edge on the next build however little
+// of the project that build re-decodes.
+func (b *Builder) extractLiteralByNameRefs(stmt *Stmt, projectID, snapshotID string) int {
+	b.disown()
+	type flow struct{ name, typ string }
+	flows := map[string]flow{}
+	rows, err := b.tx.Query(`SELECT QualifiedName, MicroflowType FROM microflows_data`)
+	if err != nil {
+		return 0
+	}
+	for rows.Next() {
+		var f flow
+		if rows.Scan(&f.name, &f.typ) == nil && f.name != "" {
+			flows[strings.ToLower(f.name)] = f
+		}
+	}
+	rows.Close()
+	if len(flows) == 0 {
+		return 0
+	}
+	rows, err = b.tx.Query(`SELECT MicroflowQualifiedName, COALESCE(ModuleName, ''), Text FROM flow_expressions_data
+		WHERE Kind = 'expression' AND Text LIKE '%''%.%''%'`)
+	if err != nil {
+		return 0
+	}
+	type edge struct{ source, module, target string }
+	seen := map[edge]bool{}
+	var edges []edge
+	for rows.Next() {
+		var source, module, text string
+		if rows.Scan(&source, &module, &text) != nil {
+			continue
+		}
+		for _, lit := range expressionStringLiterals(text) {
+			if !qualifiedFlowName(lit) {
+				continue
+			}
+			if f, ok := flows[strings.ToLower(lit)]; ok {
+				e := edge{source, module, f.name}
+				if !seen[e] {
+					seen[e] = true
+					edges = append(edges, e)
+				}
+			}
+		}
+	}
+	rows.Close()
+	count := 0
+	for _, e := range edges {
+		src, ok := flows[strings.ToLower(e.source)]
+		if !ok {
+			continue
+		}
+		if _, err := stmt.Exec(src.typ, "", e.source, flows[strings.ToLower(e.target)].typ, "", e.target,
+			RefKindByName, e.module, projectID, snapshotID); err == nil {
+			count++
+		}
+	}
+	return count
+}
+
+// qualifiedFlowName reports whether lit is exactly Module.Name, two
+// identifiers and nothing around them — the only shape a flow name has.
+func qualifiedFlowName(lit string) bool {
+	parts := strings.Split(lit, ".")
+	if len(parts) != 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			switch {
+			case c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			case c >= '0' && c <= '9' && i > 0:
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// expressionStringLiterals returns the contents of every single-quoted literal
+// in a Mendix expression, a doubled quote read as one. It is MPR018's scanner
+// (mdl/linter/rules), which imports this package and so cannot be imported.
+func expressionStringLiterals(expr string) []string {
+	var out []string
+	for i := 0; i < len(expr); i++ {
+		if expr[i] != '\'' {
+			continue
+		}
+		var sb strings.Builder
+		closed := false
+		for j := i + 1; j < len(expr); j++ {
+			if expr[j] != '\'' {
+				sb.WriteByte(expr[j])
+				continue
+			}
+			if j+1 < len(expr) && expr[j+1] == '\'' {
+				sb.WriteByte('\'')
+				j++
+				continue
+			}
+			out = append(out, sb.String())
+			i = j
+			closed = true
+			break
+		}
+		if !closed {
+			break
+		}
+	}
+	return out
+}
+
 // extractQueueRefs emits one `queue` edge from a task queue to each microflow
-// or Java action a call runs in it. The caller's own `call` edge is kept: the
-// caller still decides THAT it runs, the queue decides WHEN.
+// or Java action a call runs in it, and one `enqueue` edge from each microflow
+// that places a call in a queue to that queue. The caller's own `call` edge is
+// kept: the caller still decides THAT it runs, the queue decides WHEN.
 func (b *Builder) extractQueueRefs(stmt *Stmt, projectID, snapshotID string) int {
 	b.disown()
 	rows, err := b.tx.Query(`SELECT DISTINCT a.QueueRef, a.ActionRef,
@@ -1528,6 +1769,28 @@ func (b *Builder) extractQueueRefs(stmt *Stmt, projectID, snapshotID string) int
 	}
 	rows.Close()
 	count := 0
+	// The caller's side: the microflow that places the call uses the queue.
+	// Without it the only edge between the two modules ran from the queue's
+	// module to the queued flow's, the wrong way round (ako/mxcli#2503).
+	callers, err := b.tx.Query(`SELECT DISTINCT MicroflowQualifiedName, ModuleName, QueueRef
+		FROM activities_data WHERE COALESCE(QueueRef, '') != '' AND COALESCE(MicroflowQualifiedName, '') != '' ORDER BY 1, 3`)
+	if err == nil {
+		type use struct{ caller, module, queue string }
+		var uses []use
+		for callers.Next() {
+			var u use
+			if callers.Scan(&u.caller, &u.module, &u.queue) == nil {
+				uses = append(uses, u)
+			}
+		}
+		callers.Close()
+		for _, u := range uses {
+			if _, err := stmt.Exec(RefObjectMicroflow, "", u.caller, RefObjectTaskQueue, "", u.queue,
+				RefKindEnqueue, u.module, projectID, snapshotID); err == nil {
+				count++
+			}
+		}
+	}
 	for _, e := range edges {
 		target := RefObjectJavaAction
 		if e.isFlow {

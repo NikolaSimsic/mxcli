@@ -914,6 +914,24 @@ func execCreateExternalEntity(ctx *ExecContext, s *ast.CreateExternalEntityStmt)
 		if s.AllowCreateChangeLocally != nil {
 			existingEntity.CreateChangeLocally = *s.AllowCreateChangeLocally
 		}
+		// The attributes as the contract maps them, where its contract is cached:
+		// one the entity did not hold before was stored as a local value, CE6612
+		// (ako/mxcli#2497). A rewrite without a cached contract carries the
+		// stored mapping by name, as before.
+		if len(attrs) > 0 && existingEntity.RemoteEntitySet != "" {
+			if _, _, cerr := parseServiceContract(ctx, s.ServiceRef); cerr == nil {
+				set := existingEntity.RemoteEntitySet
+				if s.EntitySet != nil && *s.EntitySet != "" {
+					set = *s.EntitySet
+				}
+				res, err := resolveSingleExternalEntity(ctx, s, module.ID, set, existingEntity)
+				if err != nil {
+					return err
+				}
+				attrs = res.attrs
+				existingEntity.RemoteKeyParts = res.keyParts
+			}
+		}
 		if len(attrs) > 0 {
 			// The rebuilt attributes keep each stored attribute's identity and
 			// what the statement cannot spell (the OData mapping; LocalizeDate when
@@ -932,6 +950,7 @@ func execCreateExternalEntity(ctx *ExecContext, s *ast.CreateExternalEntityStmt)
 				return err
 			}
 			carryStoredAttributeState(existingEntity, attrs, statedLocalize(s.Attributes))
+			unlocalizeEdmDates(attrs)
 			existingEntity.Attributes = attrs
 		}
 		// A rewrite that carried no doc comment keeps the stored one; an
@@ -951,21 +970,19 @@ func execCreateExternalEntity(ctx *ExecContext, s *ast.CreateExternalEntityStmt)
 		return mdlerrors.NewValidation("EntitySet property is required when creating an external entity")
 	}
 
-	newEntity := &domainmodel.Entity{
-		Name:                s.Name.Name,
-		Documentation:       s.Documentation,
-		Persistable:         false, // External entities are not persistable
-		Attributes:          attrs,
-		Source:              "Rest$ODataRemoteEntitySource",
-		RemoteServiceName:   serviceRef,
-		RemoteEntitySet:     *s.EntitySet,
-		RemoteEntityName:    derefString(s.RemoteName),
-		Countable:           derefBool(s.Countable),
-		Creatable:           derefBool(s.Creatable),
-		Deletable:           derefBool(s.Deletable),
-		Updatable:           derefBool(s.Updatable),
-		CreateChangeLocally: derefBool(s.AllowCreateChangeLocally),
+	// Everything Mendix checks against the contract comes from it: each
+	// attribute's mapping, the key, the capabilities (ako/mxcli#2497).
+	res, err := resolveSingleExternalEntity(ctx, s, module.ID, *s.EntitySet, nil)
+	if err != nil {
+		return err
 	}
+	newEntity := &domainmodel.Entity{
+		Name:          s.Name.Name,
+		Documentation: s.Documentation,
+	}
+	applyExternalEntityFields(newEntity, res.et, true, serviceRef, res.entitySet, res.keyParts, res.attrs)
+	// A local modelling choice, which the contract does not say.
+	newEntity.CreateChangeLocally = derefBool(s.AllowCreateChangeLocally)
 	newEntity.ID = model.ID(types.GenerateID())
 	// The next grid slot whose box clears everything already in the module.
 	// This used to be the single-row `100 + len(dm.Entities)*150` that CREATE
@@ -1418,6 +1435,29 @@ func refreshCachedMetadata(ctx *ExecContext, svc *model.ConsumedODataService, st
 	return true
 }
 
+// alterChangesMetadataURL reports whether an ALTER sets the client's MetadataUrl.
+func alterChangesMetadataURL(changes map[string]any) bool {
+	for key := range changes {
+		if strings.EqualFold(key, "metadataurl") {
+			return true
+		}
+	}
+	return false
+}
+
+// printMetadataRefreshHint says that ALTER stored the URL but did not re-read
+// $metadata, and names the statements that do (ako/mxcli#2674). ALTER reads like
+// the refresh, and a user who took it for one went on to drop the client, which
+// deletes its external entities.
+func printMetadataRefreshHint(ctx *ExecContext, client string) {
+	fmt.Fprintf(ctx.Output,
+		"  Note: the cached $metadata was not re-read; ALTER only stores the new URL.\n"+
+			"  To refresh the contract and update the external entities in place, run:\n"+
+			"    create or modify consumed odata service %[1]s (...);  -- describe consumed odata service %[1]s prints it\n"+
+			"    create or modify external entities from %[1]s;\n",
+		client)
+}
+
 // alterODataClient handles ALTER ODATA CLIENT command.
 func alterODataClient(ctx *ExecContext, stmt *ast.AlterODataClientStmt) error {
 
@@ -1507,6 +1547,9 @@ func alterODataClient(ctx *ExecContext, stmt *ast.AlterODataClientStmt) error {
 			}
 			invalidateHierarchy(ctx)
 			fmt.Fprintf(ctx.Output, "Altered OData client: %s.%s\n", modName, svc.Name)
+			if alterChangesMetadataURL(stmt.Changes) {
+				printMetadataRefreshHint(ctx, modName+"."+svc.Name)
+			}
 			return nil
 		}
 	}
@@ -1535,27 +1578,14 @@ func dropODataClient(ctx *ExecContext, stmt *ast.DropODataClientStmt) error {
 		modID := h.FindModuleID(svc.ContainerID)
 		modName := h.GetModuleName(modID)
 		if strings.EqualFold(modName, stmt.Name.Module) && strings.EqualFold(svc.Name, stmt.Name.Name) {
-			// Cascade: delete external entities belonging to this service so that
-			// DeleteEntity can clean up any associations referencing them.
+			// Cascade: an external entity cannot exist without its client, so
+			// its entities go with it — in every module, not only the client's
+			// own (`into` imports them elsewhere), and through the same steps
+			// `drop entity` takes, listed one by one (ako/mxcli#2674).
 			serviceRef := modName + "." + svc.Name
-			module, findErr := findModule(ctx, stmt.Name.Module)
-			if findErr != nil {
-				return findErr
-			}
-			dm, dmErr := ctx.Backend.GetDomainModel(module.ID)
-			if dmErr != nil {
-				return mdlerrors.NewBackend("get domain model for cascade", dmErr)
-			}
-			var externalEntityIDs []model.ID
-			for _, entity := range dm.Entities {
-				if strings.EqualFold(entity.RemoteServiceName, serviceRef) {
-					externalEntityIDs = append(externalEntityIDs, entity.ID)
-				}
-			}
-			for _, entityID := range externalEntityIDs {
-				if err := ctx.Backend.DeleteEntity(dm.ID, entityID); err != nil {
-					return mdlerrors.NewBackend("cascade delete external entity", err)
-				}
+			dropped, err := dropClientExternalEntities(ctx, serviceRef)
+			if err != nil {
+				return err
 			}
 
 			if err := ctx.Backend.DeleteConsumedODataService(svc.ID); err != nil {
@@ -1563,6 +1593,11 @@ func dropODataClient(ctx *ExecContext, stmt *ast.DropODataClientStmt) error {
 			}
 			invalidateHierarchy(ctx)
 			fmt.Fprintf(ctx.Output, "Dropped OData client: %s.%s\n", modName, svc.Name)
+			if dropped > 0 {
+				fmt.Fprintf(ctx.Output, "hint: dropping a client is not how its contract is refreshed — "+
+					"`create or modify consumed odata service %s (...)` re-reads $metadata, then "+
+					"`create or modify external entities from %s` updates the entities in place.\n", serviceRef, serviceRef)
+			}
 			return nil
 		}
 	}
@@ -2816,4 +2851,120 @@ func printPublishedMicroflowMDL(w io.Writer, pm *model.PublishedMicroflow) {
 		parts = append(parts, part)
 	}
 	fmt.Fprintf(w, "    expose ( %s );\n", strings.Join(parts, ", "))
+}
+
+// clientExternalEntity is one external entity imported from a consumed OData
+// service, found in whichever module's domain model holds it.
+type clientExternalEntity struct {
+	dm     *domainmodel.DomainModel
+	module string
+	entity *domainmodel.Entity
+}
+
+func (e clientExternalEntity) qualifiedName() string { return e.module + "." + e.entity.Name }
+
+// dropClientExternalEntities drops every external entity whose
+// RemoteServiceName is serviceRef, in every module, the way `drop entity`
+// drops one: the references to it are listed first, the associations that go
+// with it are named, and the access rules of every module that held a member
+// entry for one of those associations are reconciled afterwards (CE1613,
+// ako/mxcli#1449). Before ako/mxcli#2674 the cascade looked only in the
+// client's own module, skipped the warning and the reconcile, and said nothing:
+// pages and microflows were left pointing at entities nobody was told were gone,
+// and an entity imported `into` another module kept naming a client that no
+// longer existed.
+func dropClientExternalEntities(ctx *ExecContext, serviceRef string) (int, error) {
+	dms, err := ctx.Backend.ListDomainModels()
+	if err != nil {
+		return 0, mdlerrors.NewBackend("list domain models", err)
+	}
+	h, err := getHierarchy(ctx)
+	if err != nil {
+		return 0, mdlerrors.NewBackend("build hierarchy", err)
+	}
+	var targets []clientExternalEntity
+	for _, dm := range dms {
+		mod := h.GetModuleName(h.FindModuleID(dm.ContainerID))
+		for _, ent := range dm.Entities {
+			if ent.RemoteServiceName != "" && strings.EqualFold(ent.RemoteServiceName, serviceRef) {
+				targets = append(targets, clientExternalEntity{dm: dm, module: mod, entity: ent})
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	// Everything that has to be read while the entities and their associations
+	// still exist: what refers to them, which associations go with them, and
+	// which modules hold member entries for those associations.
+	assocs := entityAssociationNames(dms, h, targets)
+	var reconcile []string
+	for _, t := range targets {
+		warnEntityReferences(ctx, t.qualifiedName())
+		mods, err := associationMemberModules(ctx, t.module, t.entity)
+		if err != nil {
+			return 0, err
+		}
+		reconcile = append(reconcile, mods...)
+	}
+
+	for _, t := range targets {
+		if err := ctx.Backend.DeleteEntity(t.dm.ID, t.entity.ID); err != nil {
+			return 0, mdlerrors.NewBackend(fmt.Sprintf("drop external entity %s", t.qualifiedName()), err)
+		}
+		line := "Dropped external entity: " + t.qualifiedName()
+		if names := assocs[t.entity.ID]; len(names) > 0 {
+			line += " (with association(s) " + strings.Join(names, ", ") + ")"
+		}
+		fmt.Fprintln(ctx.Output, line)
+	}
+	invalidateDomainModelsCache(ctx)
+	if err := reconcileModulesAccess(ctx, "after dropping the OData client's external entities", reconcile...); err != nil {
+		return 0, err
+	}
+	return len(targets), nil
+}
+
+// entityAssociationNames names, per dropped entity, the associations that
+// DeleteEntity removes with it: every association, in any module, with the
+// entity at either end. An association between two dropped entities is named
+// once, under the first of them.
+func entityAssociationNames(dms []*domainmodel.DomainModel, h *ContainerHierarchy, targets []clientExternalEntity) map[model.ID][]string {
+	byID := map[model.ID]string{}
+	byQN := map[string]model.ID{}
+	var order []model.ID
+	for _, t := range targets {
+		byID[t.entity.ID] = t.qualifiedName()
+		byQN[strings.ToLower(t.qualifiedName())] = t.entity.ID
+		order = append(order, t.entity.ID)
+	}
+	rank := map[model.ID]int{}
+	for i, id := range order {
+		rank[id] = i
+	}
+	first := func(ids ...model.ID) (model.ID, bool) {
+		best, ok := model.ID(""), false
+		for _, id := range ids {
+			if _, hit := byID[id]; hit && (!ok || rank[id] < rank[best]) {
+				best, ok = id, true
+			}
+		}
+		return best, ok
+	}
+	out := map[model.ID][]string{}
+	for _, dm := range dms {
+		mod := h.GetModuleName(h.FindModuleID(dm.ContainerID))
+		for _, a := range dm.Associations {
+			if id, ok := first(a.ParentID, a.ChildID); ok {
+				out[id] = append(out[id], mod+"."+a.Name)
+			}
+		}
+		for _, ca := range dm.CrossAssociations {
+			if id, ok := first(ca.ParentID, byQN[strings.ToLower(ca.ChildRef)]); ok {
+				out[id] = append(out[id], mod+"."+ca.Name)
+			}
+		}
+	}
+	return out
 }

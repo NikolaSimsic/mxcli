@@ -12,10 +12,10 @@ description: "Provision a Mendix project in a repo that has none — interview, 
 |---|---|
 | 23-43 | When to Use This Skill |
 | 44-134 | Step 0 — interview, and WAIT for the answers |
-| 135-267 | Provision |
-| 268-337 | If this is a solution (several apps in one repo) |
-| 338-397 | Then propose the model — do not build it yet |
-| 398-461 | After bootstrap — the inner loop |
+| 135-273 | Provision |
+| 274-344 | If this is a solution (several apps in one repo) |
+| 345-434 | Then propose the model — do not build it yet |
+| 435-502 | After bootstrap — the inner loop |
 
 <!-- /skill-index -->
 # Bootstrap a Mendix App in an Empty Repo
@@ -183,7 +183,7 @@ drop the `./` if it came pre-installed on `PATH`.
    ```bash
    ./mxcli brain init -p <AppName>.mpr
    ./mxcli brain capture "<one requirement, in the user's words>" \
-     --slice 01-<first-slice> -a @<AppName>Module.<WhatWillImplementIt> \
+     --slice 01-<first-slice> -a @<Module>.<WhatWillImplementIt> \
      -p <AppName>.mpr
    ./mxcli brain staged -p <AppName>.mpr    # then promote each
    ```
@@ -218,21 +218,27 @@ drop the `./` if it came pre-installed on `PATH`.
 8. **Boot and verify:** `./mxcli run --local --watch --detach -p <AppName>.mpr` returns
    once the app answers (or prints why the boot failed, exit 1) — report its one line.
    Manage it with `./mxcli run status|wait|stop`, never `nohup`, poll loops or `pkill`.
-9. **Take the quality baseline** — run the two gates that score the project, on the
-   blank app, before any of your own work is in it:
+9. **Take the quality baseline** — on the blank app, before any of your own work is
+   in it, record what the template ships with and score it:
 
    ```bash
-   ./mxcli lint -p <AppName>.mpr
+   ./mxcli verify -p <AppName>.mpr --update-baseline   # lint + mx check baselines
    ./mxcli report -p <AppName>.mpr --format markdown
    ```
 
-   Report the warning count and the six category scores, and put them in
-   `FINDINGS.md` with the date. This is the only moment the numbers mean "what the
+   `verify --update-baseline` writes `verify-baseline/` next to the `.mpr`. **Commit
+   it** — it is what every later `verify` compares against, and a fresh clone or a
+   reaped session without it makes `verify` refuse until it is recorded again. The project's `CLAUDE.md`
+   lists `verify` as a gate only once `verify-baseline/` exists (until then it lists
+   `check`, `exec`, `lint` and `docker check`, which `verify --apply` replaces), so regenerate it now with
+   `./mxcli init --sync-skills .`; the session hook would only do it at the next start. Report the warning count
+   and the six category scores, and put them in `FINDINGS.md` with the date. This is the only moment the numbers mean "what the
    template ships with" — afterwards every figure is yours plus the template's, and
    there is nothing to subtract. A blank app is **not** expected to score zero
    warnings; knowing which ones it starts with is what stops you chasing them later.
-   Read `.ai-context/skills/assess-quality/SKILL.md` before interpreting the report —
-   it covers what each category means and which findings are worth acting on.
+   Read `.ai-context/skills/report-quality/SKILL.md` before interpreting the report —
+   it covers how the score is computed, what it leaves out, and how to accept a
+   finding that is intended.
 10. **(Optional) browser preview from a cloud session:**
     `./mxcli run --hub https://hub.mxcli.org -p <AppName>.mpr`, and report the preview
     URL it prints. Needs `MXCLI_HUB_KEY` on the environment; without it, continue as a
@@ -273,9 +279,10 @@ with these deltas:
 - **Layout.** One subfolder per app, nothing at the repo root but `README.md`,
   `FINDINGS.md` and `.claude/`. Run `mxcli new <AppName> --version <version> --theme
   <theme>` once per app and leave each where it lands; do not move anything up.
-- **Ports.** Every app defaults to 8080/8090/6543 and they will collide. Give the
-  first app the defaults and the second `--app-port 8180 --admin-port 8190
-  --serve-port 6643`. Avoid 8081/8091/6544 — `mxcli test --local` uses those.
+- **Ports.** Every app defaults to 8080/8090 and they will collide. Give the
+  first app the defaults and the second `--app-port 8180 --admin-port 8190`. The
+  serve port needs no flag: unset, a run keeps 6543 when it can and takes a free
+  port when another run holds it. Avoid 8081/8091 — `mxcli test --local` uses those.
 - **Give each app its own hostname**, not just its own port. Cookies are keyed on
   host name and **ignore the port**, so two apps on `localhost:8080` and
   `localhost:8180` share one cookie jar: logging into one can silently replace the
@@ -337,14 +344,44 @@ should be asynchronous.
 
 ## Then propose the model — do not build it yet
 
-The blank template ships a `MyFirstModule`; the app's own work belongs in a module
-named after it. From the brief, propose in chat:
+The blank template ships a `MyFirstModule`; the app's own work belongs in modules
+named after what they do (below). From the brief, propose in chat:
 
-- a module name, and the entities from Q4 with their attributes and associations
+- the modules, and for each one the entities from Q4 it owns, with their attributes
+  and associations
 - the user roles from Q5 and what each may read/write
 - the handful of pages that make it usable
 - for a solution: which app owns each entity, and what crosses the boundary — publish
   only what the other app actually needs
+
+### Modules: one per business area, not one for the app
+
+The easy default is a single module that receives every entity, microflow and page.
+It works and passes every gate. It also mixes contexts that change for different
+reasons, and splitting it later means moving entities between modules. A moved
+entity is the expensive case: its rows survive only if the move keeps its identity,
+and its pages, security rules and tests all move with it. Decide this in the
+proposal, not after the first slice.
+
+- **One module per business area** the brief names: the things that are owned,
+  changed and talked about together (`Orders`, `Invoicing`, `Customers`). The test is
+  ownership: each entity has exactly one module that creates and changes it.
+- **References point one way.** A module that uses another's entities depends on it;
+  if two modules each need the other's, the line is drawn in the wrong place, or one
+  shared piece belongs in a third module.
+- **Do not split for its own sake.** An app that really is one business area is one
+  module; a module per slice, per page, or per entity is the opposite mistake. Two
+  modules sharing every entity are one module.
+- **Shared reference data** (countries, statuses used everywhere) and **integrations**
+  (a consumed service with its mappings and constants) are each a module of their
+  own when more than one area uses them.
+
+Name the modules in the proposal, with one line on what each owns. Organise
+documents into folders inside each module as it grows (CONV018). Once the app has
+grown, `./mxcli report architecture` lists "modules that may hold more than one
+context" from the reference graph. The `report-architecture` skill says how to read
+it. That is the check that the split still fits; it is not a substitute for drawing
+the split now, because an early app has too few documents for it to say anything.
 
 ### Two choices to make deliberately — the lazy answer is wrong both times
 
@@ -388,7 +425,7 @@ a headerless file, the `choose-edit-mode` skill says how to upgrade it first). U
 `create or modify` so it can be re-run. Run `check`, `exec`, then `exec` the same script
 again: the second run must write nothing (everything reported unchanged).
 Name the elements the same way the plan's anchors do — if a requirement is anchored
-`@<AppName>Module.ACT_Approve`, propose that name — so `./mxcli brain plan` starts
+`@Approvals.ACT_Approve`, propose that name — so `./mxcli brain plan` starts
 counting the moment the work lands, without anyone editing the plan.
 If a design was handed to you, it is the source of truth for the model and the pages —
 see `migrate-design-prototype`.
@@ -413,12 +450,16 @@ not a single statement and not a file write. Iterate with `exec` until the scrip
 right, then run the gates once over the result. The whole list after every edit costs
 ~55s and five calls each time and proves nothing the one run at the end does not.
 
+The list below is the one a project with recorded baselines gets. Until step 9 has
+recorded them (and in any project that never does), `CLAUDE.md` lists `mxcli check`, `mxcli exec`,
+`mxcli lint` (rules, ~3s) and `mxcli docker check` (mxbuild, ~25s) in place of the one
+`verify --apply` line: `verify --apply` is those four in one call, lint and mx check run
+against the baselines, and without baselines it refuses. It writes nothing when `check`
+fails, and a script already applied while iterating re-applies as a no-op.
+
 ```bash
-./mxcli check change.mdl -p <AppName>.mpr --references   # syntax + references (~2s)
-./mxcli exec change.mdl -p <AppName>.mpr                 # apply
-./mxcli lint -p <AppName>.mpr                            # rules (~3s)
+./mxcli verify --apply change.mdl -p <AppName>.mpr       # check, exec, lint, mx check: new findings only
 ./mxcli report -p <AppName>.mpr                          # scored quality report
-./mxcli docker check -p <AppName>.mpr                    # mxbuild, the slow one (~25s)
 ./mxcli test tests/ -p <AppName>.mpr --local             # microflow tests (~30s cold, ~2s warm)
 ./mxcli run --local --watch --detach -p <AppName>.mpr    # the app, in the background; then `run wait`
 ```
@@ -427,7 +468,7 @@ Two of them are easy to mistake for optional and are not:
 
 - **`report` is the quality report**, and its six category scores are what the
   baseline in step 9 exists to be compared against. A score that fell is a finding,
-  not a detail. `assess-quality` covers how to read it.
+  not a detail. `report-quality` covers how to read it.
 - **`test` needs a suite to run.** Write the first one with the **first microflow you
   build** — not "later", because later is after the code is written and the expected
   values have stopped being obvious. One `tests/<Slice>.test.mdl` per slice is the

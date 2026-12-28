@@ -136,7 +136,7 @@ func (d *fakeDeps) SerializeObject(o microflows.MicroflowObject) (bson.D, error)
 }
 
 func (d *fakeDeps) SerializeSequenceFlow(f *microflows.SequenceFlow) (bson.D, error) {
-	return bson.D{
+	doc := bson.D{
 		{Key: "$ID", Value: bson.Binary{Data: types.UUIDToBlob(string(f.ID))}},
 		{Key: "$Type", Value: "Microflows$SequenceFlow"},
 		{Key: "DestinationConnectionIndex", Value: int32(f.DestinationConnectionIndex)},
@@ -148,7 +148,16 @@ func (d *fakeDeps) SerializeSequenceFlow(f *microflows.SequenceFlow) (bson.D, er
 		}},
 		{Key: "OriginConnectionIndex", Value: int32(f.OriginConnectionIndex)},
 		{Key: "OriginPointer", Value: bson.Binary{Data: types.UUIDToBlob(string(f.OriginID))}},
-	}, nil
+	}
+	// An enumeration case, as the real serializer writes one (ako/mxcli#2618).
+	if c, ok := f.CaseValue.(*microflows.EnumerationCase); ok {
+		doc = append(doc, bson.E{Key: "CaseValues", Value: bson.A{int32(2), bson.D{
+			{Key: "$ID", Value: bson.Binary{Data: types.UUIDToBlob(types.GenerateID())}},
+			{Key: "$Type", Value: "Microflows$EnumerationCase"},
+			{Key: "Value", Value: c.Value},
+		}}})
+	}
+	return doc, nil
 }
 
 func (d *fakeDeps) SerializeAnnotationFlow(f *microflows.AnnotationFlow) (bson.D, error) {
@@ -331,8 +340,6 @@ func TestSplice_Refusals(t *testing.T) {
 		// (ako/mxcli#1693); a decision changes the body's shape.
 		{"insert a decision inside a loop", withLoop, loopFlows,
 			func(m *Mutator) error { return m.InsertAfter(model.ID(uid("inner")), oneDecision()) }, "inside a loop body"},
-		{"move inside a loop", withLoop, loopFlows,
-			func(m *Mutator) error { return m.Move(model.ID(uid("inner")), model.Point{X: 1, Y: 1}) }, "inside a loop body"},
 		{"insert before a join", twoIn, twoInFlows,
 			func(m *Mutator) error { return m.InsertBefore(model.ID(uid("b")), oneActivity()) }, "2 flows enter"},
 		{"insert after the end", line(), lineFlows(),
